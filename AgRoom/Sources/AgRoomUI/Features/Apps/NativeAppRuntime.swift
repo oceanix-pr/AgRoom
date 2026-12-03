@@ -1139,6 +1139,12 @@ extension NativeAppRuntime {
         for node in definition.allNodes where node.stateKey == key { emitChange(node) }
     }
 
+    /// Wait for the callbacks already scheduled, without assuming when their debounce tasks run.
+    func waitForPendingControlChanges() async {
+        let pending = Array(controlTasks.values)
+        for task in pending { await task.value }
+    }
+
     private func emitChange(_ node: NativeAppDefinition.Node, row: HostDataRow? = nil) {
         guard let action = node.onChange else { return }
         controlTasks[node.id]?.cancel()

@@ -907,12 +907,19 @@
 		0A6A6D98A45FD38738088F20 /* CopyFiles */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
-			dstPath = EmbeddingRuntimeNotices;
-			dstSubfolderSpec = 7;
+			dstPath = Contents/Helpers/EmbeddingRuntime/arm64;
+			dstSubfolderSpec = 1;
 			files = (
-				247853B089989DA5FBC845EC /* LICENSE in CopyFiles */,
-				12321C771A487422A642F5B5 /* licenses in CopyFiles */,
-				F6855039ABA54DBE8C5AD7A3 /* provenance.json in CopyFiles */,
+				67B6865080AA9BAF756020A5 /* libggml-base.0.dylib in CopyFiles */,
+				9A2DA1B67BFB31E154A36674 /* libggml-blas.0.dylib in CopyFiles */,
+				374884886302EE67FC0FC96B /* libggml-cpu.0.dylib in CopyFiles */,
+				089D1B7C64D1F2F93740E4D5 /* libggml-metal.0.dylib in CopyFiles */,
+				5B4DA79A2E9D46212502B611 /* libggml-rpc.0.dylib in CopyFiles */,
+				813BED9DC132966D1070CB2C /* libggml.0.dylib in CopyFiles */,
+				91D4AAA3898E0A0C38A85910 /* libllama-common.0.dylib in CopyFiles */,
+				F704CB1ED744F9502A7CE205 /* libllama.0.dylib in CopyFiles */,
+				6AC7DD4331D1B490AE566D47 /* llama-embedding in CopyFiles */,
+				92D635D3E1E31751CB4C8A6D /* llama-intent in CopyFiles */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -943,19 +950,12 @@
 		71B5A416B7297D498107B8B4 /* CopyFiles */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
-			dstPath = Contents/Helpers/EmbeddingRuntime/arm64;
-			dstSubfolderSpec = 1;
+			dstPath = EmbeddingRuntimeNotices;
+			dstSubfolderSpec = 7;
 			files = (
-				67B6865080AA9BAF756020A5 /* libggml-base.0.dylib in CopyFiles */,
-				9A2DA1B67BFB31E154A36674 /* libggml-blas.0.dylib in CopyFiles */,
-				374884886302EE67FC0FC96B /* libggml-cpu.0.dylib in CopyFiles */,
-				089D1B7C64D1F2F93740E4D5 /* libggml-metal.0.dylib in CopyFiles */,
-				5B4DA79A2E9D46212502B611 /* libggml-rpc.0.dylib in CopyFiles */,
-				813BED9DC132966D1070CB2C /* libggml.0.dylib in CopyFiles */,
-				91D4AAA3898E0A0C38A85910 /* libllama-common.0.dylib in CopyFiles */,
-				F704CB1ED744F9502A7CE205 /* libllama.0.dylib in CopyFiles */,
-				6AC7DD4331D1B490AE566D47 /* llama-embedding in CopyFiles */,
-				92D635D3E1E31751CB4C8A6D /* llama-intent in CopyFiles */,
+				247853B089989DA5FBC845EC /* LICENSE in CopyFiles */,
+				12321C771A487422A642F5B5 /* licenses in CopyFiles */,
+				F6855039ABA54DBE8C5AD7A3 /* provenance.json in CopyFiles */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -4371,7 +4371,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -4519,7 +4519,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
