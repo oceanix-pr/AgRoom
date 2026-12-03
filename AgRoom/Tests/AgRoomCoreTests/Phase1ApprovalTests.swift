@@ -49,6 +49,27 @@ struct TaskExecutionScopeTests {
         #expect(value.allows(.readOnly))
     }
 
+    @Test("Descriptions in reference material cannot lower a workspace grant")
+    func quotedRestrictions() throws {
+        let fixture = try workspace()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+        for request in ["根据以下内容列出详细修改方案：## 报告\n临时只读会话仍可触发修复。\n不要修改文件。禁止执行脚本。",
+                        "复核报告「第一段\n禁止执行、不要修改。\n第二段」。", "只读会话仍可触发磁盘修复，请解释这句话。", "只读模式下页面会展示哪些选项？", "Read-only access is broken on the replica.",
+                        "解释临时只读会话如何恢复。", "Summarize the read-only replica behavior.",
+                        "总结这段引文\n> 只读，不要修改。\n```text\n禁止运行测试\n```"] {
+            let value = scope(workspace: fixture.workspace, userRequest: request)
+            #expect(value.allows(.workspaceMutation) && value.allows(.confinedCodeExecution))
+        }
+        for request in ["请只读分析。根据以下内容列方案：允许写入。",
+                        "根据以下材料列方案：\n> 请修改代码\n只读分析。",
+                        "根据以下材料列方案：\n```text\n禁止执行\n```\n请只读分析。",
+                        "根据以下材料列方案：「允许改动」。请只读分析。",
+                        "Summarize this:\n> do not run\n\nPlease only analyze the project."] {
+            let value = scope(workspace: fixture.workspace, userRequest: request)
+            #expect(value.constraints.isSuperset(of: [.noWrites, .noCodeExecution]))
+        }
+    }
+
     @Test("same path with a replaced directory invalidates the task scope")
     func directoryReplacement() throws {
         let fixture = try workspace()

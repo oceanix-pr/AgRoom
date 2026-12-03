@@ -49,10 +49,10 @@ final class ScheduledResultActionsModel {
         let value = try await checked()
         return KnowledgeItem(title: value.taskName, content: ScheduledResultText.source(value))
     }
-    func saveKnowledge(_ item: KnowledgeItem) async throws {
+    func saveKnowledge(_ item: KnowledgeItem, assets: [KnowledgeAsset] = []) async throws {
         guard !saved, let knowledge else { throw ScheduledExperienceError.changed }
         _ = try await checked()
-        try await knowledge.save(item)
+        try await knowledge.saveWithAssets(item, assets: assets)
         saved = true
     }
     func activate() { visible = true }
@@ -65,8 +65,12 @@ struct ScheduledResultActionsView: View {
     @State private var pending: Task<Void, Never>?
     @State private var knowledgeDraft: KnowledgeItem?
     init(hub: Hub, space: AppSpace, run: ScheduledRun, onDraft: @escaping @MainActor (String) -> Void) {
-        self.init(model: .init(run: run, space: space, store: hub.makeScheduledRunStore(for: space),
-            knowledge: hub.makeKnowledgeService(for: space), isCurrent: { hub.spaceStore.current == space }), onDraft: onDraft)
+        self.init(spaceScope: hub.scope(for: space), space: space, run: run, onDraft: onDraft)
+    }
+
+    init(spaceScope: SpaceScope, space: AppSpace, run: ScheduledRun, onDraft: @escaping @MainActor (String) -> Void) {
+        self.init(model: .init(run: run, space: space, store: spaceScope.makeScheduledRunStore(),
+            knowledge: spaceScope.makeKnowledgeService(), isCurrent: { spaceScope.isCurrent && spaceScope.space == space }), onDraft: onDraft)
     }
     init(model: ScheduledResultActionsModel, onDraft: @escaping @MainActor (String) -> Void) {
         _model = State(initialValue: model); self.onDraft = onDraft
@@ -81,7 +85,8 @@ struct ScheduledResultActionsView: View {
             if let error = model.errorText { Text(error).font(.caption).foregroundStyle(.red) }
         }
         .sheet(item: $knowledgeDraft) { draft in
-            KnowledgeFormSheet(item: draft, sourceContext: .scoped(to: model.space), isNewDraft: true) { try await model.saveKnowledge($0) }
+            KnowledgeFormSheet(item: draft, sourceContext: .scoped(to: model.space), imageService: model.knowledge,
+                space: model.space, isNewDraft: true) { try await model.saveKnowledge($0, assets: $1) }
         }
         .onAppear { model.activate() }
         .onDisappear { model.close(); pending?.cancel(); pending = nil }
@@ -107,7 +112,7 @@ struct ScheduledResultActionsView: View {
 }
 
 struct ScheduledRunInfoView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     let space: AppSpace
     let run: ScheduledRun
     @State private var prices: [ProductModelPrice] = []
@@ -146,12 +151,12 @@ struct ScheduledRunInfoView: View {
         }.font(.caption).foregroundStyle(.secondary)
         .task(id: run.id) {
             do {
-                let values = try await hub.makeProductPreferencesService(for: space)?.load([ProductModelPrice].self, key: "model-prices") ?? []
-                let providers = try await hub.providerService?.getAll() ?? []
+                let values = try await spaceScope.makeProductPreferencesService()?.load([ProductModelPrice].self, key: "model-prices") ?? []
+                let providers = try await spaceScope.providerService?.getAll() ?? []
                 let baseline: ScheduledRun?
-                if let id = run.experience?.baselineRunID { baseline = try await hub.makeScheduledRunStore(for: space)?.run(id: id) }
+                if let id = run.experience?.baselineRunID { baseline = try await spaceScope.makeScheduledRunStore()?.run(id: id) }
                 else { baseline = nil }
-                guard !Task.isCancelled, hub.spaceStore.current == space else { return }
+                guard !Task.isCancelled, spaceScope.isCurrent && spaceScope.space == space else { return }
                 prices = values.filter { price in
                     providers.first(where: { $0.id == price.providerID }).map { price.applies(to: $0) } != false
                 }

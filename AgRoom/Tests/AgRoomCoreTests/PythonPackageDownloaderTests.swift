@@ -1,3 +1,4 @@
+import Synchronization
 import Foundation
 import CryptoKit
 import Testing
@@ -8,7 +9,7 @@ import AgRoomScriptIPC
 struct PythonPackageDownloaderTests {
     private func directory() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("package-transport-\(UUID())")
-        let directory = try AppDirectory(url: root, create: true)
+        let directory = try SafeDirectoryHandle(url: root, create: true)
         for name in ["output", "home", "tmp"] { _ = try directory.child(name, create: true) }
         return root
     }
@@ -118,7 +119,7 @@ struct PythonPackageDownloaderTests {
             return PythonExecutionResult(outcome: process.outcome, stdout: process.stdout, stderr: process.stderr, duration: process.duration)
         }
         try #require(result.succeeded, "\(result.displayOutput)")
-        let lock = try AppDirectory(url: output, create: false).read("requirements.lock", limit: 128 * 1024)
+        let lock = try SafeDirectoryHandle(url: output, create: false).read("requirements.lock", limit: 128 * 1024)
         try PythonExecutor.validateWheelManifest(lock)
         let text = String(decoding: lock, as: UTF8.self)
         #expect(text.contains("agroom_fixture==1.0"))
@@ -139,7 +140,7 @@ struct PythonPackageDownloaderTests {
     private func wheel(in root: URL, name: String, version: String, metadata: String = "") async throws -> (String, Data) {
         let contents = root.appendingPathComponent("\(name)-\(version)")
         let dist = "\(name)-\(version).dist-info"
-        let directory = try AppDirectory(url: contents, create: true)
+        let directory = try SafeDirectoryHandle(url: contents, create: true)
         let info = try directory.child(dist, create: true)
         try info.write(Data("Metadata-Version: 2.1\nName: \(name)\nVersion: \(version)\n\(metadata)\n".utf8), name: "METADATA")
         try info.write(Data("Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n".utf8), name: "WHEEL")
@@ -160,7 +161,7 @@ struct PythonPackageDownloaderTests {
         func execute(_ remaining: TimeInterval) throws -> PythonExecutionResult {
             executions += 1
             if !requests.isEmpty {
-                try AppDirectory(url: root.appendingPathComponent("output"), create: false)
+                try SafeDirectoryHandle(url: root.appendingPathComponent("output"), create: false)
                     .write(JSONEncoder().encode(requests.removeFirst()), name: "network-request.json")
             }
             return PythonExecutionResult(outcome: .exited(0), stdout: "", stderr: "", duration: 0)
@@ -175,17 +176,16 @@ private final class PackageHTTPFixture: URLProtocol, @unchecked Sendable {
         var headers: [String: String] = [:]
         var pause = false
     }
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var replies: [String: Reply] = [:]
-    nonisolated(unsafe) private static var observed: [URLRequest] = []
-    static var requests: [URLRequest] { lock.withLock { observed } }
-    static func reset(_ values: [String: Reply]) { lock.withLock { replies = values; observed = [] } }
+    private struct State { var replies: [String: Reply] = [:]; var observed: [URLRequest] = [] }
+    private static let state = Mutex(State())
+    static var requests: [URLRequest] { state.withLock { $0.observed } }
+    static func reset(_ values: [String: Reply]) { state.withLock { $0 = State(replies: values) } }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let reply = Self.lock.withLock {
-            Self.observed.append(request)
-            return Self.replies[request.url?.absoluteString ?? ""]
+        let reply = Self.state.withLock { state in
+            state.observed.append(request)
+            return state.replies[request.url?.absoluteString ?? ""]
         }
         guard let reply, let url = request.url else { client?.urlProtocol(self, didFailWithError: URLError(.badURL)); return }
         if reply.pause { return }

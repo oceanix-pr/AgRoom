@@ -74,8 +74,7 @@ private final class MySQLMetadataRequest: @unchecked Sendable {
         }
         guard accepted else { continuation.resume(throwing: CancellationError()); return }
         Task.detached { [self] in
-            let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-            defer { group.shutdownGracefully { _ in } }
+            let group = MultiThreadedEventLoopGroup.singleton
             guard lock.withLock({ !finished }) else { return }
             let timeout = Task { [self] in
                 do { try await Task.sleep(for: .seconds(30)); finish(.failure(MySQLConnectorError(.timeout))) }

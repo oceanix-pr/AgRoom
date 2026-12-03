@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 /// 一帧关键帧：时间点（秒）+ JPEG 编码数据。
 /// `TimeInterval` 与 `Data` 均为 Sendable，因此帧可以安全跨 Task/actor 边界传递，
-/// 不需要像 `CGImage`/`AVAssetImageGenerator` 那样做 nonisolated(unsafe) 豁免。
+/// 图像对象和生成器留在提取任务内。
 struct NoteVideoKeyframe: Sendable, Equatable {
     let time: TimeInterval
     private let inlineJPEGData: Data?
@@ -642,7 +642,7 @@ enum NoteKeyframeExtractor {
         return frames
     }
 
-    private static func makeGenerator(
+    static func makeGenerator(
         asset: AVAsset,
         pixelSize: CGFloat,
         tolerance: TimeInterval
@@ -660,51 +660,55 @@ enum NoteKeyframeExtractor {
 
     /// 帧 → 画面签名（9×8 网格出左右/上下两路差值哈希，24×24 网格出 3×3 分块亮度均值）
     static func signature(of image: CGImage) -> NoteFrameSignature? {
-        guard let grid = luminance(of: image, width: hashGridWidth, height: hashGridHeight),
-              let horizontal = dHash(fromLuminance: grid),
-              let vertical = vHash(fromLuminance: grid),
-              let detailGrid = luminance(
-                of: image, width: detailHashGridWidth, height: detailHashGridHeight
-              ),
-              let detailHorizontal = packedDifferenceHash(
-                fromLuminance: detailGrid,
-                width: detailHashGridWidth,
-                height: detailHashGridHeight,
-                vertical: false
-              ),
-              let detailVertical = packedDifferenceHash(
-                fromLuminance: detailGrid,
-                width: detailHashGridWidth,
-                height: detailHashGridHeight,
-                vertical: true
-              ),
-              let sample = luminance(of: image, width: blockSampleSide, height: blockSampleSide),
-              let means = blockMeans(fromLuminance: sample, width: blockSampleSide, height: blockSampleSide),
-              let colorMeans = colorBlockMeans(of: image)
-        else { return nil }
-        return NoteFrameSignature(
-            horizontal: horizontal,
-            vertical: vertical,
-            blockMeans: means,
-            colorBlockMeans: colorMeans,
-            detailHorizontal: detailHorizontal,
-            detailVertical: detailVertical
-        )
+        autoreleasepool {
+            guard let grid = luminance(of: image, width: hashGridWidth, height: hashGridHeight),
+                  let horizontal = dHash(fromLuminance: grid),
+                  let vertical = vHash(fromLuminance: grid),
+                  let detailGrid = luminance(
+                    of: image, width: detailHashGridWidth, height: detailHashGridHeight
+                  ),
+                  let detailHorizontal = packedDifferenceHash(
+                    fromLuminance: detailGrid,
+                    width: detailHashGridWidth,
+                    height: detailHashGridHeight,
+                    vertical: false
+                  ),
+                  let detailVertical = packedDifferenceHash(
+                    fromLuminance: detailGrid,
+                    width: detailHashGridWidth,
+                    height: detailHashGridHeight,
+                    vertical: true
+                  ),
+                  let sample = luminance(of: image, width: blockSampleSide, height: blockSampleSide),
+                  let means = blockMeans(fromLuminance: sample, width: blockSampleSide, height: blockSampleSide),
+                  let colorMeans = colorBlockMeans(of: image)
+            else { return nil }
+            return NoteFrameSignature(
+                horizontal: horizontal,
+                vertical: vertical,
+                blockMeans: means,
+                colorBlockMeans: colorMeans,
+                detailHorizontal: detailHorizontal,
+                detailVertical: detailVertical
+            )
+        }
     }
 
     /// CGImage → JPEG（ImageIO，无 AppKit 绘图状态依赖，可安全在后台线程调用）
     static func encodeJPEG(_ image: CGImage, quality: Float = jpegQuality) -> Data? {
-        let output = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            output, UTType.jpeg.identifier as CFString, 1, nil
-        ) else { return nil }
-        CGImageDestinationAddImage(
-            destination,
-            image,
-            [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
-        )
-        guard CGImageDestinationFinalize(destination), output.length > 0 else { return nil }
-        return output as Data
+        autoreleasepool {
+            let output = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(
+                output, UTType.jpeg.identifier as CFString, 1, nil
+            ) else { return nil }
+            CGImageDestinationAddImage(
+                destination,
+                image,
+                [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+            )
+            guard CGImageDestinationFinalize(destination), output.length > 0 else { return nil }
+            return output as Data
+        }
     }
 
     /// 缩放到 width×height 并转 BT.601 整数近似亮度（Rec.601：0.299R+0.587G+0.114B）

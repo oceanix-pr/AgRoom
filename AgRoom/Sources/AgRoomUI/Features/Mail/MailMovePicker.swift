@@ -29,7 +29,7 @@ struct MailFolderSidebarState {
 final class MailMovePickerModel: Identifiable {
     let id = UUID()
     let messageIDs: Set<UUID>
-    private let hub: Hub
+    private let spaceScope: SpaceScope
     private let space: AppSpace
     private let onMove: @MainActor (MailMoveReview, UUID) -> Bool
     private let preferredID: UUID?
@@ -49,8 +49,16 @@ final class MailMovePickerModel: Identifiable {
     }
     var busy: Bool { isLoading || isSubmitting }
 
-    init(hub: Hub, space: AppSpace, messageIDs: Set<UUID>, preferredID: UUID? = nil, onMove: @escaping @MainActor (MailMoveReview, UUID) -> Bool) {
-        self.hub = hub; self.space = space; self.messageIDs = messageIDs; self.onMove = onMove
+    convenience init(hub: Hub,
+         space: AppSpace,
+         messageIDs: Set<UUID>,
+         preferredID: UUID? = nil,
+         onMove: @escaping @MainActor (MailMoveReview, UUID) -> Bool) {
+        self.init(spaceScope: hub.scope(for: space), space: space, messageIDs: messageIDs, preferredID: preferredID, onMove: onMove)
+    }
+
+    init(spaceScope: SpaceScope, space: AppSpace, messageIDs: Set<UUID>, preferredID: UUID? = nil, onMove: @escaping @MainActor (MailMoveReview, UUID) -> Bool) {
+        self.spaceScope = spaceScope; self.space = space; self.messageIDs = messageIDs; self.onMove = onMove
         self.preferredID = preferredID
     }
 
@@ -85,7 +93,7 @@ final class MailMovePickerModel: Identifiable {
         let work = Task {
             defer { if generation == token { isLoading = false; task = nil } }
             do {
-                guard let mail = hub.makeMailService(for: space) else { throw MailMoveReviewError.unavailable }
+                guard let mail = spaceScope.makeMailService() else { throw MailMoveReviewError.unavailable }
                 let loaded = try await mail.reviewMove(messageIDs: Array(messageIDs))
                 let prefs = try await mail.folderPreferences()
                 try Task.checkCancellation()
@@ -107,7 +115,7 @@ final class MailMovePickerModel: Identifiable {
         let work = Task {
             defer { if generation == token { isSubmitting = false; commitTask = nil } }
             do {
-                guard let mail = hub.makeMailService(for: space) else { throw MailMoveReviewError.unavailable }
+                guard let mail = spaceScope.makeMailService() else { throw MailMoveReviewError.unavailable }
                 try await mail.validateMove(review, destinationID: selected.id)
                 try Task.checkCancellation()
                 guard generation == token else { return false }

@@ -6,7 +6,7 @@ import AgRoomCore
 /// 智体页：两栏布局 — 智体列表 | 详情编辑（基本信息 + 技能）。
 /// 智体会被注册为调度 Agent 的可委托工具。
 public struct AgentsView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     private let space: AppSpace
     private let sourceID: UUID?
     /// 工具栏搜索词：过滤智体列表（名称 + 昵称 + 描述）
@@ -17,6 +17,8 @@ public struct AgentsView: View {
     @State private var agentPendingDeletion: Agent?
     @State private var errorMessage: String?
     @State private var showErrorAlert = false
+    @State private var pendingSkillSaves = 0
+    @State private var dataRevision = 0
     /// 悬停行（列表 hover 高亮）
     @State private var hoveredAgentID: Agent.ID?
     /// 列表栏显示宽度：拖动期间只改这里，拖动结束才写偏好。
@@ -25,8 +27,12 @@ public struct AgentsView: View {
     private static let listWidthKey = "agroom.agents.listWidth"
 
     public init(hub: Hub, sourceID: UUID? = nil) {
-        self.space = hub.spaceStore.current; self.sourceID = sourceID
-        self.hub = hub
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current), sourceID: sourceID)
+    }
+
+    public init(spaceScope: SpaceScope, sourceID: UUID? = nil) {
+        self.spaceScope = spaceScope
+        self.space = spaceScope.space; self.sourceID = sourceID
         self._listWidth = State(
             initialValue: SplitColumnWidth.snapshot(
                 key: Self.listWidthKey, defaultValue: 300, range: 220...480
@@ -63,7 +69,7 @@ public struct AgentsView: View {
         }
         .task(id: sourceID) {
             await load()
-            guard !Task.isCancelled, hub.spaceStore.current == space, let sourceID else { return }
+            guard !Task.isCancelled, spaceScope.isCurrent, let sourceID else { return }
             if agents.contains(where: { $0.id == sourceID }) { selectedAgentID = sourceID }
             else { errorMessage = L.errorDescription(SpaceSearchError.missing); showErrorAlert = true }
         }
@@ -251,15 +257,15 @@ public struct AgentsView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        AgentInfoEditor(agent: agent, hub: hub, space: space) { updated in
+                        AgentInfoEditor(agent: agent, spaceScope: spaceScope, space: space) { updated in
                             save(updated)
                         }
                         .id(agent.id)
 
                         Divider()
 
-                        AgentSkillsEditor(hub: hub, agent: agent, space: space) { updated in
-                            save(updated)
+                        AgentSkillsEditor(spaceScope: spaceScope, agent: agent, space: space) { mode, names in
+                            saveSkillAccess(id: agent.id, mode: mode, names: names)
                         }
                         .id(agent.id)
                     }
@@ -282,14 +288,16 @@ public struct AgentsView: View {
     // MARK: - Actions
 
     private func load() async {
-        guard let service = hub.makeAgentService(for: space) else {
+        let revision = dataRevision
+        guard let service = spaceScope.makeAgentService() else {
             errorMessage = L.string("error.database")
             showErrorAlert = true
             return
         }
         do {
             let loaded = try await service.getAll()
-            guard !Task.isCancelled, hub.spaceStore.current == space else { return }
+            guard !Task.isCancelled, spaceScope.isCurrent,
+                  pendingSkillSaves == 0, revision == dataRevision else { return }
             agents = loaded
             // 选中项被外部删除时回落到首个智体
             if selectedAgentID == nil || !agents.contains(where: { $0.id == selectedAgentID }) {
@@ -303,10 +311,11 @@ public struct AgentsView: View {
 
     /// 新建智体：立即落库（默认名），选中后右栏直接编辑
     private func createAgent() {
-        let agent = Agent(name: uniqueDefaultName())
+        dataRevision += 1
+        let agent = Agent(name: uniqueDefaultName(), isEnabled: false, skillAccessMode: .noSkills)
         Task {
             do {
-                try await hub.makeAgentService(for: space)?.save(agent)
+                try await spaceScope.makeAgentService()?.save(agent)
                 await load()
                 selectedAgentID = agent.id
             } catch {
@@ -328,9 +337,10 @@ public struct AgentsView: View {
     }
 
     private func save(_ agent: Agent) {
+        dataRevision += 1
         Task {
             do {
-                try await hub.makeAgentService(for: space)?.save(agent)
+                try await spaceScope.makeAgentService()?.updateInfo(agent)
                 await load()
             } catch {
                 errorMessage = L.actionableError(error, fallbackKey: "error.actionable.agents_change")
@@ -339,10 +349,27 @@ public struct AgentsView: View {
         }
     }
 
-    private func delete(_ agent: Agent) {
+    private func saveSkillAccess(id: UUID, mode: Agent.SkillAccessMode, names: [String]) {
+        dataRevision += 1
+        pendingSkillSaves += 1
         Task {
             do {
-                try await hub.makeAgentService(for: space)?.delete(id: agent.id)
+                guard let service = spaceScope.makeAgentService() else { throw SpaceServiceError.encodingFailed }
+                try await service.updateSkillAccess(id: id, mode: mode, names: names)
+            } catch {
+                errorMessage = L.actionableError(error, fallbackKey: "error.actionable.agents_change")
+                showErrorAlert = true
+            }
+            pendingSkillSaves -= 1
+            if pendingSkillSaves == 0 { await load() }
+        }
+    }
+
+    private func delete(_ agent: Agent) {
+        dataRevision += 1
+        Task {
+            do {
+                try await spaceScope.makeAgentService()?.delete(id: agent.id)
                 if selectedAgentID == agent.id { selectedAgentID = nil }
                 await load()
             } catch {
@@ -359,7 +386,7 @@ public struct AgentsView: View {
 /// 另含模型覆盖 / 知识库开关 / 启用开关
 struct AgentInfoEditor: View {
     let agent: Agent
-    let hub: Hub
+    let spaceScope: SpaceScope
     let space: AppSpace
     let onSave: (Agent) -> Void
 
@@ -450,7 +477,7 @@ struct AgentInfoEditor: View {
                 )
             fieldHelp("agents.form.intro.help")
 
-            // 人设：性格 + 说话风格（选填；设置后每次回答带贴合性格的「XX来帮您」开场）
+            // 人设只影响表达方式，保留任务指定的语言与输出格式。
             fieldLabel("agents.form.personality")
             Picker(selection: $personality) {
                 Text(L.string("agents.form.personality.none")).tag("")
@@ -534,12 +561,12 @@ struct AgentInfoEditor: View {
             isEnabled = agent.isEnabled
         }
         .task {
-            do { providers = try await hub.providerService?.getAll() ?? []; providerLoadFailed = false }
+            do { providers = try await spaceScope.providerService?.getAll() ?? []; providerLoadFailed = false }
             catch { providerLoadFailed = true }
         }
         .onReceive(NotificationCenter.default.publisher(for: ProviderConfigService.configurationDidChange)) { _ in
             Task {
-                do { providers = try await hub.providerService?.getAll() ?? []; providerLoadFailed = false }
+                do { providers = try await spaceScope.providerService?.getAll() ?? []; providerLoadFailed = false }
                 catch { providerLoadFailed = true }
             }
         }
@@ -611,7 +638,7 @@ struct AgentInfoEditor: View {
         personaText = ""
         Task { @MainActor in
             do {
-                guard let provider = try await hub.makeActiveProvider(for: space, source: "agent-design") else {
+                guard let provider = try await spaceScope.makeActiveProvider(source: "agent-design") else {
                     throw LLMError.providerUnavailable
                 }
                 let draft = try await AgentGenerator(provider: provider).generate(requirement: requirement) { delta in
@@ -680,16 +707,19 @@ struct AgentInfoEditor: View {
 // MARK: - Agent Skills Editor (右栏 · 技能)
 
 /// 技能挂载编辑：勾选技能库中的技能挂载给智体。
-/// 不勾选任何技能 = 全部已启用技能可用；勾选后仅所勾选技能对智体开放。
+/// 全部、指定和不使用技能分别表达；空勾选不扩大能力。
 /// 勾选变更即时保存。
 struct AgentSkillsEditor: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     let agent: Agent
     let space: AppSpace
-    let onSave: (Agent) -> Void
+    let onSave: (Agent.SkillAccessMode, [String]) -> Void
 
     @State private var skills: [Skill] = []
     @State private var mounted: Set<String> = []
+    @State private var mode: Agent.SkillAccessMode = .noSkills
+    @State private var submittedMode: Agent.SkillAccessMode?
+    @State private var submittedNames: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -697,12 +727,20 @@ struct AgentSkillsEditor: View {
                 Text(L.string("agents.tab.skills"))
                     .font(MeetTypography.sectionTitle)
                 Spacer()
-                Text(mounted.isEmpty
+                Text(mode == .all
                     ? L.string("agents.skills.all_available")
+                    : mode == .noSkills ? L.string("agents.skills.scope.none")
                     : L.format("agents.skills.mounted_count", mounted.count))
                     .font(MeetTypography.secondary)
                     .foregroundStyle(.tertiary)
             }
+
+            Picker(L.string("agents.skills.scope"), selection: $mode) {
+                Text(L.string("agents.skills.scope.none")).tag(Agent.SkillAccessMode.noSkills)
+                Text(L.string("agents.skills.scope.selected")).tag(Agent.SkillAccessMode.selected)
+                Text(L.string("agents.skills.scope.all")).tag(Agent.SkillAccessMode.all)
+            }
+            .onChange(of: mode) { _, _ in saveSelection() }
 
             Text(L.string("agents.skills.hint"))
                 .font(MeetTypography.secondary)
@@ -714,7 +752,7 @@ struct AgentSkillsEditor: View {
                     .font(MeetTypography.control)
                     .foregroundColor(.secondary)
                     .padding(.vertical, 8)
-            } else {
+            } else if mode == .selected {
                 VStack(spacing: 2) {
                     ForEach(skills) { skill in
                         skillRow(skill)
@@ -723,10 +761,19 @@ struct AgentSkillsEditor: View {
             }
         }
         .onAppear {
-            if let store = hub.makeSkillStore(for: space) {
+            if let store = spaceScope.makeSkillStore() {
                 skills = (try? store.list()) ?? []
             }
             mounted = Set(agent.skillNames)
+            mode = agent.skillAccessMode
+            submittedMode = mode
+            submittedNames = mounted
+        }
+        .onChange(of: agent) { _, updated in
+            mounted = Set(updated.skillNames)
+            mode = updated.skillAccessMode
+            submittedMode = mode
+            submittedNames = mounted
         }
     }
 
@@ -767,16 +814,20 @@ struct AgentSkillsEditor: View {
 
     /// 勾选/取消挂载：即时保存到智体
     private func toggle(_ skill: Skill) {
-        var updated = agent
         if mounted.contains(skill.name) {
             mounted.remove(skill.name)
         } else {
             mounted.insert(skill.name)
         }
-        updated.skillNames = skills
-            .filter { mounted.contains($0.name) }
-            .map(\.name)
-        updated.updatedAt = Date()
-        onSave(updated)
+        saveSelection()
+    }
+
+    private func saveSelection() {
+        let names = mounted.sorted()
+        // 对照最近一次提交，快速改回原值时也必须覆盖仍在保存的中间选择。
+        guard mode != submittedMode || mounted != submittedNames else { return }
+        submittedMode = mode
+        submittedNames = mounted
+        onSave(mode, names)
     }
 }

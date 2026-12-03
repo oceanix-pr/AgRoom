@@ -18,7 +18,7 @@ public enum MailExportError: Error, Sendable {
 public enum MailAttachmentFile {
     public static func read(_ url: URL, maxBytes: Int = 25 * 1024 * 1024) throws -> Data {
         guard maxBytes > 0, maxBytes <= 25 * 1024 * 1024 else { throw MailAttachmentError.capacity }
-        return try AppDirectory(url: url.deletingLastPathComponent(), create: false)
+        return try SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: false)
             .read(url.lastPathComponent, limit: maxBytes)
     }
 }
@@ -107,16 +107,16 @@ extension MailService {
 /// links, replaced directories and files changed since the save panel closed.
 public actor MailExportDestination {
     public let directoryURL: URL
-    private let directory: AppDirectory
+    private let directory: SafeDirectoryHandle
     private let filename: String?
     private let previous: Data?
     private var used = Set<String>()
-    private var plannedDirectories: [String: AppDirectory] = [:]
+    private var plannedDirectories: [String: SafeDirectoryHandle] = [:]
     private let planned: Bool
 
     public init(directory url: URL, filename: String? = nil) throws {
         let root = url.standardizedFileURL
-        let handle = try AppDirectory(url: root, create: false)
+        let handle = try SafeDirectoryHandle(url: root, create: false)
         if let filename {
             guard Self.validName(filename) else { throw MailExportError.unsafeDestination }
         }
@@ -125,7 +125,7 @@ public actor MailExportDestination {
         if filename == nil { used.insert("export-report.json") }
     }
 
-    private init(ownedDirectory: AppDirectory, url: URL) throws {
+    private init(ownedDirectory: SafeDirectoryHandle, url: URL) throws {
         try ownedDirectory.verifyIdentity(at: url)
         directoryURL = url.standardizedFileURL; directory = ownedDirectory
         filename = nil; previous = nil; planned = true; used.insert("export-report.json")
@@ -144,7 +144,7 @@ public actor MailExportDestination {
     /// The reviewed name is exact. An existing directory is never adopted or renamed.
     public static func namedBatch(in parent: URL, name: String) throws -> MailExportDestination {
         guard validName(name), name == safeName(name) else { throw MailExportError.invalidLayout }
-        let root = try AppDirectory(url: parent, create: false)
+        let root = try SafeDirectoryHandle(url: parent, create: false)
         guard !root.exists(name) else { throw MailExportError.nameConflict }
         let child = try root.child(name, create: true, exclusive: true)
         try root.verifyIdentity(at: parent)
@@ -165,7 +165,7 @@ public actor MailExportDestination {
         let key = components.map(Self.nameKey).joined(separator: "/")
         guard !used.contains(key) else { throw MailExportError.nameConflict }
         try directory.verifyIdentity(at: directoryURL)
-        var parent = directory, url = directoryURL, chain: [(AppDirectory, URL)] = [(directory, directoryURL)]
+        var parent = directory, url = directoryURL, chain: [(SafeDirectoryHandle, URL)] = [(directory, directoryURL)]
         var path: [String] = []
         for component in components.dropLast() {
             try Task.checkCancellation()

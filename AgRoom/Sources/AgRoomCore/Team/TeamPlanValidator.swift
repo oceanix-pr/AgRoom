@@ -79,6 +79,16 @@ public enum TeamPlanValidator {
         guard (1...maximumConcurrency).contains(plan.maxConcurrency) else {
             throw TeamPlanError.invalidConcurrency
         }
+        guard (0...2).contains(plan.automation?.maxRevisionRounds ?? 0), (plan.checks?.count ?? 0) <= 16,
+              (plan.collaborationReason?.count ?? 0) <= 1_000 else {
+            throw TeamError.invalidArguments("team automation allows at most two revision rounds and sixteen checks")
+        }
+        for check in plan.checks ?? [] {
+            try check.validate()
+            if let id = check.subtaskID, !plan.subtasks.contains(where: { $0.id == id }) {
+                throw TeamPlanError.unknownDependency(subtask: id, dependency: id)
+            }
+        }
 
         var seenIDs = Set<UUID>()
         for id in plan.subtasks.map(\.id) {
@@ -113,6 +123,21 @@ public enum TeamPlanValidator {
             }
             guard subtask.estimatedTokens >= 0 else {
                 throw TeamPlanError.invalidEstimate(subtask.id)
+            }
+            guard (subtask.requiredTools?.count ?? 0) <= 16,
+                  (subtask.requiredTools ?? []).allSatisfy({ !$0.isEmpty && $0.count <= 100 }),
+                  (subtask.requiredModel?.count ?? 0) <= 200 else {
+                throw TeamError.invalidArguments("invalid team capability requirements")
+            }
+            if let condition = subtask.runCondition {
+                guard plan.workflow == nil || plan.workflow == .custom,
+                      plan.upstreamSubtaskIDs(for: subtask).contains(condition.subtaskID),
+                      !condition.artifactTitle.isEmpty, condition.artifactTitle.count <= 200,
+                      condition.jsonPointer.isEmpty || condition.jsonPointer.hasPrefix("/"),
+                      condition.jsonPointer.count <= 1_000, condition.equalsJSON.count <= 4_000,
+                      (try? JSONSerialization.jsonObject(with: Data(condition.equalsJSON.utf8), options: .fragmentsAllowed)) != nil else {
+                    throw TeamError.invalidArguments("branch conditions require a named JSON artifact from a dependency ancestor in a custom workflow")
+                }
             }
         }
 

@@ -9,7 +9,7 @@ public final class KnowledgeImportService: Sendable {
     public let space: AppSpace
     private let service: KnowledgeService
     private let extract: @Sendable (KnowledgeFileSnapshot, KnowledgeImportOptions) async throws -> KnowledgeExtraction
-    private var queue: DatabaseQueue { service.databaseQueue }
+    private var queue: any DatabaseWriter { service.databaseQueue }
     public func makeJobRunStore() -> ProductJobRunStore { ProductJobRunStore(databaseQueue: queue, space: space) }
     public init(service: KnowledgeService, space: AppSpace) {
         self.service = service; self.space = space
@@ -69,6 +69,7 @@ public final class KnowledgeImportService: Sendable {
         let (resolved, size, hash, extraction) = try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
         try Task.checkCancellation()
         let key = KnowledgeSourceFile.digest(Data(resolved.path.utf8))
+        let contentHash = KnowledgeService.contentHash(extraction.content)
         return try await queue.read { db in
             let source: KnowledgeSource?
             if let sourceID { source = try Self.source(sourceID, db: db) }
@@ -80,11 +81,16 @@ public final class KnowledgeImportService: Sendable {
             if let source, let existing {
                 let imported = try Self.revision(source.importedRevisionID, db: db)
                 if imported == nil || Self.fingerprint(existing) != Self.fingerprint(imported!.item) { disposition = .conflict }
-                else if source.hash == hash && source.profile == options.identity { disposition = .unchanged }
+                else if source.hash == hash && source.profile == options.identity && imported?.parser == extraction.parser { disposition = .unchanged }
                 else { disposition = .update }
             } else {
-                let duplicate = try KnowledgeItemRow.fetchOne(db, sql: "SELECT * FROM knowledge_items WHERE content=? LIMIT 1", arguments: [extraction.content])?.toItem()
-                disposition = duplicate == nil && !previews.contains(where: { $0.extraction.content == extraction.content }) ? .new : .duplicate
+                let duplicate: KnowledgeItem?
+                if let asset = extraction.pendingAssets.first {
+                    duplicate = try KnowledgeItemRow.fetchOne(db, sql: "SELECT i.* FROM knowledge_items i JOIN knowledge_assets a ON a.itemID=i.id WHERE a.id=? LIMIT 1", arguments: [asset.id])?.toItem()
+                } else {
+                    duplicate = try KnowledgeItemRow.fetchOne(db, sql: "SELECT * FROM knowledge_items WHERE (contentHash=? OR contentHash IS NULL) AND content=? LIMIT 1", arguments: [contentHash, extraction.content])?.toItem()
+                }
+                disposition = duplicate == nil && !previews.contains(where: { $0.extraction.content == extraction.content || $0.sourceHash == hash }) ? .new : .duplicate
                 let candidate = KnowledgeImportCandidate(path: resolved.path, rootPath: resolved.deletingLastPathComponent().path, size: Int64(size), supported: true)
                 return KnowledgeImportPreview(id: candidate.id, space: space, selectedURL: url, candidate: candidate, extraction: extraction, sourceHash: hash,
                     disposition: disposition, source: nil, existingItem: duplicate, expectedContentHash: duplicate.map(Self.fingerprint), options: options)
@@ -171,6 +177,17 @@ public final class KnowledgeImportService: Sendable {
                 }
                 guard preview.extraction.content.utf8.count <= KnowledgeDocumentExtractor.maximumContentBytes,
                       !preview.extraction.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw KnowledgeImportError.empty }
+                let imageBytes = preview.extraction.pendingAssets.reduce(0) { $0 + $1.contents.count }
+                var savedImageBytes = 0
+                for data in try Data.fetchAll(db, sql: "SELECT payload FROM knowledge_import_tasks WHERE batchID=?", arguments: [batchID.uuidString]) {
+                    let receipt = try JSONDecoder().decode(KnowledgeImportTask.self, from: data)
+                    guard receipt.state == .committed else { continue }
+                    let bytes = receipt.retainedImageBytes ?? 0
+                    guard (0...KnowledgeAsset.maximumBatchBytes).contains(bytes),
+                          savedImageBytes <= KnowledgeAsset.maximumBatchBytes - bytes else { throw KnowledgeImportError.corrupt }
+                    savedImageBytes += bytes
+                }
+                guard imageBytes <= KnowledgeAsset.maximumBatchBytes - savedImageBytes else { throw KnowledgeImportError.imageLimit }
                 let key = KnowledgeSourceFile.digest(Data(preview.candidate.path.utf8))
                 var source = try preview.source.flatMap { try Self.source($0.id, db: db) }
                 var item: KnowledgeItem
@@ -190,13 +207,18 @@ public final class KnowledgeImportService: Sendable {
                     try KnowledgeService.validateDestination(baseID: batch.baseID, folderID: batch.folderID, db: db)
                     if decision == .save {
                         guard try Data.fetchOne(db, sql: "SELECT payload FROM knowledge_sources WHERE sourceKey=?", arguments: [key]) == nil else { throw KnowledgeImportError.conflict }
-                        guard try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM knowledge_items WHERE content=?", arguments: [preview.extraction.content]) == 0 else { throw KnowledgeImportError.conflict }
+                        guard try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM knowledge_items WHERE (contentHash=? OR contentHash IS NULL) AND content=?", arguments: [KnowledgeService.contentHash(preview.extraction.content), preview.extraction.content]) == 0 else { throw KnowledgeImportError.conflict }
+                        for asset in preview.extraction.pendingAssets {
+                            guard try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM knowledge_assets WHERE id=?", arguments: [asset.id]) == 0 else { throw KnowledgeImportError.conflict }
+                        }
                     }
                     item = KnowledgeItem(title: preview.extraction.title, content: preview.extraction.content, baseId: batch.baseID, folderId: batch.folderID)
                     item.sortOrder = try KnowledgeService.nextOrder(in: "knowledge_items", db: db)
                     source = nil
                 }
                 var row = try KnowledgeItemRow(from: item); try row.save(db)
+                try KnowledgeService.syncTerms(item, in: db)
+                try KnowledgeService.saveAssets(preview.extraction.pendingAssets, itemID: item.id, db: db)
                 let sourceID = source?.id ?? UUID()
                 let revision = KnowledgeRevision(item: item, extraction: preview.extraction, origin: "import", sourceID: sourceID,
                     assetHash: preview.sourceHash, parentID: parentID)
@@ -210,7 +232,7 @@ public final class KnowledgeImportService: Sendable {
                     missing: false, suppressed: false, updatedAt: Date())
                 try db.execute(sql: "INSERT INTO knowledge_sources(id,itemID,sourceKey,payload) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET sourceKey=excluded.sourceKey,payload=excluded.payload", arguments: [updated.id.uuidString, item.id.uuidString, updated.key, try JSONEncoder().encode(updated)])
                 task.candidate = preview.candidate; task.candidate.bookmark = nil
-                task.state = .committed; task.revisionID = revision.id; task.errorCode = nil; task.updatedAt = Date()
+                task.state = .committed; task.revisionID = revision.id; task.retainedImageBytes = imageBytes; task.errorCode = nil; task.updatedAt = Date()
                 try Self.saveTask(task, db: db)
                 guard !cancelled.withLock({ $0 }) else { throw CancellationError() }
                 return revision.id
@@ -224,6 +246,15 @@ public final class KnowledgeImportService: Sendable {
         try await queue.read { db in
             try Data.fetchAll(db, sql: "SELECT payload FROM knowledge_sources WHERE itemID=? LIMIT 100", arguments: [itemID.uuidString])
                 .map { try JSONDecoder().decode(KnowledgeSource.self, from: $0) }
+        }
+    }
+
+    public func assetReader(itemID: UUID, pending: [KnowledgeAsset] = []) -> KnowledgeAssetReader { service.assetReader(itemID: itemID, pending: pending) }
+    public func historyService() -> KnowledgeHistoryService { .init(service: service, space: space) }
+
+    public func hasRevisions(itemID: UUID) async throws -> Bool {
+        try await queue.read { db in
+            try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM knowledge_revisions WHERE itemID=?)", arguments: [itemID.uuidString]) ?? false
         }
     }
 
@@ -289,9 +320,7 @@ public final class KnowledgeImportService: Sendable {
         try Data.fetchOne(db, sql: "SELECT payload FROM knowledge_revisions WHERE id=?", arguments: [id.uuidString]).map { try JSONDecoder().decode(KnowledgeRevision.self, from: $0) }
     }
     private static func saveRevision(_ value: KnowledgeRevision, db: Database) throws {
-        let payload = try JSONEncoder().encode(value)
-        guard payload.count <= 16 * 1024 * 1024 else { throw KnowledgeImportError.tooLarge }
-        try db.execute(sql: "INSERT INTO knowledge_revisions(id,itemID,createdAt,payload) VALUES(?,?,?,?)", arguments: [value.id.uuidString, value.item.id.uuidString, value.createdAt, payload])
+        try KnowledgeHistoryService.persist(value, in: db)
     }
     private static func saveTask(_ value: KnowledgeImportTask, db: Database) throws {
         try db.execute(sql: "INSERT INTO knowledge_import_tasks(id,batchID,payload) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", arguments: [value.id.uuidString, value.batchID.uuidString, try JSONEncoder().encode(value)])

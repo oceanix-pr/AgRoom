@@ -25,7 +25,7 @@
 "agents.form.nickname" = "Apodo";
 "agents.form.nickname.help" = "Nombre visible; si está vacío, se usa el nombre.";
 "agents.form.nickname.placeholder" = "Opcional, se usa como nombre visible";
-"agents.form.persona.help" = "Cuando se establece, cada respuesta comienza con un saludo \"XX来帮您\" que coincide con la personalidad y varía en redacción cada vez.";
+"agents.form.persona.help" = "La personalidad y el estilo afectan la redacción. El idioma y el formato de la tarea tienen prioridad; los resultados delegados omiten saludos.";
 "agents.form.personality" = "Personalidad";
 "agents.form.personality.none" = "No establecido";
 "agents.form.prompt" = "Prompt del sistema";
@@ -38,9 +38,9 @@
 "agents.model.unavailable.help" = "El proveedor de este agente estaba deshabilitado, eliminado o no se pudo cargar. Habilítelo en Configuración o elija otro proveedor aquí. El agente no cambiará de proveedor en silencio.";
 "agents.required" = "Requerido";
 "agents.role.help" = "Los agentes son especialistas delegados por el despachador, incluidos los trabajadores del equipo. Su proveedor y modelo pueden configurarse de forma independiente; los permisos y los presupuestos de tareas provienen de la tarea principal.";
-"agents.skills.all_available" = "Sin habilidades montadas: todas disponibles";
+"agents.skills.all_available" = "Todas las habilidades activas disponibles";
 "agents.skills.empty" = "La biblioteca de habilidades está vacía. Primero cree habilidades en la página de Habilidades.";
-"agents.skills.hint" = "Sin habilidades montadas, el agente puede usar todas las habilidades habilitadas; una vez montadas, solo las habilidades seleccionadas están disponibles para él.";
+"agents.skills.hint" = "Elige todas las habilidades activas, habilidades específicas o ninguna. Una selección vacía no permite habilidades.";
 "agents.skills.mounted_count" = "%d habilidad(es) montada(s)";
 "agents.tab.skills" = "Habilidades";
 "app.exit.active.message" = "Una conversación aún se está ejecutando o guardando y no puede continuar en segundo plano. Mantenga AgRoom abierto hasta que termine, o deténgala en la conversación y espere a que se complete la detención antes de salir.";
@@ -241,6 +241,26 @@
 "apps.script.run" = "Ejecutar función Python";
 "apps.script.saveArtifact" = "Guardar en archivos de la aplicación";
 "apps.script.selectFile" = "Seleccionar un archivo de aplicación importado";
+"apps.image.choose" = "Elegir imagen…";
+"apps.control.choose" = "Elegir…";
+"apps.control.font" = "Elegir fuente…";
+"apps.control.fontFile" = "Importar archivo de fuente";
+"apps.control.fontUnavailable" = "El archivo de fuente no está disponible. Elige otra fuente o importa un archivo.";
+"apps.control.folder" = "Elegir carpeta…";
+"apps.control.required" = "Este campo es obligatorio.";
+"apps.control.length" = "Introduce entre %d y %d caracteres o elementos.";
+"apps.control.invalid" = "Revisa el campo «%@» y vuelve a intentarlo.";
+"apps.control.number" = "Introduce un número finito válido.";
+"apps.control.invalidTree" = "El árbol contiene un ciclo o falta un elemento superior. Corrige los datos.";
+"apps.control.previewUnavailable" = "Elige un archivo de la app o genera un resultado para previsualizar.";
+"apps.control.exportDetails" = "Exportar este archivo (%@) a la ubicación elegida.";
+"apps.control.exported" = "Archivo exportado";
+"apps.template.controls" = "Controles nativos";
+"apps.image.replace" = "Cambiar imagen…";
+"apps.image.clear" = "Quitar selección";
+"apps.image.unavailable" = "Esta imagen no está disponible. Elige otra imagen o quita la selección.";
+"apps.image.unreadable" = "No se pudo abrir la imagen. Elige una imagen legible de hasta 16 MiB y 100 megapíxeles.";
+"apps.image.previewCapacity" = "La memoria de la vista previa está llena. Quita otra imagen y vuelve a intentarlo.";
 "apps.script.source" = "Código fuente Python";
 "apps.script.stop" = "Detener";
 "apps.script.stopped" = "Operación detenida";
@@ -334,7 +354,7 @@
 "chat.ask.submit" = "Enviar";
 "chat.ask.title" = "Se Necesita Su Entrada";
 "chat.ask.unselected" = "No seleccionado";
-"chat.attach.add" = "Agregar adjunto (imagen/audio para OCR o transcripción)";
+"chat.attach.add" = "Adjuntar un archivo, una imagen, un vídeo o audio";
 "chat.attach.paste_failed" = "No se pudo pegar la imagen. Cópiela de nuevo o elija el archivo con el botón de adjunto.";
 "chat.autoReview.a11y" = "Revisión automática: %@";
 "chat.autoReview.hint" = "Se aplica inmediatamente a las acciones pendientes y futuras en esta conversación. Las confirmaciones estrictas siempre requieren aprobación.";
@@ -1026,7 +1046,7 @@
 "help.faq.skills.desc" = "Describe en el chat qué debe hacer y el agente redactará un SKILL.md para que lo revises; también puedes importar un paquete existente.";
 "help.faq.skills.title" = "¿Cómo creo una habilidad?";
 "help.faq.todos.desc" = "Las tareas coincidentes conservan tus cambios, su estado de finalización y el vínculo con Recordatorios. Las fechas relativas se calculan desde la fecha registrada del evento. Si no se conoce, se conserva la expresión original para que la revises.";
-"help.faq.todos.title" = "¿Qué sucede cuando extraigo elementos de acción nuevamente?";
+"help.faq.todos.title" = "¿Qué pasa si vuelvo a desglosar las tareas?";
 "help.firstUse" = "Guía de primer uso";
 "help.firstUse.1.desc" = "Elige un espacio en la parte superior de la barra lateral. Tus conversaciones, conocimientos, notas y habilidades se guardan en ese espacio.";
 "help.firstUse.1.title" = "Elige Personal o Trabajo";
@@ -1077,7 +1097,7 @@
 "help.tour.knowledge" = "Bibliotecas, carpetas y documentos con búsqueda de texto completo, importación de archivos y conocimiento generado por IA.";
 "help.tour.mail" = "Cliente de correo de tres columnas: buzón y carpetas, lista de mensajes, detalle del mensaje. Redactar y responder en una ventana separada.";
 "help.tour.memory" = "Memoria a largo plazo; las entradas habilitadas se inyectan en el contexto del despachador y pueden ser recuperadas por las herramientas.";
-"help.tour.notes" = "Registrar, transcribir y resumir notas, extraer elementos de acción, y revisar su evidencia fuente y plazos.";
+"help.tour.notes" = "Transcribe una grabación, resúmela, desglósala en tareas y revisa sus fuentes y plazos.";
 "help.tour.scheduled" = "Establecer tareas programadas de solo lectura mientras AgRoom está en ejecución. Revisar activadores, próximas ejecuciones, ocurrencias perdidas o omitidas, resultados y acciones de seguimiento.";
 "help.tour.settings" = "Gestionar preferencias generales, proveedores, comportamiento del asistente, conocimiento y memoria, automatización, permisos y copias de seguridad, con el ámbito mostrado para cada configuración.";
 "help.tour.team" = "Revisar planes, subtareas, verificación y cambios de archivos. Reintentar tareas de solo lectura en su espacio de trabajo original grabado.";
@@ -1189,7 +1209,7 @@
 "knowledge.import.encoding.automatic" = "Automática (UTF-8 / UTF-16 con BOM)";
 "knowledge.import.error.archiveInvalid" = "No se pudo leer el archivo comprimido. Verifique su integridad y reintente.";
 "knowledge.import.error.changed" = "El archivo o las opciones de extracción cambiaron después de la vista previa. Extraiga y revise nuevamente.";
-"knowledge.import.error.conflict" = "El conocimiento o su fuente cambiaron después de la vista previa. Extraiga nuevamente y revise el conflicto.";
+"knowledge.import.error.conflict" = "El contenido cambió desde que se abrió. Conserva el borrador, vuelve a abrir la entrada o extrae el origen de nuevo y revisa los cambios antes de combinarlos.";
 "knowledge.import.error.converterMissing" = "El convertidor requerido no está disponible. Verifique la configuración y reintente.";
 "knowledge.import.error.corrupt" = "El formato del archivo está dañado o el rango de páginas no es válido. Verifique el archivo y el rango de páginas del PDF.";
 "knowledge.import.error.empty" = "No se extrajo texto. Habilite OCR para escaneos o reemplace un archivo en blanco o dañado.";
@@ -1219,7 +1239,7 @@
 "knowledge.import.job.retry" = "Reintentar la extracción de conocimiento";
 "knowledge.import.job.saveResult" = "Se guardaron %d archivos; se omitieron %d; fallaron %d.";
 "knowledge.import.lastPage" = "Última página del PDF";
-"knowledge.import.limits" = "Las páginas comienzan en 1; deje en blanco para todas las páginas. Hasta 50 archivos por lote, 32 MB y 200 páginas por archivo; el texto extraído está limitado a 4 MB por archivo y 16 MB por lote. Extraiga de nuevo después de cambiar las opciones.";
+"knowledge.import.limits" = "Las páginas empiezan en 1; deja en blanco para todas. Hasta 50 archivos, 16 MB de texto y 64 MB de imágenes por lote; 32 MB, 200 páginas y 4 MB de texto por archivo. Máximo 10 MB por imagen. Extrae de nuevo tras cambiar las opciones.";
 "knowledge.import.ocr" = "OCR";
 "knowledge.import.ocr.automatic" = "Detectar páginas escaneadas";
 "knowledge.import.ocr.force" = "Aplicar OCR a cada página";
@@ -1230,7 +1250,7 @@
 "knowledge.import.preview.title" = "Revisar fuentes antes de importar";
 "knowledge.import.reextract" = "Extraer todo de nuevo";
 "knowledge.import.reselect" = "Seleccionar archivos y revisar de nuevo";
-"knowledge.import.retention" = "Las versiones extraídas y las rutas de los archivos fuente se guardan. Tú gestionas los archivos originales; el conocimiento y las versiones guardados siguen siendo legibles después de eliminar los originales. Selecciona un archivo de nuevo para extraerlo otra vez.";
+"knowledge.import.retention" = "Las imágenes originales se guardan con la entrada. Los demás formatos conservan las versiones extraídas y las rutas de origen. La pérdida del origen no elimina el contenido guardado. Vuelve a seleccionar el origen para actualizarlo.";
 "knowledge.import.row.extracting" = "Extrayendo";
 "knowledge.import.row.failed" = "Error; reintento disponible";
 "knowledge.import.row.ready" = "Listo para revisar";
@@ -1273,11 +1293,11 @@
 "knowledge.source.state.failed" = "La comprobación de la fuente falló. Reintenta o selecciona el archivo de nuevo.";
 "knowledge.source.state.missing" = "El archivo original falta. El conocimiento y las versiones guardados siguen disponibles; localiza de nuevo la fuente.";
 "knowledge.source.state.needsSelection" = "No se puede leer la fuente. Seleccione el archivo nuevamente para otorgar acceso.";
-"knowledge.source.title" = "Fuente y versiones extraídas";
+"knowledge.source.title" = "Fuentes y versiones";
 "knowledge.source.update" = "Seleccionar fuente y actualizar";
 "knowledge.source.version.help" = "Este es el texto guardado en ese momento. Seleccione el texto para copiarlo; no se vuelve a leer el archivo original.";
 "knowledge.source.version.latest" = "Última versión guardada";
-"knowledge.source.versions" = "Versiones extraídas y editadas recientes";
+"knowledge.source.versions" = "Versiones del contenido";
 "knowledge.unfiled" = "Sin clasificar";
 "knowledge.view" = "Ver";
 "mail.account.add" = "Agregar cuenta";
@@ -1918,7 +1938,7 @@
 "mail.presets.newReply" = "Nueva plantilla de respuesta";
 "mail.presets.newSignature" = "Nueva firma";
 "mail.presets.none" = "Sin firma predeterminada";
-"mail.presets.previewHint" = "Insertar añade este texto. Reemplazar cambia el cuerpo o la firma sin cambios que se muestra en este borrador. Se conservan los destinatarios, el texto citado y los archivos adjuntos.";
+"mail.presets.previewHint" = "Insertar añade el contenido con su formato e imágenes. Reemplazar modifica el cuerpo o la firma sin cambios. Se conservan los destinatarios y el texto citado; se eliminan las imágenes que pertenecen solo a la firma reemplazada.";
 "mail.presets.replaceBody" = "Reemplazar cuerpo";
 "mail.presets.replaceSignature" = "Reemplazar firma";
 "mail.presets.text" = "Contenido de texto sin formato";
@@ -2015,7 +2035,7 @@
 "mail.signature.noFolder" = "No se encontró ninguna carpeta de Enviados o Borradores en esta cuenta.";
 "mail.signature.noMessages" = "Este buzón no tiene mensajes recientes. Selecciona otro buzón o guarda un borrador en webmail y actualiza.";
 "mail.signature.noText" = "Este mensaje no tiene texto de firma para seleccionar. Elija otro mensaje o ingrese la firma manualmente.";
-"mail.signature.selectText" = "Seleccione las líneas que desea usar como su firma. Puede editar el texto antes de guardar.";
+"mail.signature.selectText" = "Seleccione el texto y los marcadores de imagen para su firma. Se conservan el formato compatible, los enlaces y las imágenes incrustadas.";
 "mail.signature.useDefault" = "Usar de forma predeterminada para %@";
 "mail.signature.useSelection" = "Usar texto seleccionado";
 "mail.signature.webmailHint" = "Elija un mensaje enviado que contenga su firma. Para importar la firma actual de webmail, guarde un nuevo borrador que contenga únicamente la firma en webmail y luego selecciónelo aquí.";
@@ -2177,8 +2197,8 @@
 "menu.toggle_sidebar" = "Contraer o expandir barra lateral";
 "model.parameters.add_provider" = "Añade primero un proveedor de modelos.";
 "model.parameters.auto" = "Automático";
-"model.parameters.auto_context" = "Usar el presupuesto de contexto predeterminado";
-"model.parameters.auto_output" = "Establecer el límite de respuesta automáticamente";
+"model.parameters.auto_context" = "Usar el presupuesto máximo de contexto del modelo";
+"model.parameters.auto_output" = "Usar el presupuesto máximo de respuesta del modelo";
 "model.parameters.auto_reasoning_budget" = "Usar el presupuesto de razonamiento predeterminado";
 "model.parameters.auto_temperature" = "Usar temperatura predeterminada";
 "model.parameters.capabilities" = "Capacidades del modelo";
@@ -2186,12 +2206,12 @@
 "model.parameters.coding" = "Programación";
 "model.parameters.context" = "Ventana de contexto (tokens)";
 "model.parameters.context_budget" = "Límite de entrada de contexto (tokens)";
-"model.parameters.context_help" = "Predeterminado: 256.000 tokens; rango manual: 4.096–1.048.576. Incluye prompts del sistema, historial, imágenes y contenido de herramientas. Se reduce para ajustarse a la capacidad conocida del modelo; los límites de modelos desconocidos siguen siendo verificados por el proveedor.";
+"model.parameters.context_help" = "El modo automático usa la capacidad conocida del modelo y reserva espacio para la respuesta y el protocolo. Si los límites son desconocidos, usa un presupuesto compatible. Rango manual: 4.096–1.048.576 tokens, incluidos los prompts del sistema, el historial, las imágenes y las herramientas.";
 "model.parameters.context_section" = "Presupuesto de contexto local";
 "model.parameters.effective_context" = "Presupuesto de entrada efectivo: %d tokens; se reserva espacio para la respuesta y la sobrecarga del protocolo.";
 "model.parameters.effective_output" = "Hasta %d tokens por respuesta. Cada solicitud también tiene en cuenta su entrada y presupuesto de tarea.";
 "model.parameters.execution" = "Política de ejecución de la aplicación";
-"model.parameters.execution_help" = "Límites de la aplicación: pasos de herramientas 2–200, pasos de subagente 2–100 e historial 2–500 mensajes. El historial también respeta el presupuesto de tokens de contexto.";
+"model.parameters.execution_help" = "Los valores predeterminados son los máximos de la aplicación: 200 pasos de herramientas, 100 de agentes y 500 mensajes de historial. Se siguen aplicando los presupuestos de contexto y de tarea explícitos. Puedes reducirlos manualmente.";
 "model.parameters.footer" = "El modo automático utiliza el límite de salida conocido del modelo o el valor predeterminado del flujo de trabajo cuando el límite es desconocido. Cada respuesta debe ajustarse al presupuesto de contexto y tarea restante.";
 "model.parameters.image_hint" = "Los modelos de imagen generan o editan imágenes en el modo chat. Los tokens de respuesta, la temperatura y los ajustes de razonamiento no se aplican a este modelo.";
 "model.parameters.inputs" = "Tipos de entrada";
@@ -2216,7 +2236,7 @@
 "model.parameters.refresh_failed" = "No se pudieron actualizar las capacidades. Se conservan los límites en caché; los valores desconocidos se pueden establecer manualmente.";
 "model.parameters.request_context_budget" = "Presupuesto de entrada de contexto para esta ejecución: %d tokens";
 "model.parameters.request_generation" = "Límite de salida %d tokens · Razonamiento %@";
-"model.parameters.reset" = "Restablecer este modelo a la configuración automática";
+"model.parameters.reset" = "Restaurar los valores máximos predeterminados de este modelo";
 "model.parameters.routing" = "El enrutamiento automático utiliza un límite conservador en los endpoints disponibles.";
 "model.parameters.save_failed" = "No se pudieron guardar los parámetros. Edita el valor y reintenta.";
 "model.parameters.scope" = "La configuración se aplica a este proveedor y modelo a partir de la próxima ejecución. Actualizar las capacidades del modelo conserva la configuración manual.";
@@ -2305,7 +2325,7 @@
 "nav.tools" = "Herramientas";
 "nav.usage" = "Uso";
 "nav.wechat" = "WeChat";
-"notes.actions" = "Acciones de nota";
+"notes.actions" = "Más";
 "notes.addTodo" = "Agregar acción";
 "notes.archive" = "Archivar";
 "notes.archived" = "Archivado";
@@ -2344,7 +2364,7 @@
 "notes.dictionary.name" = "Nombre del diccionario";
 "notes.dictionary.new" = "Nuevo diccionario";
 "notes.due" = "Fecha de vencimiento";
-"notes.empty" = "Cree una nota y luego importe texto, imágenes, audio o video.";
+"notes.empty" = "Inicia una grabación o arrastra archivos de audio o vídeo aquí. Cada archivo crea una nota de reunión independiente.";
 "notes.engine" = "Utiliza el servicio de reconocimiento de voz del sistema macOS existente.";
 "notes.engine.cloud" = "Transcripción en la nube";
 "notes.engine.system" = "Voz del sistema";
@@ -2356,7 +2376,7 @@
 "notes.error.title" = "Error en la operación de la nota";
 "notes.exit.failed" = "Las notas o grabaciones no se pudieron guardar de forma segura. La aplicación permanece abierta. Verifique el error de la nota o el material de recuperación antes de volver a cerrar.";
 "notes.export" = "Exportar";
-"notes.extract" = "Acciones de extracción";
+"notes.extract" = "Desglosar tareas";
 "notes.image.arrow" = "Flecha";
 "notes.image.bold" = "Negrita";
 "notes.image.color" = "Color";
@@ -2390,9 +2410,9 @@
 "notes.knowledge" = "Publicar en la base de conocimientos de este espacio";
 "notes.language" = "Idioma de transcripción";
 "notes.language.auto" = "Detectar idioma";
-"notes.legacy.collection" = "Vista previa de una colección de Memonta…";
-"notes.legacy.hint" = "Selecciona una entrada o una carpeta de biblioteca. Revisa las entradas e importa el contenido multimedia por lotes. Para continuar tras cancelar, vuelve a seleccionar la carpeta; las entradas ya importadas que no hayan cambiado se omiten. El texto cifrado puede requerir la clave original de Memonta guardada en el Llavero, a la que se accede en modo de solo lectura.";
-"notes.legacy.import" = "Importar una carpeta de entradas de Memonta";
+"notes.legacy.collection" = "Vista previa de una colección de Memozia / Memonta…";
+"notes.legacy.hint" = "Selecciona una entrada o una carpeta de biblioteca. Revisa las entradas e importa el contenido multimedia por lotes. Para continuar tras cancelar, vuelve a seleccionar la carpeta; las entradas ya importadas que no hayan cambiado se omiten. El texto cifrado puede requerir la clave original de Memozia / Memonta guardada en el Llavero, a la que se accede en modo de solo lectura.";
+"notes.legacy.import" = "Importar una carpeta de entradas de Memozia / Memonta";
 "notes.local.models" = "Modelos y voces locales";
 "notes.mcp" = "MCP de solo lectura";
 "notes.mcp.copy" = "Copiar configuración del cliente";
@@ -2456,7 +2476,7 @@
 "notes.protected.confirm" = "Repetir contraseña";
 "notes.protected.continue" = "Elegir ubicación del archivo…";
 "notes.protected.export" = "Exportar archivo protegido con contraseña…";
-"notes.protected.hint" = "Archivo cifrado compatible con Memonta. Utiliza al menos 12 caracteres. La contraseña nunca se guarda; consérvala para restaurar este archivo. Cada nota importada se revisa y recibe una nueva identidad.";
+"notes.protected.hint" = "Importa copias de Memozia y Memonta protegidas con contraseña. Las exportaciones usan el formato .memontabackup. Guarda la contraseña de al menos 12 caracteres para la recuperación.";
 "notes.protected.import" = "Importar archivo protegido con contraseña…";
 "notes.protected.password" = "Contraseña";
 "notes.record" = "Grabar";
@@ -2530,7 +2550,7 @@
 "notes.settings.startMuted" = "Silenciar micrófono al iniciar la grabación";
 "notes.settings.storage" = "%d notas · %d archivos adjuntos · %@ de contenido (excluye índices de base de datos y fragmentos de recuperación)";
 "notes.settings.title" = "Notas y grabación";
-"notes.settings.todo.prompt" = "Indicación de extracción de tareas (en blanco usa el valor predeterminado)";
+"notes.settings.todo.prompt" = "Instrucciones para desglosar tareas (vacío para usar las predeterminadas)";
 "notes.settings.transcription" = "Transcripción";
 "notes.settings.voiceprint.consent" = "Permitir la creación y comparación de huellas vocales en este espacio (datos personales sensibles)";
 "notes.source" = "Contenido de origen";
@@ -2560,10 +2580,10 @@
 "notes.speech.voice" = "Voz";
 "notes.status.raw" = "Nota original";
 "notes.status.summary" = "Resumida";
-"notes.status.todos" = "Tareas extraídas";
+"notes.status.todos" = "Tareas listas";
 "notes.step.summary" = "Generar resumen";
 "notes.step.title" = "Generar título";
-"notes.step.todos" = "Extraer tareas";
+"notes.step.todos" = "Desglosar tareas";
 "notes.step.transcription" = "Transcribir y ejecutar análisis de hablantes habilitado";
 "notes.step.visual" = "Analizar imágenes o fotogramas clave de video";
 "notes.stop" = "Detener y guardar";
@@ -2604,7 +2624,7 @@
 "notes.todo.priority.9" = "Baja";
 "notes.todo.source" = "Ir al segmento de origen";
 "notes.todos" = "Acciones";
-"notes.todos.empty" = "Extrae tareas de esta nota o añade una manualmente.";
+"notes.todos.empty" = "Pulsa «Desglosar tareas» o añade una tarea manualmente.";
 "notes.tools" = "Procesamiento y recuperación";
 "notes.transcribe" = "Transcribir";
 "notes.transcript" = "Transcripción";
@@ -2979,8 +2999,8 @@
 "product.context.attachment.warning" = "No se pudo archivar el adjunto; se hace referencia a su ubicación original: %@. Vuelva a adjuntarlo si se ha movido o el acceso ha expirado.";
 "product.context.counts" = "Historial: %d incluidos, %d omitidos, %d truncados";
 "product.context.estimate.help" = "Estimado a partir de la solicitud, incluidas instrucciones, entrada, herramientas, imágenes e historial; este no es el uso facturado. El historial truncado conserva su inicio, no un resumen semántico.";
-"product.context.files.help" = "Los adjuntos no imagen se referencian por ruta; los pasos de las herramientas muestran si se leyeron. Las fuentes de conocimiento aparecen debajo de la respuesta.";
-"product.context.image.omitted" = "Imagen omitida: %@ (inlegible, demasiado grande o no compatible)";
+"product.context.files.help" = "El total de imágenes incluye fotogramas de vídeo. Los demás archivos se indican mediante su ruta. Los pasos de las herramientas muestran qué archivos se leyeron. Las fuentes aparecen debajo de la respuesta.";
+"product.context.image.omitted" = "Se omitieron imágenes o fotogramas (%@). Es posible que el archivo no se pueda leer, supere el límite o no sea compatible con el modelo.";
 "product.context.memory" = "Referencia de memoria: %@";
 "product.context.quote" = "Citar contenido completo";
 "product.context.quote.prefix" = "Por favor, consulte de nuevo este contenido original:";
@@ -3236,6 +3256,7 @@
 "project.knowledge.all" = "Usar todo el conocimiento en este espacio";
 "project.knowledge.all.short" = "Todo el conocimiento";
 "project.knowledge.count" = "%d bases de conocimiento";
+"project.knowledge.none" = "Ninguna base seleccionada";
 "project.knowledge.empty" = "No hay bases de conocimiento en este espacio.";
 "project.knowledge.limit" = "%d / 128 bases de conocimiento";
 "project.knowledge.missing" = "La base de conocimiento seleccionada no está disponible: %@";
@@ -3575,8 +3596,8 @@
 "settings.dispatcher.schedules" = "Habilitar tareas programadas (solo lectura)";
 "settings.dispatcher.schedules.desc" = "Ejecute tareas de solo lectura según un horario mientras AgRoom está en ejecución. Cerrar la ventana es aceptable; salir con ⌘Q o cerrar sesión detiene la programación. Las ejecuciones sin supervisión nunca aprueban automáticamente confirmaciones ni escriben archivos.";
 "settings.dispatcher.subagentSteps" = "Presupuesto de pasos del subagente (pasos del subagente)";
-"settings.dispatcher.team" = "Habilitar tareas del equipo (beta de solo lectura)";
-"settings.dispatcher.team.desc" = "Permite que el despachador ejecute subtareas de investigación independientes en 2–4 subagentes de solo lectura en paralelo. Los trabajadores no pueden escribir archivos, ejecutar shell, enviar correos electrónicos ni preguntar al usuario. Añade coste de tokens; se aplica en el siguiente turno.";
+"settings.dispatcher.team" = "Habilitar tareas del equipo";
+"settings.dispatcher.team.desc" = "Admite trabajo en paralelo, relevos secuenciales y redacción con revisión. Solo lectura por defecto; la escritura de archivos requiere activación adicional y aprobación individual. Aumenta el uso del modelo; se aplica en el siguiente turno.";
 "settings.dispatcher.teamWrites" = "Permitir escrituras de archivos del equipo (aprobación por escritura)";
 "settings.dispatcher.teamWrites.desc" = "Los trabajadores pueden escribir archivos de texto UTF-8 dentro del espacio de trabajo de la conversación actual. Cada escritura aparece en la bandeja de aprobación de Colaboración y espera tu decisión. Sin shell, eliminaciones, correos electrónicos ni escrituras fuera del espacio de trabajo. Se aplica en el siguiente turno.";
 "settings.dispatcher.temperature" = "Temperatura";
@@ -3861,10 +3882,10 @@
 "skills.import.preview.overwrite" = "⚠️ Ya existe una habilidad con el mismo nombre. La importación la sobrescribirá (la versión anterior se guarda en versiones/ y se puede revertir desde el Historial de versiones)";
 "skills.import.preview.title" = "Importar paquete de habilidad";
 "skills.reveal" = "Mostrar en Finder";
-"skills.rewrite.action" = "Iniciar reescritura";
+"skills.rewrite.action" = "Generar vista previa";
 "skills.rewrite.action.short" = "Reescritura por IA";
 "skills.rewrite.dirty_hint" = "Guarda tus cambios antes de usar la reescritura por IA";
-"skills.rewrite.hint" = "Se regenera a partir del contenido actual de la habilidad y tus notas de mejora; sobrescribe SKILL.md y los scripts en su ubicación, se conservan otros archivos de recursos";
+"skills.rewrite.hint" = "Describe las mejoras y revisa los cambios generados antes de aplicarlos.";
 "skills.rewrite.log.applied" = "Reescritura de la habilidad completada";
 "skills.rewrite.suggest" = "Sugerir mejoras (IA)";
 "skills.rewrite.title" = "Reescritura de habilidad por IA";
@@ -3918,10 +3939,10 @@
 "team.artifacts" = "Artefactos";
 "team.artifacts.empty" = "No se almacenaron artefactos.";
 "team.budget.reservation_failed" = "El presupuesto restante del equipo no puede cubrir la próxima solicitud del modelo (entrada estimada más salida máxima); esto puede ocurrir antes de usar cualquier token. Reduce el límite de salida, reduce la concurrencia o divide la tarea, y luego reintenta.";
-"team.delete_confirm.message" = "¿Eliminar “%@”? Se eliminarán del espacio el informe de tarea almacenado, los artefactos y las instantáneas de escritura de archivos.";
+"team.delete_confirm.message" = "¿Eliminar el informe y los resultados de «%@»? Las instantáneas de escritura se conservan para la recuperación.";
 "team.delete_confirm.title" = "¿Eliminar tarea del equipo?";
 "team.empty" = "No hay tareas del equipo";
-"team.empty.desc" = "Habilita las tareas del equipo en Ajustes → Herramientas y automatización, y luego haz una pregunta con cadenas de investigación independientes.";
+"team.empty.desc" = "Pulsa Iniciar colaboración y elige trabajo en paralelo, relevos secuenciales, redacción y revisión o un flujo personalizado.";
 "team.error.budget" = "La tarea del equipo se quedó sin presupuesto. Revisa el resultado parcial antes de iniciar una nueva tarea con un presupuesto mayor.";
 "team.error.no_agent" = "No hay ningún agente habilitado que pueda ejecutar esta tarea. Habilita un agente en Agentes y luego reintenta.";
 "team.error.plan" = "El plan del equipo no es válido. Revisa la tarea y envía un plan corregido.";
@@ -4240,3 +4261,279 @@
 "workspace.reveal" = "Mostrar en Finder";
 "workspace.reveal.missing" = "La carpeta del espacio de trabajo ya no existe. Es posible que se haya movido o eliminado.";
 "workspace.switch.blocked" = "Termina o detén la tarea actual antes de cambiar su espacio de trabajo.";
+"notes.meeting.online" = "Grabar reunión en línea";
+"notes.meeting.inPerson" = "Grabar reunión presencial";
+"notes.meeting.import" = "Importar audio o vídeo de una reunión";
+"notes.meeting.write" = "Escribir una nota";
+"notes.entry.languages" = "Idiomas de la nota";
+"notes.entry.inherit" = "Usar ajustes del espacio";
+"notes.entry.output" = "Idioma de respuesta de la IA";
+"notes.entry.output.default" = "Seguir la instrucción";
+"notes.search.empty" = "No hay notas que coincidan";
+"notes.source.choose" = "Elegir la grabación de esta transcripción";
+"notes.source.unavailable" = "La grabación de esta transcripción no está disponible.";
+"notes.playback.pause" = "Pausar";
+"notes.entry.output.source" = "Usar el idioma de origen";
+"notes.meeting.import.short" = "Importar reunión";
+"notes.capture.imageTitle" = "Nota de imagen %@";
+"notes.capture.pasteImage" = "Pegar imagen";
+"notes.capture.insertImage" = "Insertar imagen…";
+"notes.capture.imageUnavailable" = "Selecciona o copia una imagen legible e inténtalo de nuevo.";
+"notes.status.transcribed" = "Transcrito";
+"notes.status.untranscribed" = "Sin transcribir";
+"notes.mode" = "Modo de notas";
+"notes.mode.standard" = "Estándar";
+"notes.mode.pro" = "Profesional";
+"notes.retranscribe" = "Volver a transcribir";
+"notes.transcript.empty" = "Todavía no hay transcripción.";
+"notes.kind.text" = "Nota de texto";
+"notes.kind.image" = "Nota con imagen";
+"notes.kind.audio" = "Grabación de audio";
+"notes.kind.video" = "Grabación de vídeo";
+"notes.tab.visual" = "Imágenes";
+"notes.todos.needsSummary" = "Genera un resumen para desglosarlo en tareas o añade una manualmente.";
+"notes.summary.needsTranscript" = "Se necesita una transcripción para generar un resumen.";
+"notes.summary.needsText" = "Añade texto, importa un archivo de texto o reconoce el texto de una imagen para generar un resumen.";
+"model.parameters.unknown_limits" = "Algunos límites del modelo son desconocidos. Los valores automáticos usan presupuestos compatibles. Actualiza las capacidades o establece los límites manualmente.";
+"model.parameters.reasoning_help" = "Se usa por defecto el nivel de razonamiento confirmado más alto. Selecciona Predeterminado para usar el ajuste del proveedor.";
+
+"apps.control.lower" = "Inferior";
+"apps.control.upper" = "Superior";
+"apps.control.start" = "Inicio";
+"apps.control.end" = "Fin";
+"apps.control.newRow" = "Nueva fila";
+"apps.control.addRow" = "Añadir fila";
+"apps.control.deleteRows" = "Eliminar filas elegidas";
+"apps.control.columns" = "Columnas";
+"apps.control.constraint" = "Revisa este valor e inténtalo de nuevo.";
+"apps.dialog.previous" = "Anterior";
+"apps.dialog.next" = "Siguiente";
+"apps.dialog.commit" = "Confirmar";
+"apps.editor.find" = "Buscar";
+"apps.navigation.select" = "Selecciona un elemento";
+"apps.font.size" = "Tamaño: %d";
+"apps.font.bold" = "Negrita";
+"apps.font.italic" = "Cursiva";
+"apps.font.underline" = "Subrayado";
+"apps.font.strike" = "Tachado";
+"apps.font.alignment" = "Alineación";
+"apps.font.lineSpacing" = "Interlineado";
+"apps.font.color" = "Color";
+"apps.font.leading" = "Izquierda";
+"apps.font.center" = "Centro";
+"apps.font.trailing" = "Derecha";
+"apps.font.justified" = "Justificado";
+"apps.font.sample" = "El veloz zorro marrón · 0123456789";
+"apps.canvas.tool" = "Herramienta";
+"apps.canvas.select" = "Seleccionar";
+"apps.canvas.rectangle" = "Rectángulo";
+"apps.canvas.ellipse" = "Elipse";
+"apps.canvas.line" = "Línea";
+"apps.canvas.freehand" = "Trazo libre";
+"apps.canvas.text" = "Texto";
+"apps.canvas.image" = "Imagen";
+"apps.canvas.erase" = "Borrar";
+"apps.template.workbench" = "Taller nativo";
+
+"apps.editor.format" = "Formato";
+
+"agents.skills.scope" = "Acceso a habilidades";
+
+"agents.skills.scope.none" = "Sin habilidades";
+
+"agents.skills.scope.selected" = "Habilidades específicas";
+
+"agents.skills.scope.all" = "Todas las habilidades activas";
+
+"knowledge.image.add" = "Insertar imágenes";
+
+"knowledge.image.help" = "Selecciona, arrastra o pega imágenes. Máximo 10 MB por imagen y 32 MB por entrada, incluidas las versiones guardadas. Los originales se guardan con la entrada; al cancelar no se conservan imágenes nuevas.";
+
+"knowledge.image.pending" = "%d imágenes pendientes de guardar";
+
+"knowledge.image.limit" = "Añade hasta 16 imágenes a la vez. Divide las selecciones más grandes.";
+
+"knowledge.import.warning.imageWithoutText" = "No se reconoció texto. Puedes guardar la imagen original y añadir una descripción después.";
+
+"mail.compose.format.strikethrough" = "Tachado";
+
+"mail.compose.format.link" = "Añadir o quitar un enlace";
+
+"mail.compose.insertImages" = "Insertar imágenes en el cuerpo";
+
+"knowledge.import.error.imageLimit" = "Límite de imágenes superado: 10 MB por imagen y 32 MB por entrada, incluidas las versiones guardadas. Comprime las imágenes o usa menos. Crea otra entrada si las imágenes históricas ocupan el límite.";
+
+// Team workflows
+"team.create" = "Iniciar colaboración";
+"team.create.workspace" = "Espacio de trabajo";
+"team.create.goal" = "Objetivo de la tarea";
+"team.create.limit" = "%d / %d caracteres";
+"team.create.no_agents" = "No hay agentes habilitados en este espacio. Habilita al menos uno en la página Agentes.";
+"team.create.handoff" = "Prepara un borrador en un chat nuevo del espacio de trabajo seleccionado. Al enviarlo comienza la ejecución; los archivos siguen las reglas de aprobación del chat.";
+"team.create.prepare" = "Preparar borrador";
+"team.create.workspace_changed" = "El espacio de trabajo seleccionado ha cambiado. Cierra esta ventana y vuelve a seleccionarlo.";
+"team.create.prompt" = "Usa el flujo de colaboración «%@» para completar este objetivo:\n%@";
+"team.workflow" = "Flujo de trabajo";
+"team.workflow.parallel" = "Trabajo en paralelo";
+"team.workflow.parallel.desc" = "Los agentes resuelven partes independientes y después combinan los resultados.";
+"team.workflow.pipeline" = "Relevos secuenciales";
+"team.workflow.pipeline.desc" = "Completa las etapas especializadas en orden y entrega sus resultados a las siguientes.";
+"team.workflow.review" = "Redacción y revisión";
+"team.workflow.review.desc" = "Crea un borrador, revísalo de forma independiente y entrega una versión completa corregida.";
+"team.workflow.custom" = "Flujo personalizado";
+"team.workflow.custom.desc" = "Combina etapas paralelas y secuenciales según sus dependencias. Describe los relevos en el objetivo.";
+"team.workflow.independent" = "Puede comenzar de forma independiente";
+"team.workflow.depends" = "Depende de: %@";
+"team.subtask.instructions" = "Requisitos de la tarea";
+
+"skills.error.frontmatter.missing" = "SKILL.md necesita una cabecera YAML entre dos líneas ---.";
+
+"skills.error.frontmatter.invalid" = "Revisa el formato de %@ en SKILL.md. No se admiten campos duplicados ni sintaxis no compatible.";
+
+"skills.error.contract.schema" = "La regla de entrada o salida en %@ no es válida o no es compatible. Corrígela antes de guardar.";
+
+"skills.error.contract.input" = "Revisa el valor obligatorio y el formato de la entrada %@. No se ejecutó el script.";
+
+"skills.error.package_changed" = "La habilidad cambió después de crear la vista previa. Genera otra para conservar los cambios recientes.";
+
+"skills.rewrite.preview.title" = "Revisar cambios de la habilidad";
+
+"skills.rewrite.preview.hint" = "Revisa cada archivo antes de aplicar. Se conservarán los demás recursos. Los scripts requieren una verificación de ejecución independiente.";
+
+"skills.rewrite.preview.before" = "Antes";
+
+"skills.rewrite.preview.after" = "Después";
+
+"skills.rewrite.preview.empty" = "No hay cambios en archivos.";
+
+"skills.rewrite.preview.new" = "Archivo nuevo";
+
+"skills.rewrite.preview.apply" = "Aplicar cambios";
+
+"skills.rewrite.preview.disabled" = "Esta versión se desactivará porque un script no superó las comprobaciones.";
+
+"knowledge.history.title" = "Comparar y restaurar versiones";
+
+"knowledge.history.restore.help" = "Guarda este contenido como una nueva versión, conservando título, etiquetas y carpeta. Se comprobarán los cambios antes de restaurar.";
+
+"knowledge.history.diff" = "Contenido actual → versión seleccionada";
+
+"knowledge.history.version" = "Versión seleccionada";
+
+"knowledge.history.compareAgain" = "Comparar de nuevo";
+
+"knowledge.history.restore" = "Restaurar este contenido";
+
+"knowledge.history.restore.confirm" = "Confirmar y guardar una nueva versión";
+
+"knowledge.history.changed" = "La entrada cambió. Compárala de nuevo antes de restaurar.";
+
+"knowledge.history.more" = "Cargar más versiones";
+
+"knowledge.source.origin.restore" = "Versión restaurada";
+
+"knowledge.source.origin.unknown" = "Versión histórica";
+
+"knowledge.evidence.page" = "Página %d";
+
+"knowledge.evidence.slide" = "Diapositiva %d";
+
+"knowledge.evidence.region" = "Región de texto de la imagen";
+
+"knowledge.evidence.position" = "Ubicación de la cita";
+
+"knowledge.evidence.morePositions" = "Este pasaje abarca más ubicaciones. Expande el contenido histórico completo para verlas.";
+
+"knowledge.evidence.open" = "Ver la ubicación de origen guardada";
+
+"knowledge.evidence.choosePDF" = "Elegir PDF original para localizar";
+
+"knowledge.evidence.choosePDF.help" = "Selecciona el original para verificar su contenido y abrir la página citada.";
+
+"knowledge.evidence.fullVersion" = "Expandir el contenido histórico completo";
+
+"knowledge.history.media.help" = "El historial muestra texto e imágenes guardados. No vuelve a cargar automáticamente archivos antiguos ni imágenes externas.";
+
+// Collaboration execution and discussions
+"team.section.tasks" = "Tareas de ejecución";
+"team.section.discussions" = "Debates";
+"team.discussion.new" = "Nuevo debate";
+"team.discussion.members" = "Miembros";
+"team.discussion.advisory" = "Los miembros debaten el material proporcionado sin herramientas. Resume el debate para preparar un borrador de ejecución en el espacio elegido.";
+"team.discussion.speaking" = "%@ está respondiendo…";
+"team.discussion.target" = "Interlocutor";
+"team.discussion.all" = "Todos los miembros";
+"team.discussion.rounds" = "%d ronda(s)";
+"team.discussion.input" = "Mensaje para el debate";
+"team.discussion.stopping" = "Deteniendo…";
+"team.discussion.stop" = "Detener";
+"team.discussion.continue" = "Continuar una ronda";
+"team.discussion.summarize" = "Resumir";
+"team.discussion.send" = "Enviar";
+"team.discussion.prepare" = "Preparar ejecución";
+"team.discussion.empty" = "Selecciona o crea un debate";
+"team.discussion.delete_confirm" = "¿Eliminar este debate y sus mensajes guardados?";
+"team.discussion.you" = "Tú";
+"team.discussion.conclusion" = "Conclusión";
+"team.discussion.estimated_usage" = "Unos %d tokens";
+"team.discussion.usage" = "%d tokens";
+"team.discussion.title" = "Tema del debate";
+"team.discussion.member_hint" = "Elige hasta cuatro miembros habilitados. Hablan en el orden de selección.";
+"team.discussion.execution_prompt" = "Completa la tarea con el material siguiente. Conserva los requisitos originales del usuario, verifica las sugerencias y las pruebas, y respeta el espacio de trabajo, el presupuesto y las aprobaciones del chat actual.";
+"team.discussion.error" = "No se pudo continuar. Revisa los miembros y la configuración del modelo e inténtalo de nuevo.";
+"team.discussion.from_task" = "Debatir esta tarea";
+"team.discussion.error.invalidSelection" = "Elige de uno a cuatro miembros habilitados y un interlocutor válido.";
+"team.discussion.error.limitReached" = "El debate o su entrega supera el límite. Reduce el material o crea un debate nuevo.";
+"team.discussion.error.staleRevision" = "El debate cambió en otra ventana. Vuelve a abrirlo antes de continuar.";
+"team.discussion.error.unavailable" = "El debate o sus miembros no están disponibles. Revisa la selección y el modelo.";
+"team.workflow.auto" = "Elegir automáticamente";
+"team.workflow.auto.desc" = "Usa un asistente para tareas sencillas y un equipo cuando ayude la investigación independiente o el relevo especializado.";
+"team.workflow.auto.prompt" = "Elige el enfoque adecuado. Resuelve el trabajo sencillo directamente o con un especialista; usa un equipo cuando aporte valor y explica el reparto.";
+"team.auto.max_rounds" = "Límite de revisiones automáticas: %d";
+"team.auto.readonly" = "Las revisiones automáticas requieren desactivar la escritura de archivos del equipo.";
+"team.auto.request" = "Ejecuta en modo de solo lectura. Si la verificación rechaza el contenido, permite hasta %d revisiones automáticas con el mismo presupuesto y plazo.";
+"team.auto.round" = "Revisión automática %d";
+"team.stats.title" = "Uso reciente de colaboración";
+"team.stats.row" = "%@: %d/%d completadas · mediana %d tokens · %ds";
+"team.stats.note" = "Datos de tareas recientes de este espacio. El modelo y la dificultad varían; el uso histórico sirve como referencia.";
+"team.stats.unavailable" = "No se pudo cargar el historial. Aún puedes preparar una tarea.";
+"team.resume" = "Continuar etapas pendientes";
+"team.resume.confirm.title" = "¿Reutilizar etapas completadas?";
+"team.resume.confirm.message" = "Continúa «%@» con resultados guardados verificables. Se conservan sus fechas; los datos externos no se actualizan. Los cambios o versiones no verificables obligan a ejecutar de nuevo. No se repiten escrituras.";
+"team.resume.invalidated" = "No se pudo confirmar la versión de entrada; las etapas se ejecutaron de nuevo.";
+"team.resume.observed" = "Observación reutilizada de %@";
+"team.resume.source" = "Ejecución original";
+"team.assignment" = "%@ · %@ · %@";
+"team.assignment.explicitID" = "Selección por ID";
+"team.assignment.exactName" = "Miembro indicado";
+"team.assignment.role" = "Coincidencia de función";
+"team.assignment.capabilityFit" = "Coincidencia de capacidad";
+"team.checks.title" = "Validación programática";
+"team.check.jsonSchema" = "Estructura JSON";
+"team.check.textContains" = "Contenido requerido";
+"team.check.evidenceCount" = "Cantidad de pruebas";
+"team.check.artifactCount" = "Cantidad de resultados";
+"team.check.projectCheck" = "Recibo de compilación o prueba";
+"team.checks.failed" = "No se superó la validación programática.";
+"team.check.failed" = "La comprobación %d (%@) no se superó.";
+"team.outcome.skipped" = "Omitida";
+"team.branch.skipped" = "Esta rama no fue seleccionada.";
+"team.branch.invalid" = "No se pudo evaluar la decisión. Revisa el JSON y las referencias.";
+"team.branch.worker_skip" = "Un agente no puede omitir su propia etapa; se marcó como fallida.";
+"team.auto.prepare_failed" = "No se pudo preparar la revisión automática. Revisa los miembros y el presupuesto restante.";
+"team.auto.incomplete" = "La revisión automática no se completó.";
+"team.auto.deadline" = "La revisión automática agotó el plazo o fue cancelada.";
+"team.error.assignment.unavailable" = "El agente indicado no existe o está deshabilitado. Elige otro disponible.";
+"team.error.assignment.ambiguous" = "Varios agentes habilitados tienen este nombre. Selecciona su ID estable.";
+"team.error.assignment.unsupportedTools" = "Los candidatos no disponen de todas las herramientas con estos permisos. Ajusta los requisitos o la asignación.";
+"team.error.assignment.modelMismatch" = "El modelo del agente no coincide con el requerido. Ajusta el modelo o el requisito.";
+
+"team.verify.unavailable" = "La tarea no está disponible para verificarla de nuevo o su estado cambió. Usa la tarea de la ejecución actual y obtén primero los recibos necesarios.";
+
+"team.discussion.reference" = "Material de referencia";
+
+"chat.pin.failed" = "No se pudo guardar el cambio de fijación. Inténtalo de nuevo.";
+"browser.dialog.blocked" = "Se ha bloqueado un diálogo de esta página.";
+
+/* Release distribution */
+"settings.distribution.unnotarized" = "Versión de prueba sin notarizar. macOS puede bloquear la apertura de esta app.";

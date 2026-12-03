@@ -39,7 +39,7 @@ struct StagedSkillImport<Preview> {
 /// 技能页：Anthropic Agent Skills 标准（SKILL.md 格式）。
 /// 本页负责导入、编辑和管理技能；AI 新增技能统一从对话界面发起。
 public struct SkillsView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     private let space: AppSpace
     private let sourceID: String?
 
@@ -67,8 +67,12 @@ public struct SkillsView: View {
     private static let listWidthKey = "agroom.skills.listWidth"
 
     public init(hub: Hub, sourceID: String? = nil) {
-        self.space = hub.spaceStore.current; self.sourceID = sourceID
-        self.hub = hub
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current), sourceID: sourceID)
+    }
+
+    public init(spaceScope: SpaceScope, sourceID: String? = nil) {
+        self.spaceScope = spaceScope
+        self.space = spaceScope.space; self.sourceID = sourceID
         self._listWidth = State(
             initialValue: SplitColumnWidth.snapshot(
                 key: Self.listWidthKey, defaultValue: 320, range: 220...480
@@ -101,7 +105,7 @@ public struct SkillsView: View {
                     direction: 1
                 )
 
-                SkillEditorView(hub: hub, skillName: editingSkillName) {
+                SkillEditorView(spaceScope: spaceScope, skillName: editingSkillName) {
                     Task { await load() }
                 }
                 // 切换技能时重置编辑器全部状态（@State/onAppear 重新初始化），
@@ -112,7 +116,7 @@ public struct SkillsView: View {
         }
         .task(id: sourceID) {
             await load()
-            guard !Task.isCancelled, hub.spaceStore.current == space, let sourceID else { return }
+            guard !Task.isCancelled, spaceScope.isCurrent, let sourceID else { return }
             if skills.contains(where: { $0.name == sourceID }) { editingSkillName = sourceID }
             else { errorMessage = L.errorDescription(SpaceSearchError.missing); showErrorAlert = true }
         }
@@ -187,7 +191,7 @@ public struct SkillsView: View {
             Text(errorMessage ?? "")
         }
         .sheet(item: $taskTemplate) { template in
-            SkillTaskTemplateView(hub: hub, space: space, template: template) { name in
+            SkillTaskTemplateView(spaceScope: spaceScope, space: space, template: template) { name in
                 editingSkillName = name
                 Task { await load() }
             }
@@ -399,7 +403,7 @@ public struct SkillsView: View {
     // MARK: - Actions
 
     private func setSkillEnabled(_ skill: Skill, enabled: Bool) {
-        guard let store = hub.makeSkillStore(for: space) else {
+        guard let store = spaceScope.makeSkillStore() else {
             errorMessage = L.string("error.database")
             showErrorAlert = true
             return
@@ -407,7 +411,7 @@ public struct SkillsView: View {
         do {
             try store.setEnabled(name: skill.name, enabled: enabled)
             // 快照固定使用点击时的空间服务，切换空间后的迟到结果不会改读新空间。
-            Task { skills = await store.listSnapshot() }
+            Task { skills = await store.metadataSnapshot() }
         } catch {
             errorMessage = Self.describe(error)
             showErrorAlert = true
@@ -415,20 +419,18 @@ public struct SkillsView: View {
     }
 
     private func load() async {
-        guard let store = hub.makeSkillStore(for: space) else {
+        guard let store = spaceScope.makeSkillStore() else {
             errorMessage = L.string("error.database")
             showErrorAlert = true
             return
         }
-        // 旧数据库技能一次性迁移到技能库（幂等：已存在的同名文件夹跳过）
-        if let legacy = try? await hub.makeSkillService(for: space)?.getAll(), !legacy.isEmpty {
-            store.migrateFromLegacy(legacy)
-        }
         // 后台快照扫描：不在主线程逐个读盘解析 SKILL.md
-        let loaded = await store.listSnapshot()
-        guard !Task.isCancelled, hub.spaceStore.current == space else { return }
+        let loaded = await store.metadataSnapshot()
+        guard !Task.isCancelled, spaceScope.isCurrent else { return }
         skills = loaded
-        usageStats = SkillUsageLog(skillsDirectoryURL: store.skillsDirectoryURL).usageStats()
+        let stats = await SkillUsageLog(skillsDirectoryURL: store.skillsDirectoryURL).loadUsageStats()
+        guard !Task.isCancelled, spaceScope.isCurrent else { return }
+        usageStats = stats
     }
 
     /// 导出 ZIP 结果回调
@@ -437,7 +439,7 @@ public struct SkillsView: View {
         case .success(let url):
             guard let skill = exportingSkill else { return }
             do {
-                try hub.makeSkillStore(for: space)?.exportZip(name: skill.name, to: url)
+                try spaceScope.makeSkillStore()?.exportZip(name: skill.name, to: url)
             } catch {
                 errorMessage = Self.describe(error)
                 showErrorAlert = true
@@ -476,7 +478,7 @@ public struct SkillsView: View {
 
     private func delete(_ skill: Skill) {
         do {
-            try hub.makeSkillStore(for: space)?.delete(name: skill.name)
+            try spaceScope.makeSkillStore()?.delete(name: skill.name)
             if editingSkillName == skill.name { editingSkillName = nil }
             Task { await load() }
         } catch {
@@ -495,7 +497,7 @@ public struct SkillsView: View {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
-                guard let store = hub.makeSkillStore(for: space) else {
+                guard let store = spaceScope.makeSkillStore() else {
                     throw LLMError.configurationError(reason: "Skill store unavailable")
                 }
                 let staged = try StagedSkillImport(from: url) { try store.inspectZip(from: $0) }
@@ -517,7 +519,7 @@ public struct SkillsView: View {
         pendingImport = nil
         defer { pending.discard() }
         do {
-            guard let store = hub.makeSkillStore(for: space) else {
+            guard let store = spaceScope.makeSkillStore() else {
                 throw LLMError.configurationError(reason: "Skill store unavailable")
             }
             editingSkillName = try store.importZip(from: pending.zipURL)
@@ -536,7 +538,7 @@ public struct SkillsView: View {
 
     /// 在访达中定位技能文件夹（技能包是文件夹，导出/分发直接操作目录）
     private func revealInFinder(_ skill: Skill) {
-        guard let store = hub.makeSkillStore(for: space),
+        guard let store = spaceScope.makeSkillStore(),
               let url = try? store.folderURL(for: skill.name) else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
@@ -593,14 +595,18 @@ struct SkillAICreateSheet: View {
         case clarifying(questions: [String])
     }
 
-    let hub: Hub
+    let spaceScope: SpaceScope
     let space: AppSpace
     /// 创建成功回调（技能名）：选中并刷新列表
     let onCreated: (String) -> Void
 
     init(hub: Hub, onCreated: @escaping (String) -> Void) {
-        self.hub = hub
-        self.space = hub.spaceStore.current
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current), onCreated: onCreated)
+    }
+
+    init(spaceScope: SpaceScope, onCreated: @escaping (String) -> Void) {
+        self.spaceScope = spaceScope
+        self.space = spaceScope.space
         self.onCreated = onCreated
     }
 
@@ -908,19 +914,19 @@ struct SkillAICreateSheet: View {
     /// 启动/继续生成：priorAnswer 为澄清回答（超时则带超时说明由 AI 自行判断）。
     /// 流程：检索知识库（可选）→ 深度思考（流式展示）→ 生成技能包 → 落盘
     private func startGeneration(priorAnswer: String?) {
-        guard phase != .generating, hub.spaceStore.current == space else { return }
+        guard phase != .generating, spaceScope.isCurrent && spaceScope.space == space else { return }
         phase = .generating
         appendLog(priorAnswer == nil
             ? L.string("skills.create.ai.log.analyze")
             : L.string("skills.create.ai.log.answered"))
         runTask = Task {
             do {
-                guard let provider = try await hub.makeActiveProvider(for: space, source: "skill-design") else {
+                guard let provider = try await spaceScope.makeActiveProvider(source: "skill-design") else {
                     throw LLMError.providerUnavailable
                 }
                 try Task.checkCancellation()
-                guard hub.spaceStore.current == space else { throw CancellationError() }
-                guard let store = hub.makeSkillStore(for: space), let scriptSpace = store.space, scriptSpace == space else {
+                guard spaceScope.isCurrent && spaceScope.space == space else { throw CancellationError() }
+                guard let store = spaceScope.makeSkillStore(), let scriptSpace = store.space, scriptSpace == space else {
                     throw LLMError.configurationError(reason: "Skill store unavailable")
                 }
                 let generator = SkillGenerator(provider: provider)
@@ -929,7 +935,7 @@ struct SkillAICreateSheet: View {
                 var knowledgeContext: String?
                 if useKnowledge {
                     appendLog(L.string("skills.create.ai.log.knowledge"))
-                    let (context, hitCount) = await Self.retrieveKnowledge(hub: hub, space: space, query: requirement)
+                    let (context, hitCount) = await Self.retrieveKnowledge(spaceScope: spaceScope, space: space, query: requirement)
                     knowledgeContext = context
                     appendLog(hitCount > 0
                         ? L.format("skills.create.ai.log.knowledge.hit", hitCount)
@@ -943,6 +949,7 @@ struct SkillAICreateSheet: View {
                     if priorAnswer == nil {
                         appendLog(L.string("skills.create.ai.log.web.search"))
                         webContext = await Self.retrieveWebContext(
+                            space: space,
                             generator: generator,
                             requirement: requirement,
                             log: { line in appendLog(line) }
@@ -1005,7 +1012,7 @@ struct SkillAICreateSheet: View {
                                 }
                             )
                         }
-                        // 脚本验证闭环：py_compile 语法校验 + 冒烟真实执行 + 失败回喂修复
+                        // 只做语法检查与有限修复；真实运行仍使用独立审批入口。
                         let verified = await Self.validateAndFixScripts(
                             package,
                             space: scriptSpace,
@@ -1022,7 +1029,7 @@ struct SkillAICreateSheet: View {
                         appendLog(L.string("skills.create.ai.log.write"))
                         let savedName = try SkillGenerationWriteGate.perform(
                             originSpace: space,
-                            currentSpace: { hub.spaceStore.current }
+                            currentSpace: { spaceScope.selectedSpace }
                         ) {
                             try savePackage(package, into: store, validation: verified.validation, disableForRepair: verified.hasUnrepairedScripts)
                         }
@@ -1060,8 +1067,8 @@ struct SkillAICreateSheet: View {
     }
 
     /// 检索空间知识库：返回格式化上下文与命中条数（无命中返回 nil）
-    static func retrieveKnowledge(hub: Hub, space: AppSpace, query: String) async -> (String?, Int) {
-        guard let service = hub.makeKnowledgeService(for: space),
+    static func retrieveKnowledge(spaceScope: SpaceScope, space: AppSpace, query: String) async -> (String?, Int) {
+        guard let service = spaceScope.makeKnowledgeService(),
               let items = try? await service.getAll() else { return (nil, 0) }
         let hits = KnowledgeRanker.search(query: query, items: items, limit: 8)
         guard !hits.isEmpty else { return (nil, 0) }
@@ -1076,6 +1083,7 @@ struct SkillAICreateSheet: View {
     /// 每一步失败都降级（返回 nil 或空），绝不阻断生成主干；
     /// 打分失败不注入未过滤内容（宁可没有，不可误导）
     static func retrieveWebContext(
+        space: AppSpace,
         generator: SkillGenerator,
         requirement: String,
         log: @MainActor (String) -> Void
@@ -1095,7 +1103,7 @@ struct SkillAICreateSheet: View {
         log(L.format("skills.create.ai.log.web.queries", queries.count))
 
         // 2) 各检索词并发抓取（单通道失败返回空列表，由合并环节自然降级）
-        let channel = DuckDuckGoSearchChannel()
+        let channel = DuckDuckGoSearchChannel(space: space)
         let resultLists: [[WebSearchResult]] = await withTaskGroup(of: [WebSearchResult].self) { group in
             for query in queries {
                 group.addTask { await channel.search(query: query) }
@@ -1319,15 +1327,15 @@ struct SkillAICreateSheet: View {
 /// 就地覆盖 SKILL.md 与脚本（保留其他资源文件与启用状态）。
 /// 同 AI 新增：知识库可选挂接、深度思考流式滚动展示
 struct SkillRewriteSheet: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     let space: AppSpace
     let skillName: String
     /// 重写应用完成回调（编辑器重新加载）
     let onApplied: () -> Void
 
-    init(hub: Hub, skillName: String, onApplied: @escaping () -> Void) {
-        self.hub = hub
-        self.space = hub.spaceStore.current
+    init(spaceScope: SpaceScope, skillName: String, onApplied: @escaping () -> Void) {
+        self.spaceScope = spaceScope
+        self.space = spaceScope.space
         self.skillName = skillName
         self.onApplied = onApplied
     }
@@ -1350,6 +1358,7 @@ struct SkillRewriteSheet: View {
     /// AI 改进建议（基于使用失败记录 + SKILL.md）
     @State private var suggestions: [String] = []
     @State private var isLoadingSuggestions = false
+    @State private var pendingDraft: SkillRewriteDraft?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1477,6 +1486,16 @@ struct SkillRewriteSheet: View {
             runTask?.cancel()
             runTask = nil
         }
+        .sheet(item: $pendingDraft) { draft in
+            SkillRewritePreviewView(draft: draft) {
+                _ = try SkillGenerationWriteGate.perform(originSpace: space, currentSpace: { spaceScope.selectedSpace }) {
+                    try draft.apply()
+                }
+                pendingDraft = nil
+                onApplied()
+                dismiss()
+            } onCancel: { pendingDraft = nil }
+        }
     }
 
     // MARK: - Process Log
@@ -1582,22 +1601,22 @@ struct SkillRewriteSheet: View {
 
     /// AI 改进建议：基于使用失败记录 + 当前 SKILL.md 生成 3 条可点选的重写指令
     private func loadSuggestions() {
-        guard hub.spaceStore.current == space else { return }
+        guard spaceScope.isCurrent && spaceScope.space == space else { return }
         isLoadingSuggestions = true
         Task { @MainActor in
             defer { isLoadingSuggestions = false }
             do {
-                guard let store = hub.makeSkillStore(for: space) else { return }
-                guard let provider = try await hub.makeActiveProvider(for: space, source: "skill-design") else {
+                guard let store = spaceScope.makeSkillStore() else { return }
+                guard let provider = try await spaceScope.makeActiveProvider(source: "skill-design") else {
                     throw LLMError.providerUnavailable
                 }
-                guard !Task.isCancelled, hub.spaceStore.current == space else { return }
+                guard !Task.isCancelled, spaceScope.isCurrent && spaceScope.space == space else { return }
                 let skillMD = (try? String(
                     contentsOf: store.folderURL(for: skillName).appendingPathComponent("SKILL.md"),
                     encoding: .utf8
                 )) ?? ""
-                let feedback = SkillUsageLog(skillsDirectoryURL: store.skillsDirectoryURL)
-                    .feedbackSummary(for: skillName) ?? ""
+                let feedback = await SkillUsageLog(skillsDirectoryURL: store.skillsDirectoryURL)
+                    .loadFeedback(for: skillName).text ?? ""
                 let generator = AIAssistGenerator(provider: provider)
                 let items = try await generator.list(
                     system: """
@@ -1625,36 +1644,29 @@ struct SkillRewriteSheet: View {
     }
 
     private func startRewrite() {
-        guard !isRunning, hub.spaceStore.current == space else { return }
+        guard !isRunning, spaceScope.isCurrent && spaceScope.space == space else { return }
         isRunning = true
         appendLog(L.string("skills.create.ai.log.analyze"))
         runTask = Task {
             do {
-                guard let provider = try await hub.makeActiveProvider(for: space, source: "skill-design") else {
+                guard let provider = try await spaceScope.makeActiveProvider(source: "skill-design") else {
                     throw LLMError.providerUnavailable
                 }
                 try Task.checkCancellation()
-                guard hub.spaceStore.current == space else { throw CancellationError() }
-                guard let store = hub.makeSkillStore(for: space), let scriptSpace = store.space, scriptSpace == space else {
+                guard spaceScope.isCurrent && spaceScope.space == space else { throw CancellationError() }
+                guard let store = spaceScope.makeSkillStore(), let scriptSpace = store.space, scriptSpace == space else {
                     throw LLMError.configurationError(reason: "Skill store unavailable")
                 }
-                // 现有技能上下文：SKILL.md + 文件清单
-                let currentSKILLMD = try store.readFile(name: skillName, relativePath: "SKILL.md")
-                let fileList = try store.files(for: skillName)
-                var resourceText: [String] = []
-                var resourceBytes = 0
-                for path in fileList where ["py", "sh", "md", "txt", "json", "csv", "yaml", "yml", "toml", "js", "ts", "sql"].contains(URL(fileURLWithPath: path).pathExtension.lowercased()) {
-                    let content = try store.readFile(name: skillName, relativePath: path)
-                    resourceBytes += content.utf8.count
-                    guard resourceBytes <= 512 * 1024 else { throw SkillStore.StoreError.resourceTooLarge }
-                    resourceText.append("File: " + path + "\n" + content)
-                }
+                let source = try await Task.detached { try SkillRewriteSource(store: store, name: skillName) }.value
+                let currentSKILLMD = source.document
+                let fileList = source.resourcePaths
+                let resourceText = source.resourceContents.keys.sorted().map { "File: " + $0 + "\n" + (source.resourceContents[$0] ?? "") }
 
                 var knowledgeContext: String?
                 if useKnowledge {
                     appendLog(L.string("skills.create.ai.log.knowledge"))
                     let query = instruction.isEmpty ? skillName : instruction
-                    let (context, hitCount) = await SkillAICreateSheet.retrieveKnowledge(hub: hub, space: space, query: query)
+                    let (context, hitCount) = await SkillAICreateSheet.retrieveKnowledge(spaceScope: spaceScope, space: space, query: query)
                     knowledgeContext = context
                     appendLog(hitCount > 0
                         ? L.format("skills.create.ai.log.knowledge.hit", hitCount)
@@ -1666,11 +1678,11 @@ struct SkillRewriteSheet: View {
                 if useUsageFeedback {
                     appendLog(L.string("skills.create.ai.log.usage"))
                     let log = SkillUsageLog(skillsDirectoryURL: store.skillsDirectoryURL)
-                    let entries = log.entries(for: skillName)
-                    usageFeedback = log.feedbackSummary(for: skillName)
-                    appendLog(entries.isEmpty
+                    let feedback = await log.loadFeedback(for: skillName)
+                    usageFeedback = feedback.text
+                    appendLog(feedback.count == 0
                         ? L.string("skills.create.ai.log.usage.empty")
-                        : L.format("skills.create.ai.log.usage.hit", entries.count))
+                        : L.format("skills.create.ai.log.usage.hit", feedback.count))
                 }
 
                 // 深度思考：基于现有技能 + 改进说明流式推理
@@ -1718,7 +1730,7 @@ struct SkillRewriteSheet: View {
                         }
                     )
                 }
-                // 脚本验证闭环：py_compile 语法校验 + 冒烟真实执行 + 失败回喂修复
+                // 只做语法检查与有限修复；真实运行仍使用独立审批入口。
                 let verified = await SkillAICreateSheet.validateAndFixScripts(
                     package,
                     space: scriptSpace,
@@ -1733,21 +1745,15 @@ struct SkillRewriteSheet: View {
                     appendLog(warning)
                 }
 
-                appendLog(L.string("skills.create.ai.log.write"))
-                try SkillGenerationWriteGate.perform(
-                    originSpace: space,
-                    currentSpace: { hub.spaceStore.current }
-                ) {
-                    try applyPackage(package, into: store, validation: verified.validation)
-                    // 脚本两轮修复仍失败 → 就地禁用，避免坏技能被调度
-                    if verified.hasUnrepairedScripts {
-                        try? store.setEnabled(name: skillName, enabled: false)
-                        appendLog(L.format("skills.create.ai.log.repair_disabled", skillName))
-                    }
-                }
-                appendLog(L.string("skills.rewrite.log.applied"))
-                onApplied()
-                dismiss()
+                let generated = package
+                let preview = try await Task.detached {
+                    try SkillRewriteDraft(source: source, package: generated, validation: verified.validation,
+                        disableForRepair: verified.hasUnrepairedScripts)
+                }.value
+                try Task.checkCancellation()
+                guard spaceScope.isCurrent && spaceScope.space == space else { throw CancellationError() }
+                pendingDraft = preview
+                isRunning = false
             } catch is CancellationError {
                 isRunning = false
             } catch {
@@ -1756,27 +1762,6 @@ struct SkillRewriteSheet: View {
                 showErrorAlert = true
             }
         }
-    }
-
-    /// 就地覆盖：SKILL.md + 脚本；保留启用状态与其他资源文件。
-    /// 先组装完整新包再原子替换；覆盖前自动快照旧版本到 versions/（编辑器「历史版本」可回滚）。
-    /// 运行验证不在重写流程中发生。
-    private func applyPackage(_ package: GeneratedSkillPackage, into store: SkillStore, validation: SkillValidationRecord) throws {
-        var skill = package.skill
-        skill.name = skillName
-        // 保留原启用状态（installPackage 会按 isEnabled 同步停用标记）
-        if let original = try store.list().first(where: { $0.name == skillName }) {
-            skill.isEnabled = original.isEnabled
-        }
-        try store.installPackage(
-            skill,
-            scripts: package.scripts.map { ($0.path, $0.content) },
-            references: package.references.map { ($0.path, $0.content) },
-            overwrite: true,
-            preserveExistingResources: true
-        )
-        store.saveValidationRecord(validation, name: skillName)
-        HubLogger.shared.info("AI skill rewrite completed")
     }
 
     private func appendLog(_ line: String) {

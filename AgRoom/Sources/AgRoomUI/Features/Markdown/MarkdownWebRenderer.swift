@@ -169,6 +169,11 @@ final class MarkdownWebRenderer: NSObject, WKNavigationDelegate {
                         vectorPDF = data
                     }
                 }
+                if self.reusingHost {
+                    // The next lease may belong to a different space. Release all
+                    // document nodes that came from this request before handing it back.
+                    _ = try await webView.evaluateJavaScript("(()=>{const o=document.getElementById('output');o.replaceChildren();o.removeAttribute('style');document.body.replaceChildren(o)})()")
+                }
                 self.finish(.success(MarkdownRenderedResource(image: image, descent: dimensions["descent"] ?? 0, pixelCount: pixels, vectorPDF: vectorPDF)), request: request)
             } catch {
                 let failure = error as NSError

@@ -62,15 +62,15 @@ public protocol MySQLMetadataClient: Sendable {
 /// Credentials and connections belong to exactly one space. No connection or secret is cached.
 public actor MySQLConnectorService {
     public nonisolated let space: AppSpace
-    private let queue: DatabaseQueue
+    private let queue: any DatabaseWriter
     private let credentials: any DatabaseCredentialStore
     private let client: any MySQLMetadataClient
 
-    public init(databaseQueue: DatabaseQueue, space: AppSpace) {
+    public init(databaseQueue: any DatabaseWriter, space: AppSpace) {
         queue = databaseQueue; self.space = space
         credentials = DatabaseKeychainStore(); client = NativeMySQLMetadataClient()
     }
-    init(databaseQueue: DatabaseQueue, space: AppSpace, credentials: any DatabaseCredentialStore,
+    init(databaseQueue: any DatabaseWriter, space: AppSpace, credentials: any DatabaseCredentialStore,
          client: any MySQLMetadataClient) {
         queue = databaseQueue; self.space = space; self.credentials = credentials; self.client = client
     }

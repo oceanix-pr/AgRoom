@@ -9,7 +9,7 @@ import GRDB
 /// 表结构与迁移：全部表由 `createSchema` 建立，由 `DatabaseBootstrap.prepareSpace`
 /// 注册为命名迁移 `v1_mail`；写法对齐 `SessionService.createSchema`。
 public final class MailService: @unchecked Sendable {
-    let databaseQueue: DatabaseQueue
+    let databaseQueue: any DatabaseWriter
     /// 正文写入的注入式故障（仅测试用）：非空时 `saveBody` 抛出该错误。
     ///
     /// 存在的理由：「发信已投递但本地副本落库失败」这条路径必须在测试里真实复现，
@@ -36,7 +36,7 @@ public final class MailService: @unchecked Sendable {
     /// `.none`，界面据此重新显示「未下载」并允许再次拉取。
     public static let bodyCacheByteLimit = 64 * 1024 * 1024
 
-    public init(databaseQueue: DatabaseQueue) {
+    public init(databaseQueue: any DatabaseWriter) {
         self.databaseQueue = databaseQueue
     }
 
@@ -190,6 +190,7 @@ public final class MailService: @unchecked Sendable {
             t.column("attachmentsData", .blob)
             t.column("forwardAttachmentsState", .text)
             t.column("bodyStylesData", .blob)
+            t.column("signatureData", .blob)
         }
         try database.create(
             index: "idx_mail_drafts_account",
@@ -822,25 +823,34 @@ public final class MailService: @unchecked Sendable {
     /// 落库后追加正文缓存，使详情页可直接渲染。
     @discardableResult
     public func saveLocalMessage(_ message: MailMessage) async throws -> MailMessage {
-        let folderId = message.folderId
-        let uid = try await databaseQueue.maintenanceWrite { db -> UInt32 in
-            let currentMax = try Int64.fetchOne(
-                db,
-                sql: "SELECT MAX(uid) FROM mail_messages WHERE folderId = ?",
-                arguments: [folderId.uuidString]
-            ).flatMap { UInt32(exactly: $0) } ?? 0
-            // 保留区间下界远高于任何真实服务器 UID，单文件夹耗尽 4e9 个 UID 不现实，
-            // 故不做溢出保护（编码为 `UInt32` 而非抛错）。
-            let next = max(currentMax + 1, Self.localUIDFloor)
-            var row = MailMessageRow(from: message)
-            row.uid = Int64(next)
-            try row.insert(db)
-            return next
-        }
+        try await databaseQueue.maintenanceWrite { db in try Self.insertLocal(message, in: db) }
+    }
 
+    private static func insertLocal(_ message: MailMessage, in db: Database) throws -> MailMessage {
+        let highest = try Int64.fetchOne(db, sql: "SELECT MAX(uid) FROM mail_messages WHERE folderId = ?", arguments: [message.folderId.uuidString]) ?? 0
+        guard let uid = UInt32(exactly: max(highest + 1, Int64(localUIDFloor))) else { throw MailAttachmentError.capacity }
         var stored = message
         stored.uid = uid
+        var row = MailMessageRow(from: stored)
+        try row.insert(db)
         return stored
+    }
+
+    func saveLocalSentCopy(message: MailMessage, body: MailBody, raw: MailRawMessage, attachments: [MailAttachment]) async throws -> MailMessage {
+        guard body.messageId == message.id, attachments.allSatisfy({ $0.messageId == message.id }) else { throw MailExportError.changed }
+        let failure = bodyWriteFailureForTesting
+        return try await databaseQueue.maintenanceWrite { db in
+            var sent = message
+            sent.bodyState = .ready
+            let stored = try Self.insertLocal(sent, in: db)
+            if let failure { throw failure }
+            var row = MailBodyRow(from: body)
+            try row.save(db)
+            try Self.saveRawMessage(id: stored.id, raw: raw, in: db)
+            try Self.replaceAttachments(messageId: stored.id, attachments: attachments, in: db, restoringOriginal: true)
+            try Self.trimBodyCache(in: db, maxBytes: Self.bodyCacheByteLimit)
+            return stored
+        }
     }
 
     /// 改写邮件的所属文件夹（远端 MOVE 成功后的本地同步）。
@@ -1171,6 +1181,7 @@ public final class MailService: @unchecked Sendable {
         let columns = try db.columns(in: "mail_drafts").map(\.name)
         if !columns.contains("attachmentsData") { try db.alter(table: "mail_drafts") { $0.add(column: "attachmentsData", .blob) } }
         if !columns.contains("forwardAttachmentsState") { try db.alter(table: "mail_drafts") { $0.add(column: "forwardAttachmentsState", .text) } }
+        if !columns.contains("signatureData") { try db.alter(table: "mail_drafts") { $0.add(column: "signatureData", .blob) } }
     }
 
     public func saveDraft(_ draft: MailDraft) async throws {
@@ -1624,10 +1635,14 @@ struct MailDraftRow: Codable, FetchableRecord, MutablePersistableRecord {
 
     var attachmentsData: Data?
     var bodyStylesData: Data?
+    var signatureData: Data?
     var forwardAttachmentsState: String?
 
     init(from draft: MailDraft) throws {
         try MailStyleSpan.validate(draft.bodyStyles, text: draft.bodyText)
+        try draft.signature?.validate(body: draft.bodyText)
+        try MailRichText(text: draft.bodyText, styles: draft.bodyStyles).validateImages(draft.attachments)
+        signatureData = try draft.signature.map { try JSONEncoder().encode($0) }
         bodyStylesData = draft.bodyStyles.isEmpty ? nil : try JSONEncoder().encode(draft.bodyStyles)
         try MailDraftAttachment.validate(draft.attachments)
         self.attachmentsData = try JSONEncoder().encode(draft.attachments)
@@ -1663,6 +1678,8 @@ struct MailDraftRow: Codable, FetchableRecord, MutablePersistableRecord {
         } else { attachments = [] }
         if let forwardAttachmentsState, MailForwardAttachmentsState(rawValue: forwardAttachmentsState) == nil { throw MailAttachmentError.corrupt }
         guard let uuid = UUID(uuidString: id), let accountUUID = UUID(uuidString: accountId) else { return nil }
+        let styles = try MailStyleSpan.decode(bodyStylesData, text: bodyText)
+        try MailRichText(text: bodyText, styles: styles).validateImages(attachments)
         return MailDraft(
             id: uuid,
             accountId: accountUUID,
@@ -1671,7 +1688,13 @@ struct MailDraftRow: Codable, FetchableRecord, MutablePersistableRecord {
             bcc: MailMessageRow.decodeAddresses(bccJSON),
             subject: subject,
             bodyText: bodyText,
-            bodyStyles: try MailStyleSpan.decode(bodyStylesData, text: bodyText),
+            bodyStyles: styles,
+            signature: try signatureData.map { data in
+                guard data.count <= 64 * 1024 else { throw MailFormattingError.invalid }
+                let value = try JSONDecoder().decode(MailDraftSignature.self, from: data)
+                try value.validate(body: bodyText)
+                return value
+            },
             quotedText: quotedText,
             composeKind: MailComposeKind(rawValue: composeKind) ?? .new,
             sourceMessageId: sourceMessageId.flatMap(UUID.init(uuidString:)),

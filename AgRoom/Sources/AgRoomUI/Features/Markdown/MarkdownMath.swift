@@ -5,9 +5,9 @@ struct MarkdownMath: Sendable, Equatable, Hashable {
     let display: Bool
 }
 
-/// 在 CommonMark 转义处理前保护公式，字节数和换行位置保持不变。
+/// 在 CommonMark 解析前保护公式和中文加粗边界，字节数和换行位置保持不变。
 /// 单美元不跨行，开符后/闭符前不能有空白，闭符后不能紧邻数字。
-struct MarkdownMathProtection {
+struct MarkdownInlineProtection {
     struct Span {
         let range: Range<Int>
         let math: MarkdownMath?
@@ -15,7 +15,42 @@ struct MarkdownMathProtection {
     let bytes: [UInt8]
     let spans: [Span]
 
-    init(source: String, startingAt offset: Int, excluded: [Range<Int>]) {
+    /// “字**「”与“。**字”会让 CommonMark 判错双星号的开闭方向。
+    /// 只标记紧邻汉字和独立双星号的全角标点，配对、嵌套仍交给原解析器。
+    static func strongPunctuation(in body: String, offset: Int) -> [Int] {
+        let bytes = body.utf8
+        let scalars = body.unicodeScalars
+        var positions: [Int] = []
+        var cursor = bytes.startIndex
+        let star = UInt8(ascii: "*")
+        while let first = bytes[cursor...].firstIndex(of: star) {
+            cursor = bytes.index(after: first)
+            while cursor < bytes.endIndex, bytes[cursor] == star { bytes.formIndex(after: &cursor) }
+            guard bytes.distance(from: first, to: cursor) == 2,
+                  first > bytes.startIndex, cursor < bytes.endIndex else { continue }
+            let previous = scalars.index(before: first)
+            let left = scalars[previous], right = scalars[cursor]
+            if left.properties.isIdeographic, "“‘「『【《（〈〔".unicodeScalars.contains(right) {
+                positions.append(offset + bytes.distance(from: bytes.startIndex, to: cursor))
+            } else if right.properties.isIdeographic, "”’」』】》）〉〕，。！？：；、…".unicodeScalars.contains(left) {
+                positions.append(offset + bytes.distance(from: bytes.startIndex, to: previous))
+            }
+        }
+        return positions
+    }
+
+    /// 标记按源码顺序排列且互不重叠，长文档中的每个文本节点只访问相交部分。
+    func spans(overlapping range: Range<Int>) -> ArraySlice<Span> {
+        var lower = 0, upper = spans.count
+        while lower < upper {
+            let mid = (lower + upper) / 2
+            if spans[mid].range.upperBound <= range.lowerBound { lower = mid + 1 }
+            else { upper = mid }
+        }
+        return spans[lower...].prefix { $0.range.lowerBound < range.upperBound }
+    }
+
+    init(source: String, startingAt offset: Int, excluded: [Range<Int>], punctuation: [Int], hasMath: Bool) {
         let original = Array(source.utf8)
         var masked = original
         var found: [Span] = []
@@ -39,7 +74,7 @@ struct MarkdownMathProtection {
         var index = offset
         let exclusions = excluded.sorted { $0.lowerBound < $1.lowerBound }
         var exclusionIndex = 0
-        while index < original.count, found.count < 128 {
+        while hasMath, index < original.count, found.count < 128 {
             while exclusionIndex < exclusions.count && exclusions[exclusionIndex].upperBound <= index { exclusionIndex += 1 }
             if exclusionIndex < exclusions.count, exclusions[exclusionIndex].contains(index) {
                 index = exclusions[exclusionIndex].upperBound; continue
@@ -112,6 +147,16 @@ struct MarkdownMathProtection {
             found.append(Span(range: range, math: MarkdownMath(source: formula.trimmingCharacters(in: .whitespacesAndNewlines), display: display)))
             index = range.upperBound
         }
+        // 先识别公式，避免标点占用公式额度或改动 LaTeX 内部的星号。
+        var formulas = found[...]
+        for position in punctuation {
+            while let span = formulas.first, span.range.upperBound <= position { formulas.removeFirst() }
+            guard formulas.first?.range.contains(position) != true else { continue }
+            let range = position..<(position + marker.count)
+            masked.replaceSubrange(range, with: marker)
+            found.append(Span(range: range, math: nil))
+        }
+        if hasMath, !punctuation.isEmpty { found.sort { $0.range.lowerBound < $1.range.lowerBound } }
         bytes = masked
         spans = found
     }

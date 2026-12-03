@@ -55,8 +55,12 @@ struct SkillTaskTemplateView: View {
     @State private var confirmingRun = false
     let onInstalled: (String) -> Void
     init(hub: Hub, space: AppSpace, template: SkillTaskTemplate, onInstalled: @escaping (String) -> Void) {
-        _model = State(initialValue: SkillTaskTemplateModel(template: template, store: hub.makeSkillStore(for: space), space: space,
-            isCurrent: { hub.spaceStore.current == space })); self.onInstalled = onInstalled
+        self.init(spaceScope: hub.scope(for: space), space: space, template: template, onInstalled: onInstalled)
+    }
+
+    init(spaceScope: SpaceScope, space: AppSpace, template: SkillTaskTemplate, onInstalled: @escaping (String) -> Void) {
+        _model = State(initialValue: SkillTaskTemplateModel(template: template, store: spaceScope.makeSkillStore(), space: space,
+            isCurrent: { spaceScope.isCurrent && spaceScope.space == space })); self.onInstalled = onInstalled
     }
     init(model: SkillTaskTemplateModel, onInstalled: @escaping (String) -> Void = { _ in }) { _model = State(initialValue: model); self.onInstalled = onInstalled }
     var body: some View {

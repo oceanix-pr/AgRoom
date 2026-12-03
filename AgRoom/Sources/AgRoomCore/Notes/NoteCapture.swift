@@ -181,12 +181,13 @@ public final class NoteMeetingCapture {
                     }
                     if let error = self.screen?.failure { throw error }
                     ticks += 1
-                    if ticks == 12 {
+                    if self.mode == .screen ? self.screen?.shouldRotate == true : ticks >= 12 {
                         ticks = 0
                         self.stopMicrophone()
                         await self.system?.stop(); self.system = nil
                         await self.screen?.stop()
                         if let failure = self.screen?.failure { throw failure }
+                        try Task.checkCancellation()
                         self.screen = nil
                         try await self.startPart()
                     }
@@ -309,11 +310,18 @@ private final class NoteSystemCapture: NSObject, SCStreamOutput, SCStreamDelegat
         if let error = await sink.finish() { failure = error }
     }
     nonisolated func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        if type == .audio { sink.append(sampleBuffer) }
+        if type == .screen { sink.touchStreamAlive() }
+        else if type == .audio { sink.append(sampleBuffer) }
     }
     nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
         Task { @MainActor [weak self] in self?.failure = error }
     }
+}
+
+struct NoteStreamHeartbeat {
+    private var last = Date()
+    mutating func touch(at now: Date = Date()) { last = now }
+    func timedOut(at now: Date = Date()) -> Bool { now.timeIntervalSince(last) > 12 }
 }
 
 /// All mutable fields are touched only on queue, including finish and error reads.
@@ -323,8 +331,12 @@ private final class NotePCMSink: @unchecked Sendable {
     private var file: AVAudioFile?
     private var error: Error?
     private var finished = false
-    private var lastSampleAt = Date()
+    private var heartbeat = NoteStreamHeartbeat()
     init(url: URL) { self.url = url }
+    func touchStreamAlive() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        if !finished { heartbeat.touch() }
+    }
     func append(_ sample: CMSampleBuffer) {
         dispatchPrecondition(condition: .onQueue(queue))
         guard !finished, error == nil, CMSampleBufferDataIsReady(sample),
@@ -336,11 +348,11 @@ private final class NotePCMSink: @unchecked Sendable {
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(frames), into: buffer.mutableAudioBufferList) == noErr else { error = NoteStoreError.invalidContent; return }
         do {
             if file == nil { file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: format.commonFormat, interleaved: format.isInterleaved) }
-            try file?.write(from: buffer); lastSampleAt = Date()
+            try file?.write(from: buffer); heartbeat.touch()
         } catch { self.error = error }
     }
     func currentError() async -> Error? {
-        await withCheckedContinuation { continuation in queue.async { continuation.resume(returning: self.error ?? (Date().timeIntervalSince(self.lastSampleAt) > 12 ? NoteStoreError.invalidContent : nil)) } }
+        await withCheckedContinuation { continuation in queue.async { continuation.resume(returning: self.error ?? (self.heartbeat.timedOut() ? NoteStoreError.invalidContent : nil)) } }
     }
     func finish() async -> Error? {
         await withCheckedContinuation { continuation in

@@ -63,7 +63,7 @@ enum LocalIntentDomain: String, CaseIterable, Decodable, Hashable, Sendable {
 
     var description: String {
         switch self {
-        case .conversation: "chat explanations greetings 闲聊 问候 概念解释"
+        case .conversation: "chat greetings concepts inline translation word meanings grammar 闲聊 问候 概念解释 纯文本翻译 词义 语法"
         case .files: "file folder document OCR 文件 文件夹 文档"
         case .coding: "programming source code repository build compile fix test 编程 代码 构建 编译 修复"
         case .execution: "execute shell command Python script 执行 命令 脚本"
@@ -87,7 +87,7 @@ enum LocalIntentDomain: String, CaseIterable, Decodable, Hashable, Sendable {
     func matches(tool name: String) -> Bool {
         switch self {
         case .conversation, .unknown: false
-        case .files: name.hasPrefix("files_") || ["ocr_recognize", "transcribe_audio", "workspace_folder_draft"].contains(name)
+        case .files: name.hasPrefix("files_") || ["ocr_recognize", "video_frames", "transcribe_audio", "workspace_folder_draft"].contains(name)
         case .coding: name.hasPrefix("repo_") || name.hasPrefix("project_") || name.hasPrefix("coding_") || name.hasPrefix("files_")
         case .execution: ["shell_run", "python_execute", "skill_run_script"].contains(name)
         case .knowledge: name.hasPrefix("knowledge_")
@@ -112,10 +112,58 @@ enum ToolRoutingHints {
     static let browserEntries: Set<String> = ["browser_list", "browser_open", "browser_read"]
     static let executionTools: Set<String> = ["shell_run", "python_execute", "skill_run_script"]
 
+    enum AttachmentReference { case image, file, previousResult }
+    static let fileLocation = #"(?i)(?:^|\s|[\x60"“「：:])~?/(?!/)\S+|\.(?:txt|md|docx?|xlsx?|pptx?|pdf|png|jpe?g|heic|csv)(?![a-z0-9])"#
+
+    /// Text supplied after an inline translation prompt is material, even when it
+    /// mentions an old screenshot or contains a verb that is also a tool alias.
+    static func routingDirective(_ request: String) -> String {
+        let query = TaskInstructions.text(in: request)
+        guard let separator = query.prefix(120).firstIndex(where: { $0 == ":" || $0 == "：" }),
+              !query.contains("://"),
+              query.range(of: fileLocation, options: .regularExpression) == nil else { return query }
+        let lead = String(query[..<separator])
+        guard lead.range(of: #"(?i)翻[译譯]|[翻译譯][成为為]|\btranslate\b"#, options: .regularExpression) != nil else { return query }
+        return lead + ":"
+    }
+
+    /// Only the current instruction can select an earlier attachment. A short continuation
+    /// binds to the immediately preceding turn, never to a search through older uploads.
+    static func attachmentReference(_ query: String, hasNewFiles: Bool = false) -> AttachmentReference? {
+        let text = String(query.prefix(4_000)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let earlier = #"上[一张張个個份回轮輪]|刚才|剛才|前面|之前|上面|前一|先前|\b(?:earlier|previous|last|above|before)\b"#
+        let refersBack = text.range(of: earlier, options: .regularExpression) != nil
+        guard !hasNewFiles || refersBack else { return nil }
+        let image = #"[这這那上前][一二三两兩]?[张張](?:截?[图圖]|照片)|[图圖](?:中|里|裡|上的)|(?:截图|截圖|图片|圖片|照片)(?:中|里|裡|上)|再(?:次)?(?:识别|識別|辨識)"#
+        let englishImage = #"\b(?:this|that|attached|previous|earlier|last|read the|translate the|from the|in the)\s+(?:screenshot|image|photo|picture)s?\b"#
+        if text.range(of: image, options: .regularExpression) != nil ||
+            text.range(of: englishImage, options: .regularExpression) != nil ||
+            (refersBack && text.range(of: #"截图|截圖|图[片像]|圖[片像]|照片|的[图圖]|\b(?:screenshot|image|picture|photo)s?\b"#, options: .regularExpression) != nil) ||
+            readSource(text) == .image {
+            return .image
+        }
+        if (refersBack || text.range(of: #"[这這那](?:个|個|份|些)?(?:文件|附件|文档|文檔|檔案)|\b(?:this|that|attached|translate the|read the)\b"#, options: .regularExpression) != nil),
+           text.range(of: #"文件|附件|文档|文檔|檔案|\b(?:files?|attachments?|documents?)\b"#, options: .regularExpression) != nil {
+            return .file
+        }
+        guard !hasNewFiles, text.count <= 80 else { return nil }
+        let continuation = #"^(?:请|請|帮我|幫我|please\s+)?(?:继续|繼續|接着做|接著做|再试一次|再試一次|continue|go on|try again|do it again)(?:吧|一下)?[。.!！]?$"#
+        let selection = #"(?:刚才|剛才|上面|之前)的?那[个個]|第\s*[一二三四五六七八九十两兩0-9]+\s*(?:[个個]?(?:选项|選項)|[个個项項](?=是什么|是什麼|呢|[?？。！!]|$))|\b(?:first|second|third|fourth|fifth|\d+(?:st|nd|rd|th)) (?:one|option)\b|\b(?:that one|the previous one)\b"#
+        if text.range(of: continuation, options: .regularExpression) != nil ||
+            text.range(of: selection, options: .regularExpression) != nil { return .previousResult }
+        return nil
+    }
+
     static func vagueReference(_ query: String) -> Bool {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard text.count <= 80 else { return false }
         return text.range(of: #"^(?:请|請|帮我|幫我)?(?:把)?(?:刚才|剛才|上面|前面)?(?:那个|那個|这个|這個)(?:处理|處理)(?:一下)?[。.!！]?$|^(?:please )?(?:handle|process|do) (?:that|this)(?: one)?[.!]?$"#, options: .regularExpression) != nil
+    }
+
+    static func dependsOnHistory(_ query: String) -> Bool {
+        let text = String(query.prefix(4_000)).lowercased()
+        return vagueReference(text) || attachmentReference(text) != nil ||
+            text.range(of: #"刚才|剛才|之前|上面|上一[轮輪句段次]|前面|[这這那][个個些]|继续|繼續|接着|接著|\b(?:previous|earlier|above|continue|that one|the last one|translate (?:it|this|that)$)\b"#, options: .regularExpression) != nil
     }
 
     static func requestsSavedMailDraft(_ query: String, mailContext: Bool) -> Bool {
@@ -150,7 +198,24 @@ enum ToolRoutingHints {
         let text = String(query.components(separatedBy: "\n\n[Attached files]").first?.prefix(4_000) ?? "").lowercased()
         let mail = text.range(of: #"(?:(?:查|搜|找|读取|讀取|查看).{0,14}(?:收件箱|收件匣|邮箱|信箱|邮件|郵件)|(?:邮箱里|信箱裡|邮件里|郵件裡|邮件中|郵件中|收件箱里|收件匣裡)|\b(?:in|from|search|check|find|read) (?:my |the |last |latest )*(?:inbox|emails?|mailbox)\b)"#, options: .regularExpression) != nil
         let knowledge = text.range(of: #"(?:(?:查|搜|找|检索|檢索).{0,12}(?:知识库|知識庫)|知识库里|知識庫裡|知识库中|知識庫中|\b(?:in|from|search|check) (?:my |the )?knowledge base\b)"#, options: .regularExpression) != nil
-        let image = text.range(of: #"提取.{0,8}(?:图|圖).{0,4}文|识别图片|辨識圖片|(?:对|對|用|做|运行|執行).{0,10}\bocr\b|\b(?:extract (?:the )?(?:image text|text from)|(?:run|use) ocr)\b"#, options: .regularExpression) != nil
+        // A report can discuss implementing "use OCR to read images" without asking to
+        // inspect an image. Match the requested operation at the start of an action clause.
+        let polite = #"^(?:(?:请|請|帮我|幫我|麻烦|麻煩|能否|先|然后|然後|再|并|並)\s*|(?:please|first|then|and|also|can you|could you)\s+)*"#
+        let visual = #"(?:(?:this|these|the|that|my|an?|attached|provided|following)\s+)*(?:images?|screenshots?|pictures?|photos?|scans?)\b"#
+        let chineseImage = #"(?:这张|這張|该|該|所附|附件中|附件里|下面的|以下的|的)?(?:截图|截圖|图片|圖片|图像|圖像|图中|圖中|图里|圖裡)"#
+        let imageAction = "(?:" + [
+            "(?:提取|识别|識別|辨识|辨識|读取|讀取)" + chineseImage,
+            #"(?:把|将|將|对|對).{0,24}(?:图|圖).{0,15}(?:转成文字|轉成文字|提取文字|识别|辨識|ocr)"#,
+            #"(?:使用|用|运行|運行|执行|執行|做)\s*ocr(?=\s*(?:$|识别|識別|辨識|提取|读取|讀取|处理|處理|这张|這張))"#,
+            #"ocr\s*"# + chineseImage,
+            #"(?:(?:run|use|perform)\s+ocr(?:\s+(?:on|to (?:read|transcribe|scan)))?|ocr)\s+"# + visual,
+            #"(?:run|perform)\s+ocr$|\bextract (?:the )?image text\b"#,
+            #"(?:use|run) ocr to extract (?:the )?text (?:from|in)\s+"# + visual,
+            #"(?:extract (?:the )?text (?:from|in)|read)\s+"# + visual
+        ].joined(separator: "|") + ")"
+        let image = text.components(separatedBy: CharacterSet(charactersIn: "，,。.!！?？;；：:\n")).contains { clause in
+            clause.trimmingCharacters(in: .whitespaces).range(of: polite + imageAction, options: .regularExpression) != nil
+        }
         let sources: [ToolSourceReceipt.Source] = (mail ? [.mail] : []) + (knowledge ? [.knowledge] : []) + (image ? [.image] : [])
         return sources.count == 1 ? sources.first : nil
     }
@@ -186,8 +251,46 @@ enum ToolRoutingHints {
 struct LocalIntentRoute: Sendable, Equatable {
     let domains: Set<LocalIntentDomain>
 
+    /// Classify the directive, not the text being translated. A source operation still
+    /// needs its normal discovery path even if the final output is a translation.
+    static func textQuestion(_ request: String) -> Self? {
+        guard request.utf8.count <= 16_000 else { return nil }
+        let text = ToolRoutingHints.routingDirective(request).lowercased()
+        func matches(_ pattern: String) -> Bool { text.range(of: pattern, options: .regularExpression) != nil }
+        if matches(#"^(?:你好|您好|嗨|谢谢|謝謝|hi|hello|thanks|thank you)[!！。.]?$"#) { return Self(domains: [.conversation]) }
+        let translation = matches(#"翻[译譯]|[翻译譯][成为為]|[中英日法德][译譯][中英日法德]|[英中日法德][语語文](?:怎[么麼]|如何)(?:[说說]|表[达達])|\b(?:translate|translation|how (?:do (?:i|you)|would you|to) say)\b"#)
+        let explanation = matches(#"什么是|什麼是|是什么意思|是什麼意思|什么意思|什麼意思|含义|含義|词义|詞義|语法|語法|解释一下|解釋一下|^(?:请|請)?(?:解释|解釋|介绍一下|介紹一下)|\b(?:what (?:is|are)|what does .{0,120}mean|meaning of|explain|define|grammar)\b"#)
+        guard translation || explanation else { return nil }
+        if translation {
+            var sources = Set<LocalIntentDomain>()
+            if matches(#"邮件|郵件|邮箱|信箱|收件|这封|這封|\b(?:e-?mails?|mail|inbox)\b"#) { sources.insert(.mail) }
+            if matches(#"网页|網頁|网站|網站|链接|連結|https?://|\b(?:web ?pages?|websites?|urls?|links?)\b"#) { sources.insert(.web) }
+            if matches(#"文件|档案|檔案|文档|文檔|附件|[图圖][片像中里裡]|[张張截][图圖]|照片|\b(?:files?|documents?|attachments?|images?|screenshots?|pictures?|photos?|pdf|ocr)\b"#)
+                || request.range(of: ToolRoutingHints.fileLocation, options: .regularExpression) != nil {
+                sources.insert(.files)
+            }
+            if !sources.isEmpty { return Self(domains: sources) }
+        }
+        guard !ToolRoutingHints.dependsOnHistory(text), !ToolRoutingHints.currentDateQuestion(text),
+              ToolRoutingHints.readSource(text) == nil,
+              !ToolRoutingHints.relativeDate(text) || translation,
+              !ToolRoutingHints.browserInteraction(text), !ToolCatalog.hasAction(in: text),
+              !matches(#"https?://|搜索|搜尋|查找|查一下|读取|讀取|打开|打開|保存|写入|寫入|运行|運行|执行|執行|发送|發送|\b(?:search|look up|read from|open|save|send|execute|run)\b"#) else { return nil }
+        // An unqualified "translate"/"翻译一下" can be a continuation. Quoted source
+        // material, stripped by TaskInstructions, is still present in the actual request.
+        if text == request.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           matches(#"^(?:请|請|帮我|幫我|please )?(?:翻[译譯]|解释|解釋|translate|explain)(?:一下)?[。.!！?？]?$"#) { return nil }
+        return Self(domains: [.conversation])
+    }
+
+    func isIndependentChat(query: String, input: TurnRoutingInput) -> Bool {
+        domains == [.conversation] && !input.hasAttachments && !ToolRoutingHints.dependsOnHistory(query)
+            && !ToolRoutingHints.currentDateQuestion(query) && !ToolRoutingHints.browserInteraction(query)
+    }
+
     static func fallback(query: String, hasAudio: Bool = false) -> Self? {
-        ToolCatalog.hasAction(in: query) || hasAudio || ToolRoutingHints.browserInteraction(query) || ToolRoutingHints.vagueReference(query)
+        if !hasAudio, let question = textQuestion(query) { return question }
+        return ToolCatalog.hasAction(in: query) || hasAudio || ToolRoutingHints.browserInteraction(query) || ToolRoutingHints.vagueReference(query)
             ? Self(domains: [.unknown]) : nil
     }
 
@@ -225,8 +328,11 @@ struct LocalIntentRoute: Sendable, Equatable {
         let chatOnly = domains.isSubset(of: [.conversation, .unknown]) && matching.isEmpty && !browser && !dateQuestion
         let time = !domains.isDisjoint(with: [.mail, .web, .browser, .reminders, .scheduling])
             || (!chatOnly && ToolRoutingHints.relativeDate(query)) || dateQuestion
-        let priority = (chatOnly ? [] : Self.coreTools).union(browser ? ToolRoutingHints.browserEntries : [])
+        var priority = (chatOnly ? [] : Self.coreTools).union(browser ? ToolRoutingHints.browserEntries : [])
             .union(time ? ["get_current_time"] : []).union(companions)
+        if domains.contains(.files), ToolRoutingHints.attachmentReference(query) == .image {
+            priority.insert("ocr_recognize")
+        }
         let byName = Dictionary(definitions.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         var names = Set<String>()
         var remaining = schemaBudget - TokenEstimator.estimate(messages: [], tools: [ToolSearchTool.schema, ToolInvokeTool().definition])
@@ -266,8 +372,9 @@ struct LocalIntentRoute: Sendable, Equatable {
     }
 }
 
-/// One read-only process per classification. No conversation, prompt or KV state crosses runs/spaces.
+/// The helper retains the public few-shot prefix and clears each private suffix before replying.
 struct LocalIntentRouter: IntentClassifying {
+    private static let worker = IdleExpiringProcessWorker(label: "com.agroom.intent")
     enum Failure: Error { case invalidOutput, inferenceFailed }
     let modelURL: URL
     let executableURL: URL
@@ -298,24 +405,26 @@ struct LocalIntentRouter: IntentClassifying {
         try Task.checkCancellation()
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               query.count <= 4_000, timeout > 0 else { return nil }
-        let prompt = Self.prompt(query: query)
-        guard prompt.utf8.count <= 32_768 else { return nil }
-        let result = await ChildProcessRunner.run(.init(executable: executableURL,
-            arguments: [modelURL.path], environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"],
-            standardInputData: Data(prompt.utf8), timeout: min(8, timeout), outputLimit: 16_384,
-            label: "local-intent-routing"))
+        let prefix = Self.promptPrefix
+        let suffix = Self.prompt(query: query).utf8.dropFirst(prefix.utf8.count)
+        // Post-escape byte bound also covers one-token-per-byte input and the fixed prefix.
+        guard suffix.count <= 1_500 else { return nil }
+        let identity = try FileIdentityStamp.read(modelURL).fingerprint
+        let config = IdleExpiringProcessWorker.Configuration(executable: executableURL, model: modelURL,
+            identity: identity, prefix: Data(prefix.utf8))
+        let replies = try await Self.worker.request([Data(suffix)],
+            configuration: config, timeout: min(8, timeout), limit: 4096)
         try Task.checkCancellation()
-        if result.outcome.isCancelled { throw CancellationError() }
-        guard result.succeeded else { throw Failure.inferenceFailed }
-        return try Self.decode(result.stdout)
+        guard let data = replies.first, let output = String(data: data, encoding: .utf8) else { throw Failure.invalidOutput }
+        return try Self.decode(output)
     }
 
-    static func prompt(query: String) -> String {
-        func escaped(_ request: String) -> String {
-            // Keep natural-language requests readable without allowing injected ChatML boundaries.
-            request.replacingOccurrences(of: "<", with: "\\u003c")
-                .replacingOccurrences(of: ">", with: "\\u003e")
-        }
+    private static func escaped(_ request: String) -> String {
+        // Keep natural-language requests readable without allowing injected ChatML boundaries.
+        request.replacingOccurrences(of: "<", with: "\\u003c")
+            .replacingOccurrences(of: ">", with: "\\u003e")
+    }
+    private static let promptPrefix: String = {
         let domains = LocalIntentDomain.allCases.map { "\($0.rawValue): \($0.description)" }.joined(separator: "\n")
         let system = "Classify the primary intent of the final user request. Return only a JSON object with one key domain. "
             + "Do not answer or perform the task. Choose unknown when references lack context. "
@@ -333,7 +442,10 @@ struct LocalIntentRouter: IntentClassifying {
                 + "{\"domain\":\"\(domain.rawValue)\"}<|im_end|>\n"
         }.joined()
         return "<|startoftext|><|im_start|>system\n" + system + "<|im_end|>\n" + demonstrations
-            + "<|im_start|>user\n" + escaped(query) + "<|im_end|>\n<|im_start|>assistant\n"
+    }()
+
+    static func prompt(query: String) -> String {
+        promptPrefix + "<|im_start|>user\n" + escaped(query) + "<|im_end|>\n<|im_start|>assistant\n"
     }
 
     static func decode(_ output: String) throws -> LocalIntentRoute? {

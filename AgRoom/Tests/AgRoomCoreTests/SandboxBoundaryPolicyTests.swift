@@ -111,8 +111,8 @@ struct SandboxBoundaryPolicyTests {
         #expect(throws: TaskDataPolicyError.self) { try provider(remote).restricted(to: .localOnly) }
         let restricted = try provider(local).restricted(to: .localOnly).withParameterMode(.coding)
         await #expect(throws: TaskDataPolicyError.self) { try await restricted.responseBytes(for: URLRequest(url: remote)) }
-        #expect(!ModelOriginDelegate.matches(URL(string: "http://127.0.0.1:8080/")!, local))
-        #expect(ModelOriginDelegate.matches(local.deletingLastPathComponent(), local))
+        #expect(!HTTPBodyChunks.Redirect.sameOrigin(local).allows(URL(string: "http://127.0.0.1:8080/")!))
+        #expect(HTTPBodyChunks.Redirect.sameOrigin(local).allows(local.deletingLastPathComponent()))
     }
 
     @MainActor @Test func privateConversationPreviewsDoNotFetchRemoteMedia() throws {

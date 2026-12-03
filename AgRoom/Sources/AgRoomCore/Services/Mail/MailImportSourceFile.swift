@@ -14,7 +14,7 @@ struct MailImportFileIdentity: Sendable, Equatable {
 /// link, and checks the pinned directory and file identity after reading.
 final class MailImportSourceFile {
     private let descriptor: Int32
-    private let parent: AppDirectory
+    private let parent: SafeDirectoryHandle
     private let parentURL: URL
     private let name: String
     private let original: stat
@@ -22,7 +22,7 @@ final class MailImportSourceFile {
     var identity: MailImportFileIdentity { .init(original) }
     var byteCount: Int64 { original.st_size }
 
-    init(parent: AppDirectory, name: String) throws {
+    init(parent: SafeDirectoryHandle, name: String) throws {
         guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else { throw MailImportError.unreadable }
         self.parent = parent; self.name = name; parentURL = try parent.kernelURL()
         let file = openat(parent.fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)

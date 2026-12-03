@@ -31,6 +31,7 @@ let package = Package(
         )
     ],
     dependencies: [
+        .package(path: "Packages/MeetingDetailKit"),
         .package(url: "https://github.com/argmaxinc/argmax-oss-swift", exact: "0.18.0"),
         .package(url: "https://github.com/k2-fsa/sherpa-onnx", revision: "1cb484af5e69d3c7803c1eb0b3b5ab8041e0e911"),
         .package(path: "vendor/mysql-nio"),
@@ -66,11 +67,13 @@ let package = Package(
                 .product(name: "MailFoundation", package: "MailFoundation"),
                 .product(name: "MimeFoundation", package: "MimeFoundation")
             ],
-            path: "Sources/AgRoomCore"
+            path: "Sources/AgRoomCore",
+            linkerSettings: [.linkedFramework("Accelerate")]
         ),
         .target(
             name: "AgRoomUI",
-            dependencies: ["AgRoomCore", .product(name: "Markdown", package: "swift-markdown")],
+            dependencies: ["AgRoomCore", .product(name: "Markdown", package: "swift-markdown"),
+                           .product(name: "MeetingDetailKit", package: "MeetingDetailKit")],
             path: "Sources/AgRoomUI",
             resources: [
                 .process("Resources")
@@ -91,7 +94,8 @@ let package = Package(
         .testTarget(
             name: "AgRoomCoreTests",
             dependencies: ["AgRoomCore", "AgRoomUI", "AgRoomScriptIPC"],
-            path: "Tests/AgRoomCoreTests"
+            path: "Tests/AgRoomCoreTests",
+            resources: [.copy("Fixtures")]
         )
     ]
 )

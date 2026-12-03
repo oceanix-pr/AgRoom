@@ -201,6 +201,17 @@ struct ConversationMediaMenuTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appendingPathComponent("synthetic.mov")
+        try await writeRecording(to: url)
+        let playback = ConversationMediaPlayback()
+        await playback.load(url)
+        let player = try #require(playback.player)
+        #expect(!playback.failed && !playback.isLoading && player.currentItem != nil)
+        #expect(player.currentItem?.asset.referenceRestrictions == .forbidAll)
+        playback.pause(); #expect(player.rate == 0)
+        playback.stop(); #expect(player.currentItem == nil && playback.player == nil)
+    }
+
+    private func writeRecording(to url: URL) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 32, AVVideoHeightKey: 32
@@ -209,26 +220,83 @@ struct ConversationMediaMenuTests {
         writer.add(input)
         try #require(writer.startWriting(), "\(String(describing: writer.error))")
         writer.startSession(atSourceTime: .zero)
-        var buffer: CVPixelBuffer?
-        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 32, 32, kCVPixelFormatType_32ARGB, nil, &buffer) == kCVReturnSuccess)
-        let pixels = try #require(buffer)
-        CVPixelBufferLockBaseAddress(pixels, [])
-        CVPixelBufferGetBaseAddress(pixels)?.initializeMemory(as: UInt8.self, repeating: 0, count: CVPixelBufferGetDataSize(pixels))
-        CVPixelBufferUnlockBaseAddress(pixels, [])
         for tick in 0..<2 {
+            var buffer: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(kCFAllocatorDefault, 32, 32, kCVPixelFormatType_32ARGB, nil, &buffer) == kCVReturnSuccess)
+            let pixels = try #require(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            CVPixelBufferGetBaseAddress(pixels)?.initializeMemory(as: UInt8.self, repeating: tick == 0 ? 0 : 255, count: CVPixelBufferGetDataSize(pixels))
+            CVPixelBufferUnlockBaseAddress(pixels, [])
             for _ in 0..<100 where !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(10)) }
             #expect(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(tick), timescale: 1)))
         }
         input.markAsFinished()
         await writer.finishWriting()
         try #require(writer.status == .completed, "\(String(describing: writer.error))")
-        let playback = ConversationMediaPlayback()
-        await playback.load(url)
-        let player = try #require(playback.player)
-        #expect(!playback.failed && !playback.isLoading && player.currentItem != nil)
-        #expect(player.currentItem?.asset.referenceRestrictions == .forbidAll)
-        playback.pause(); #expect(player.rate == 0)
-        playback.stop(); #expect(player.currentItem == nil && playback.player == nil)
+    }
+
+    @Test("A read-only turn receives ordered MOV frames and can inspect a specific timestamp without writing to the workspace")
+    func recordingFrames() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let project = root.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = project.appendingPathComponent("screen.MOV")
+        try await writeRecording(to: source)
+        let original = try Data(contentsOf: source)
+        let workspace = FileAreaService(baseDirectory: project, scopedRoots: [project])
+        let store = ConversationAttachmentStore(archive: root.appendingPathComponent("work/attachments"),
+            audio: root.appendingPathComponent("audio"), space: .work)
+        let imported = try AttachmentService.importFile(at: source, destinationDirectory: store.archive)
+        let run = UUID()
+        defer { store.discard(runID: run) }
+        let paths = try store.stage([imported], runID: run, workspace: workspace)
+        let attachment = ChatAttachment(name: source.lastPathComponent, path: imported.path, isImage: false)
+        let media = try await store.prepareMedia([attachment], paths: paths, runID: run, workspace: workspace)
+        try #require(media.images.count == 2 && media.omitted.isEmpty, "\(media.prompt)")
+        #expect(media.prompt.contains("0.000s") && media.prompt.contains("1.000s"))
+        #expect(!media.prompt.contains(imported.path))
+        #expect(media.images.allSatisfy { $0.mimeType == "image/jpeg" && CGImageSourceCreateWithData($0.data as CFData, nil) != nil })
+        #expect(media.images[0].data != media.images[1].data)
+
+        let tool = VideoFramesTool(files: try store.mounting(runID: run, on: workspace), space: .work)
+        let engine = DispatcherEngine(tools: [tool], systemPrompt: "", permissionPolicy: .init(mode: .readOnly, fileAreaPolicy: nil))
+        let path = try #require(paths[imported.path])
+        let call = ToolCallRaw(id: "v", name: "video_frames", argumentsJSON: try MCPJSON.string(["path": path, "seconds": 1] as [String: Any]))
+        let record = await engine.perform(call)
+        try #require(record.succeeded && record.message.images.count == 1, "\(record.message.text)")
+        #expect(record.message.images[0].data == media.images[1].data)
+        #expect(record.message.text.contains("1.000s") && !record.message.text.contains("base64"))
+        let other = ToolCallRaw(id: "f", name: "other", argumentsJSON: "{}")
+        let batch = [EngineMessage(role: .assistant, text: "", toolCalls: [call, other]), record.message,
+                     .init(role: .toolResult, text: "other result", toolCallId: "f")]
+        for route in ["chat/completions", "responses", "messages"] {
+            let provider = CloudProvider(config: .init(name: "Fixture", endpoint: "https://relay.invalid/v1/" + route, model: "fixture"), apiKey: "fixture")
+            let request = try provider.buildChatRequest(messages: batch, tools: [], config: .default, stream: true)
+            let bytes = try #require(request.httpBody)
+            let body = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            let messages = try #require((body["messages"] ?? body["input"]) as? [[String: Any]])
+            let text = String(decoding: try JSONSerialization.data(withJSONObject: messages, options: [.withoutEscapingSlashes]), as: UTF8.self)
+            let encoded = record.message.images[0].data.base64EncodedString()
+            let picture = try #require(text.range(of: encoded))
+            #expect(text[..<picture.lowerBound].contains("other result"))
+            #expect(!text[picture.upperBound...].contains(encoded))
+        }
+        let outside = root.appendingPathComponent("outside.mov")
+        try original.write(to: outside)
+        let link = project.appendingPathComponent("alias.mov")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        for file in [outside, link] {
+            await #expect(throws: (any Error).self) { try await tool.execute(argumentsJSON: try MCPJSON.string(["path": file.path])) }
+        }
+        for seconds in ["true", "-1", "200"] {
+            await #expect(throws: (any Error).self) { try await tool.execute(argumentsJSON: #"{"path":"\#(source.path)","seconds":\#(seconds)}"#) }
+        }
+        let cancelled = Task { try await ConversationVideo.read(path: source.path, files: workspace, space: .work) }
+        cancelled.cancel()
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+        #expect(try Data(contentsOf: source) == original)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: project.path).sorted() == ["alias.mov", "screen.MOV"])
     }
 
     @Test("Preview hosting windows remain resizable in both directions")

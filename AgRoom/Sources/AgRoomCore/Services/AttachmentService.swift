@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 // MARK: - Attachment Service
 
@@ -49,7 +50,7 @@ public enum AttachmentService {
         guard images.count == 1, images[0].mimeType == "image/png" else { throw ImageGenerationError.invalidImage }
         try CloudProvider.validateGeneratedPNG(images[0].data)
         do {
-            let root = try AppDirectory(url: directory, create: true)
+            let root = try SafeDirectoryHandle(url: directory, create: true)
             let name = "generated-" + UUID().uuidString + ".png"
             try root.write(images[0].data, name: name)
             return [.init(name: name, path: directory.appendingPathComponent(name).path, isImage: true)]
@@ -67,60 +68,39 @@ public enum AttachmentService {
     /// 同秒冲突时追加 `-1`、`-2` 序号（命名规则不变，仅消歧）。
     @discardableResult
     public static func importFile(at sourceURL: URL, space: String) throws -> URL {
-        try importFile(at: sourceURL, destinationDirectory: isAudio(url: sourceURL)
+        guard let owner = AppSpace(rawValue: space) else { throw SafeFileError.unsafePath }
+        let other = attachmentsDirectory(space: owner == .work ? "personal" : "work").deletingLastPathComponent()
+        guard !FileAreaService.isInside(sourceURL, root: other) else { throw SafeFileError.unsafePath }
+        return try importFile(at: sourceURL, destinationDirectory: isAudio(url: sourceURL)
             ? meetMemoDirectory : attachmentsDirectory(space: space))
     }
 
     /// Explicit composition for disposable native hosts; production destinations
     /// continue to be selected only by the public space-bound entry point.
     static func importFile(at sourceURL: URL, destinationDirectory: URL) throws -> URL {
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: sourceURL.path) else {
-            throw ImportError.fileNotFound
+        guard sourceURL.isFileURL else { throw SafeFileError.unsafePath }
+        let access = sourceURL.startAccessingSecurityScopedResource()
+        defer { if access { sourceURL.stopAccessingSecurityScopedResource() } }
+        let source = try SafeDirectoryHandle(url: sourceURL.deletingLastPathComponent(), create: false)
+        let destination = try SafeDirectoryHandle(url: destinationDirectory, create: true)
+        let stamp = timestamp(), ext = sourceURL.pathExtension.lowercased()
+        for sequence in 0..<10_000 {
+            try Task.checkCancellation()
+            let name = stamp + (sequence == 0 ? "" : "-\(sequence)") + (ext.isEmpty ? "" : "." + ext)
+            // Avoid cloning/copying the whole file for every same-second collision.
+            // copyFile still publishes with RENAME_EXCL if a competing writer wins.
+            if destination.exists(name) { continue }
+            do {
+                try source.copyFile(sourceURL.lastPathComponent, to: destination, as: name, limit: maximumFileBytes)
+                try destination.verifyIdentity(at: destinationDirectory)
+                return destinationDirectory.appendingPathComponent(name)
+            } catch SafeFileError.exists { continue }
+            catch SafeFileError.missing { throw ImportError.fileNotFound }
         }
-
-        let ext = sourceURL.pathExtension.lowercased()
-        let destinationDir = destinationDirectory
-        try fileManager.createDirectory(at: destinationDir, withIntermediateDirectories: true)
-
-        let stamp = timestamp()
-        var destination = destinationDir.appendingPathComponent("\(stamp).\(ext)")
-        var sequence = 1
-        while fileManager.fileExists(atPath: destination.path) {
-            destination = destinationDir.appendingPathComponent("\(stamp)-\(sequence).\(ext)")
-            sequence += 1
-        }
-
-        do {
-            try fileManager.copyItem(at: sourceURL, to: destination)
-        } catch {
-            throw ImportError.copyFailed(error.localizedDescription)
-        }
-        HubLogger.shared.info("Attachment imported into managed storage")
-        return destination
+        throw SafeFileError.capacity
     }
 
-    /// 宿主只传入本会话明确附加的文件。归档位置保持不变，给模型的路径指向工作区内副本，
-    /// 不为读取附件而授权整个空间附件目录或附件原始目录。
-    public static func stageForConversation(_ files: [URL], service: FileAreaService) throws -> [String: String] {
-        guard !files.isEmpty else { return [:] }
-        guard service.scopedRoots != nil else { throw FileAreaService.AreaError.unsafePath }
-        let externalFiles = Set(files).filter {
-            (try? service.resolveManaged($0.path)) == nil
-                && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
-        }
-        guard !externalFiles.isEmpty else { return [:] }
-        let parent = try service.createDirectory(at: service.defaultReadRoot.appendingPathComponent(".agroom-attachments").path)
-        let directory = try service.createFolder(at: parent.path, name: UUID().uuidString)
-        var replacements: [String: String] = [:]
-        for source in externalFiles {
-            let target = directory.appendingPathComponent(UUID().uuidString + "-" + source.lastPathComponent)
-            _ = try service.resolveManaged(target.path)
-            try FileManager.default.copyItem(at: source, to: target)
-            replacements[source.path] = target.path
-        }
-        return replacements
-    }
+    static let maximumFileBytes = 256 * 1024 * 1024
 
     /// 年月日时分秒命名（yyyyMMddHHmmss）
     private static func timestamp() -> String {

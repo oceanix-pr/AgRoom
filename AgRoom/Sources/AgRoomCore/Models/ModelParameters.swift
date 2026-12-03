@@ -83,11 +83,14 @@ public struct ModelCapabilities: Codable, Equatable, Sendable {
     }
 }
 
-/// A nil output preference follows the model's known limit. Other nil values use workflow or provider defaults.
+/// Unset budgets follow known model/app maxima. Unknown limits retain bounded compatibility defaults.
 public struct ModelParameterPreferences: Codable, Equatable, Sendable {
     public static let outputTokenRange = 256...1_048_576
     public static let defaultContextTokenBudget = 256_000
     public static let contextTokenBudgetRange = 4_096...1_048_576
+    public static let toolStepRange = 2...200
+    public static let subagentStepRange = 2...100
+    public static let historyWindowRange = 2...500
 
     public var maxTokens: Int?
     public var temperature: Double?
@@ -119,9 +122,9 @@ public struct ModelParameterPreferences: Codable, Equatable, Sendable {
         (maxTokens.map { Self.outputTokenRange.contains($0) } ?? true)
         && (temperature.map { $0.isFinite && (0...2).contains($0) } ?? true)
         && (reasoningBudget.map { (1_024...1_048_575).contains($0) } ?? true)
-        && (maxSteps.map { (2...200).contains($0) } ?? true)
-        && (subagentSteps.map { (2...100).contains($0) } ?? true)
-        && (historyWindow.map { (2...500).contains($0) } ?? true)
+        && (maxSteps.map { Self.toolStepRange.contains($0) } ?? true)
+        && (subagentSteps.map { Self.subagentStepRange.contains($0) } ?? true)
+        && (historyWindow.map { Self.historyWindowRange.contains($0) } ?? true)
         && (contextTokenBudget.map { Self.contextTokenBudgetRange.contains($0) } ?? true)
     }
 
@@ -141,7 +144,7 @@ public struct ModelParameterPreferences: Codable, Equatable, Sendable {
         let automaticMaximum = CloudProvider.isImageGenerationModel(provider?.model ?? "") ? nil : capabilities?.outputTokens
         var config = LLMConfig(maxTokens: maxTokens ?? automaticMaximum ?? fallbackOutput,
                                temperature: temperature ?? (mode == .coding ? 0.2 : 0.7),
-                               reasoningEffort: reasoningEffort)
+                               reasoningEffort: reasoningEffort ?? (profile.automaticEffort == .standard ? nil : profile.automaticEffort))
         if maxTokens == nil, automaticMaximum != nil {
             config.automaticOutputReserve = fallbackOutput
         }
@@ -149,18 +152,21 @@ public struct ModelParameterPreferences: Codable, Equatable, Sendable {
         config.useQwenChatTemplate = useQwenChatTemplate
         config.reasoningBudget = reasoningBudget
         config.modelCapabilities = capabilities
-        config.promptCachePolicy = promptCachePolicy ?? (mode == .coding ? .automatic : .providerDefault)
+        config.promptCachePolicy = promptCachePolicy ?? .automatic
         // Context accounting includes the actual system/tool/input content at the request boundary.
         if let output = capabilities?.outputTokens { config.maxTokens = min(config.maxTokens, output) }
         if let capabilities, let constrained = try? capabilities.constrained(config, inputTokens: 0) { config = constrained }
-        let steps = maxSteps ?? (mode == .coding ? 60 : 20)
-        let history = historyWindow ?? (mode == .coding ? 30 : 10)
-        let inputBudget = Self.constrainedContextBudget(contextTokenBudget ?? Self.defaultContextTokenBudget, config: config)
+        let steps = maxSteps ?? Self.toolStepRange.upperBound
+        let history = historyWindow ?? Self.historyWindowRange.upperBound
+        // Use all known capacity while retaining a finite compatibility budget for unknown endpoints.
+        // Automatic replies reserve their usual allowance here, then use the remaining window at send time.
+        let automaticContext = capabilities?.contextTokens == nil ? Self.defaultContextTokenBudget : Self.contextTokenBudgetRange.upperBound
+        let inputBudget = Self.constrainedContextBudget(contextTokenBudget ?? automaticContext, config: config)
         if (nativeCompactionEnabled ?? (mode == .coding)), inputBudget >= 4_000 {
             config.nativeCompactionThreshold = max(1_000, inputBudget / 2)
         }
         // DispatcherEngine subtracts the actual system, tools and current input before selecting history.
-        return ResolvedModelParameters(config: config, maxSteps: steps, subagentSteps: subagentSteps ?? 8,
+        return ResolvedModelParameters(config: config, maxSteps: steps, subagentSteps: subagentSteps ?? Self.subagentStepRange.upperBound,
                                        historyWindow: history, historyTokenBudget: inputBudget, contextTokenBudget: inputBudget,
                                        workflowMode: mode)
     }

@@ -11,7 +11,7 @@ private struct TaskHistoryClearRequest {
 }
 
 struct TaskCenterPanel: View {
-    let hub: Hub
+    private var spaceScope: SpaceScope { model.spaceScope }
     @Bindable var model: ChatViewModel
     var jobCenter: JobCenter = .shared
     var initialJobID: UUID? = nil
@@ -136,10 +136,10 @@ struct TaskCenterPanel: View {
         .task(id: initialJobID) {
             guard let initialJobID else { return }
             do {
-                guard let store = hub.makeJobRunStore(for: model.space) else { throw SpaceSearchError.unavailable }
+                guard let store = spaceScope.makeJobRunStore() else { throw SpaceSearchError.unavailable }
                 let saved = try await store.run(id: initialJobID)
                 let live = jobCenter.snapshot(space: model.space).first { $0.id == initialJobID && $0.state != .interrupted }
-                guard !Task.isCancelled, hub.spaceStore.current == model.space else { return }
+                guard !Task.isCancelled, spaceScope.selectedSpace == model.space else { return }
                 guard let job = live ?? saved else { throw SpaceSearchError.missing }
                 selected = .job(job)
             } catch { if !Task.isCancelled { errorText = L.errorDescription(error) } }
@@ -164,7 +164,7 @@ struct TaskCenterPanel: View {
             if !loading && !clearingHistory && items.count <= pageSize { Task { await load(reset: true) } }
         }
         .sheet(item: $selected) { item in
-            ProductTaskDetailView(hub: hub, model: model, item: item, job: item.source == .job ? jobs.first { $0.id == item.sourceID } : nil, jobCenter: jobCenter,
+            ProductTaskDetailView(model: model, item: item, job: item.source == .job ? jobs.first { $0.id == item.sourceID } : nil, jobCenter: jobCenter,
                 onJobUpdated: { job in
                     guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
                     let updated = ProductTaskCenterItem.job(job)
@@ -172,7 +172,7 @@ struct TaskCenterPanel: View {
                     else { items[index] = updated }
                 }, onOpenIndexSettings: {
                     let space = model.space
-                    guard hub.spaceStore.current == space else { return }
+                    guard spaceScope.selectedSpace == space else { return }
                     ProductRoute.post(.init(space: space, page: HubNavItem.settings.rawValue, settingsTab: .knowledge))
                     dismiss()
                 }) {
@@ -192,13 +192,13 @@ struct TaskCenterPanel: View {
             }
         }
         .sheet(isPresented: $showingArtifacts) {
-            if let store = hub.makeArtifactStore(for: model.space) {
+            if let store = spaceScope.makeArtifactStore() {
                 ArtifactLibraryView(store: store, includeHidden: model.showHiddenSessions,
                     roots: { model.taskWorkspace(id: $0.workspaceID)?.folderURLs ?? [] },
                     onOpenSource: { record in
                         let space = model.space
                         Task {
-                            let run = try? await hub.makeTaskRunStore(for: space)?.run(id: record.runID)
+                            let run = try? await spaceScope.makeTaskRunStore()?.run(id: record.runID)
                             let message = run?.sessionID == record.sessionID ? run?.messageID : nil
                             ProductRoute.open(space: space, page: "chat", sessionID: record.sessionID, messageID: message)
                             showingArtifacts = false; dismiss()
@@ -217,9 +217,9 @@ struct TaskCenterPanel: View {
             } else { Text(L.string("error.database")).padding() }
         }
         .sheet(isPresented: $showingGoals) {
-            if let store = hub.makeGoalStore(for: model.space) {
+            if let store = spaceScope.makeGoalStore() {
                 GoalsPanel(store: store, includeHidden: model.showHiddenSessions) { goal in
-                    guard hub.spaceStore.current == model.space else { return }
+                    guard spaceScope.selectedSpace == model.space else { return }
                     ProductRoute.open(space: model.space, page: "chat", sessionID: goal.sessionID)
                     showingGoals = false; dismiss()
                 }
@@ -247,29 +247,29 @@ struct TaskCenterPanel: View {
                 let originalSpace = model.space
                 Task {
                     do {
-                        guard record.space == originalSpace, hub.spaceStore.current == originalSpace,
-                              let service = hub.makeSessionService(for: originalSpace) else { throw ProductTaskHistoryError.invalidRecord }
+                        guard record.space == originalSpace, spaceScope.selectedSpace == originalSpace,
+                              let service = spaceScope.makeSessionService() else { throw ProductTaskHistoryError.invalidRecord }
                         let before = try await service.getMessagesDetailed(id: record.sessionId)
                         guard before.health == .healthy,
                               let original = before.messages.first(where: { $0.id == record.assistantMessageId }),
                               record.settings.taskAuthorization?.runID == nil ||
                                 original.taskRun?.id == record.settings.taskAuthorization?.runID,
-                              hub.spaceStore.current == originalSpace else { throw ProductTaskHistoryError.invalidRecord }
+                              spaceScope.selectedSpace == originalSpace else { throw ProductTaskHistoryError.invalidRecord }
                         try await service.updateMessage(sessionId: record.sessionId, messageId: record.assistantMessageId,
                             expectedTaskRunID: original.taskRun?.id, clearPendingForMessage: true) { $0.runStatus = .cancelled }
                         let after = try await service.getMessagesDetailed(id: record.sessionId)
                         guard after.health == .healthy,
                               after.messages.first(where: { $0.id == record.assistantMessageId })?.runStatus == .cancelled,
                               after.pendingConfirmation == nil, after.pendingQuestion == nil,
-                              hub.spaceStore.current == originalSpace else { throw ProductTaskHistoryError.invalidRecord }
+                              spaceScope.selectedSpace == originalSpace else { throw ProductTaskHistoryError.invalidRecord }
                         let handoffStore = handoffStore
                         let resolved = await Task.detached { handoffStore.abandonRecovery(id: record.id, space: record.space) }.value
                         guard resolved else { throw ProductTaskHistoryError.invalidRecord }
-                        guard model.space == originalSpace, hub.spaceStore.current == originalSpace else { return }
+                        guard model.space == originalSpace, spaceScope.selectedSpace == originalSpace else { return }
                         await model.refreshFromDatabase()
                         await load(reset: true)
                     } catch {
-                        if model.space == originalSpace, hub.spaceStore.current == originalSpace {
+                        if model.space == originalSpace, spaceScope.selectedSpace == originalSpace {
                             errorText = L.string("product.recovery.failed")
                         }
                     }
@@ -283,11 +283,11 @@ struct TaskCenterPanel: View {
                 abandoningEvidence = nil
                 let originalSpace = model.space
                 let store = handoffStore
-                let service = evidence.space == originalSpace ? hub.makeSessionService(for: originalSpace) : nil
+                let service = evidence.space == originalSpace ? spaceScope.makeSessionService() : nil
                 Task {
                     let resolved = await store.abandonQuarantinedEvidence(evidence,
                         space: originalSpace, sessionService: service)
-                    guard !Task.isCancelled, model.space == originalSpace, hub.spaceStore.current == originalSpace else { return }
+                    guard !Task.isCancelled, model.space == originalSpace, spaceScope.selectedSpace == originalSpace else { return }
                     if resolved {
                         await model.refreshFromDatabase()
                         await load(reset: true)
@@ -301,7 +301,7 @@ struct TaskCenterPanel: View {
                 guard let evidence = inspectingScopedEvidence else { return }
                 inspectingScopedEvidence = nil
                 let currentSpace = model.space
-                guard hub.spaceStore.current == currentSpace,
+                guard spaceScope.selectedSpace == currentSpace,
                       evidence.origin == .space(currentSpace) else { return }
                 openEvidenceCopy(evidence, in: currentSpace)
             }
@@ -312,7 +312,7 @@ struct TaskCenterPanel: View {
                 guard let evidence = abandoningScopedEvidence else { return }
                 abandoningScopedEvidence = nil
                 let currentSpace = model.space
-                guard hub.spaceStore.current == currentSpace,
+                guard spaceScope.selectedSpace == currentSpace,
                       evidence.origin == .space(currentSpace) else { return }
                 let store = handoffStore
                 Task {
@@ -320,7 +320,7 @@ struct TaskCenterPanel: View {
                         store.abandonUnattributedEvidence(evidence, in: currentSpace)
                     }.value
                     guard model.space == currentSpace,
-                          hub.spaceStore.current == currentSpace else { return }
+                          spaceScope.selectedSpace == currentSpace else { return }
                     if resolved {
                         await model.refreshFromDatabase()
                         await load(reset: true)
@@ -383,30 +383,30 @@ struct TaskCenterPanel: View {
 
     private func clearHistory(_ request: TaskHistoryClearRequest) async {
         let space = request.space
-        guard !clearingHistory, model.space == space, hub.spaceStore.current == space else { return }
-        guard let store = hub.makeTaskCenterStore(for: space) else { errorText = L.string("error.database"); return }
+        guard !clearingHistory, model.space == space, spaceScope.selectedSpace == space else { return }
+        guard let store = spaceScope.makeTaskCenterStore() else { errorText = L.string("error.database"); return }
         clearingHistory = true; clearFeedback = nil; errorText = nil
         defer { clearingHistory = false }
         do {
             let count = try await store.clearFinished(only: request.item, jobs: jobCenter.snapshot(space: space))
-            guard !Task.isCancelled, model.space == space, hub.spaceStore.current == space else { return }
+            guard !Task.isCancelled, model.space == space, spaceScope.selectedSpace == space else { return }
             await load(reset: true)
-            guard !Task.isCancelled, model.space == space, hub.spaceStore.current == space else { return }
+            guard !Task.isCancelled, model.space == space, spaceScope.selectedSpace == space else { return }
             clearFeedback = count > 0 ? L.format("product.tasks.clear_finished.result", count)
                 : L.string(request.item == nil ? "product.tasks.clear_finished.none" : "product.tasks.clear_one.unavailable")
         } catch {
-            guard model.space == space, hub.spaceStore.current == space else { return }
+            guard model.space == space, spaceScope.selectedSpace == space else { return }
             errorText = L.string("product.tasks.clear_finished.failed")
         }
     }
 
     private func load(reset: Bool) async {
-        guard let store = hub.makeTaskCenterStore(for: model.space) else { errorText = L.string("error.database"); return }
+        guard let store = spaceScope.makeTaskCenterStore() else { errorText = L.string("error.database"); return }
         let ticket = UUID(); generation = ticket; loading = true
         let space = model.space
         defer { if generation == ticket { loading = false } }
         do {
-            guard let jobStore = hub.makeJobRunStore(for: space) else { throw ProductTaskHistoryError.invalidRecord }
+            guard let jobStore = spaceScope.makeJobRunStore() else { throw ProductTaskHistoryError.invalidRecord }
             if !archivedLegacyJobs {
                 try await jobCenter.archiveHistory(to: jobStore)
                 guard model.space == space else { return }
@@ -447,17 +447,17 @@ struct TaskCenterPanel: View {
             ForEach(unresolved[record.id] ?? [], id: \.operationID) { operation in Text(operation.toolName).font(.caption) }
             HStack {
                 Button(L.string("product.task.open")) {
-                    guard record.space == model.space, hub.spaceStore.current == record.space else { return }
+                    guard record.space == model.space, spaceScope.selectedSpace == record.space else { return }
                     ProductRoute.open(space: record.space, page: "chat", sessionID: record.sessionId,
                         messageID: record.assistantMessageId)
                     dismiss()
                 }
                 Button(L.string("product.recovery.records")) {
-                    guard record.space == model.space, hub.spaceStore.current == record.space else { return }
+                    guard record.space == model.space, spaceScope.selectedSpace == record.space else { return }
                     openRecoveryJournalCopy(located)
                 }
                 Button(L.string("product.recovery.abandon"), role: .destructive) {
-                    guard record.space == model.space, hub.spaceStore.current == record.space else { return }
+                    guard record.space == model.space, spaceScope.selectedSpace == record.space else { return }
                     abandoning = located
                 }
             }.controlSize(.small)
@@ -478,7 +478,7 @@ struct TaskCenterPanel: View {
                 if let sessionID = evidence.sessionID, evidence.space == model.space {
                     Button(L.string("product.task.open")) {
                         guard evidence.space == model.space,
-                              hub.spaceStore.current == model.space else { return }
+                              spaceScope.selectedSpace == model.space else { return }
                         ProductRoute.open(space: model.space, page: "chat", sessionID: sessionID,
                             messageID: evidence.assistantMessageID)
                         dismiss()
@@ -488,13 +488,13 @@ struct TaskCenterPanel: View {
                     Button(L.string("product.recovery.records")) {
                         guard evidence.space == model.space,
                               evidence.origin == .space(model.space),
-                              hub.spaceStore.current == model.space else { return }
+                              spaceScope.selectedSpace == model.space else { return }
                         openEvidenceCopy(evidence, in: model.space)
                     }
                 }
                 Button(L.string("product.recovery.abandon"), role: .destructive) {
                     guard evidence.space == model.space,
-                          hub.spaceStore.current == model.space else { return }
+                          spaceScope.selectedSpace == model.space else { return }
                     abandoningEvidence = evidence
                 }
             }.controlSize(.small)
@@ -506,20 +506,20 @@ struct TaskCenterPanel: View {
     private func openEvidenceCopy(_ evidence: DaemonHandoffStore.QuarantinedEvidence,
                                   in requestedSpace: AppSpace?) {
         let displayedSpace = model.space
-        guard hub.spaceStore.current == displayedSpace,
+        guard spaceScope.selectedSpace == displayedSpace,
               requestedSpace == nil || requestedSpace == displayedSpace else { return }
         let store = handoffStore
         Task {
             let copy = await Task.detached(priority: .userInitiated) {
                 store.inspectionCopy(of: evidence, in: requestedSpace)
             }.value
-            guard model.space == displayedSpace, hub.spaceStore.current == displayedSpace else { return }
+            guard model.space == displayedSpace, spaceScope.selectedSpace == displayedSpace else { return }
             if let copy {
                 NSWorkspace.shared.activateFileViewerSelecting([copy])
             } else {
                 await load(reset: true)
                 guard model.space == displayedSpace,
-                      hub.spaceStore.current == displayedSpace else { return }
+                      spaceScope.selectedSpace == displayedSpace else { return }
                 errorText = L.string("product.recovery.inspect_failed")
             }
         }
@@ -528,19 +528,19 @@ struct TaskCenterPanel: View {
     private func openRecoveryJournalCopy(_ located: LocatedDaemonRecord) {
         let displayedSpace = model.space
         guard located.record.space == displayedSpace,
-              hub.spaceStore.current == displayedSpace else { return }
+              spaceScope.selectedSpace == displayedSpace else { return }
         let store = handoffStore
         Task {
             let copy = await Task.detached(priority: .userInitiated) {
                 store.inspectionCopy(of: located, in: displayedSpace)
             }.value
-            guard model.space == displayedSpace, hub.spaceStore.current == displayedSpace else { return }
+            guard model.space == displayedSpace, spaceScope.selectedSpace == displayedSpace else { return }
             if let copy {
                 NSWorkspace.shared.activateFileViewerSelecting([copy])
             } else {
                 await load(reset: true)
                 guard model.space == displayedSpace,
-                      hub.spaceStore.current == displayedSpace else { return }
+                      spaceScope.selectedSpace == displayedSpace else { return }
                 errorText = L.string("product.recovery.inspect_failed")
             }
         }
@@ -554,12 +554,12 @@ struct TaskCenterPanel: View {
             HStack {
                 Button(L.string("product.recovery.records")) {
                     guard evidence.origin == .space(model.space),
-                          hub.spaceStore.current == model.space else { return }
+                          spaceScope.selectedSpace == model.space else { return }
                     inspectingScopedEvidence = evidence
                 }
                 Button(L.string("product.recovery.abandon"), role: .destructive) {
                     guard evidence.origin == .space(model.space),
-                          hub.spaceStore.current == model.space else { return }
+                          spaceScope.selectedSpace == model.space else { return }
                     abandoningScopedEvidence = evidence
                 }
             }.controlSize(.small)

@@ -77,7 +77,7 @@ struct MailOutgoingAttachmentTests {
         let peer = MailAddress(name: "Yu, Lin", address: "peer@example.test")
         let draft = MailDraft(accountId: f.account.id, to: [peer], bodyText: "🐾 <Hi> there", quotedText: "> an & b",
                               attachments: [attachment])
-        let model = MailComposeViewModel(draft: draft, space: .work, hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: f.queue)),
+        let model = MailComposeViewModel(draft: draft, spaceScope: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: f.queue)).scope(for: .work),
                                          fromDescription: f.account.emailAddress, isAIPanelVisible: false)
         #expect(model.parsedRecipients == [peer])
         model.toText += "；second@example.test，invalid"
@@ -182,14 +182,14 @@ struct MailOutgoingAttachmentTests {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         let hub = Hub(spaceStore: SpaceStore(space: .work, databaseQueue: f.queue))
         let draft = MailDraft(accountId: f.account.id)
-        let model = MailComposeViewModel(draft: draft, space: .work, hub: hub, fromDescription: "reader@example.test", isAIPanelVisible: false)
+        let model = MailComposeViewModel(draft: draft, spaceScope: hub.scope(for: .work), fromDescription: "reader@example.test", isAIPanelVisible: false)
         let file = f.root.appendingPathComponent("selected.bin"); try attachment.data.write(to: file)
         model.addAttachmentFiles([file]); await wait(model)
         try FileManager.default.removeItem(at: file)
         #expect(model.attachments.first?.data == attachment.data)
         #expect(await model.saveDraft())
         let saved = try #require(try await f.mail.draft(id: draft.id))
-        let reopened = MailComposeViewModel(draft: saved, space: .work, hub: hub, fromDescription: "reader@example.test", isAIPanelVisible: false)
+        let reopened = MailComposeViewModel(draft: saved, spaceScope: hub.scope(for: .work), fromDescription: "reader@example.test", isAIPanelVisible: false)
         #expect(reopened.attachments == model.attachments)
         try Data("later".utf8).write(to: file)
         reopened.addAttachmentFiles([file]); reopened.cancelAttachmentLoading()
@@ -209,17 +209,17 @@ struct MailOutgoingAttachmentTests {
         try await f.mail.saveAttachments([part])
         let hub = Hub(spaceStore: SpaceStore(space: .work, databaseQueue: f.queue))
         let model = MailComposeViewModel(draft: .init(accountId: f.account.id, quotedText: "Original body", composeKind: .forward, sourceMessageId: source.id),
-            space: .work, hub: hub, fromDescription: "reader@example.test", isAIPanelVisible: false)
+            spaceScope: hub.scope(for: .work), fromDescription: "reader@example.test", isAIPanelVisible: false)
         model.makeAttachmentSyncService = { f.sync }; model.loadForwardAttachments(); await wait(model)
         #expect(model.forwardAttachmentsState == .loaded && model.attachments.first?.data == attachment.data)
         let selected = try #require(model.attachments.first)
         model.removeAttachment(selected.id); #expect(await model.saveDraft())
         let saved = try #require(try await f.mail.draft(id: model.draftID))
-        let reopened = MailComposeViewModel(draft: saved, space: .work, hub: hub, fromDescription: "reader@example.test", isAIPanelVisible: false)
+        let reopened = MailComposeViewModel(draft: saved, spaceScope: hub.scope(for: .work), fromDescription: "reader@example.test", isAIPanelVisible: false)
         reopened.makeAttachmentSyncService = { f.sync }; reopened.loadForwardAttachments()
         #expect(reopened.attachments.isEmpty && !reopened.attachmentsBlockSending)
         let failed = MailComposeViewModel(draft: .init(accountId: f.account.id, composeKind: .forward, sourceMessageId: UUID()),
-            space: .work, hub: hub, fromDescription: "reader@example.test", isAIPanelVisible: false)
+            spaceScope: hub.scope(for: .work), fromDescription: "reader@example.test", isAIPanelVisible: false)
         failed.makeAttachmentSyncService = { f.sync }; failed.loadForwardAttachments(); await wait(failed)
         #expect(failed.attachmentError != nil && failed.attachmentsBlockSending)
         failed.omitForwardAttachments(); #expect(!failed.attachmentsBlockSending)
@@ -250,7 +250,7 @@ struct MailOutgoingAttachmentTests {
                 let files = [attachment, MailDraftAttachment(filename: "跨团队评审与附件交付说明 - review-and-delivery-notes.txt", mimeType: "text/plain", data: Data("Notes".utf8))]
                 let draft = MailDraft(accountId: f.account.id, to: [.init(name: "Peer", address: "peer@example.test")],
                     subject: "项目评审与交付安排 / Review and delivery", bodyText: "请核对附件。Please review the attached documents.", attachments: files)
-                let model = MailComposeViewModel(draft: draft, space: .work, hub: hub, fromDescription: "reader@example.test", isAIPanelVisible: false)
+                let model = MailComposeViewModel(draft: draft, spaceScope: hub.scope(for: .work), fromDescription: "reader@example.test", isAIPanelVisible: false)
                 let host = NSHostingView(rootView: MailComposeView(viewModel: model).background(Color(nsColor: .windowBackgroundColor)))
                 let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.titled, .closable], backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false; window.contentView = host

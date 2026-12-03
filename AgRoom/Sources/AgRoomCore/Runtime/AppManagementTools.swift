@@ -21,7 +21,7 @@ public enum AppManagementToolFactory {
         knowledgeService: KnowledgeService?,
         agentService: AgentService?,
         skillStore: SkillStore?,
-        knowledgeBaseIDs: Set<UUID>? = nil
+        knowledgeBaseIDs: Set<UUID>? = nil, space: AppSpace? = nil
     ) -> [any DispatcherTool] {
         var tools: [any DispatcherTool] = []
         if let memoryService {
@@ -29,8 +29,10 @@ public enum AppManagementToolFactory {
         }
         if let knowledgeService {
             tools.append(KnowledgeListTool(service: knowledgeService, allowedBaseIDs: knowledgeBaseIDs))
-            tools.append(KnowledgeSaveTool(service: knowledgeService, allowedBaseIDs: knowledgeBaseIDs))
-            tools.append(KnowledgeDeleteTool(service: knowledgeService, allowedBaseIDs: knowledgeBaseIDs))
+            if knowledgeBaseIDs?.isEmpty != true {
+                tools.append(KnowledgeSaveTool(service: knowledgeService, allowedBaseIDs: knowledgeBaseIDs))
+                tools.append(KnowledgeDeleteTool(service: knowledgeService, allowedBaseIDs: knowledgeBaseIDs))
+            }
         }
         if let agentService {
             tools.append(AgentsListTool(service: agentService))
@@ -41,7 +43,7 @@ public enum AppManagementToolFactory {
             tools.append(SkillDeleteTool(store: skillStore))
             tools.append(SkillSetEnabledTool(store: skillStore))
         }
-        tools.append(WebSearchTool())
+        tools.append(WebSearchTool(space: space))
         return tools
     }
 
@@ -223,9 +225,10 @@ struct KnowledgeListTool: DispatcherTool {
     var definition: ToolDefinition {
         ToolDefinition(
             name: "knowledge_list",
-            description: "List knowledge entries with their ids, kinds, tags and knowledge base names. "
-                + "Use before knowledge_delete to obtain the exact id, or to review what is already stored. "
-                + "Prefer knowledge_search for relevance-based lookup.",
+            description: allowedBaseIDs?.isEmpty == true
+                ? "Report the workspace's empty project knowledge selection and how the user can change it."
+                : "List the knowledge bases and entries available to this workspace, including empty bases. "
+                    + "Entries include ids, kinds and tags. Use knowledge_search for relevance-based lookup.",
             parametersSchemaJSON: #"{"type":"object","properties":{"base_id":{"type":"string","description":"Optional knowledge base UUID"},"folder_id":{"type":"string","description":"Optional folder UUID"},"include_descendants":{"type":"boolean","description":"Include child folders (default true)"},"base":{"type":"string","description":"Optional: only entries in this knowledge base (by name)"},"kind":{"type":"string","enum":["document","wiki"],"description":"Optional: only entries of this kind"},"limit":{"type":"integer","description":"Maximum entries to return (default 50)"}}}"#
         )
     }
@@ -233,6 +236,7 @@ struct KnowledgeListTool: DispatcherTool {
     var sideEffectClass: ToolSideEffectClass { .readOnly }
 
     func execute(argumentsJSON: String) async throws -> String {
+        if allowedBaseIDs?.isEmpty == true { return WorkspaceKnowledgeSelection.noBasesSelected }
         let args = ToolArguments.parse(argumentsJSON)
         let limit = min(max((args["limit"] as? Int) ?? 50, 1), 200)
         let baseName = ToolArguments.string(args, "base")
@@ -269,7 +273,8 @@ struct KnowledgeListTool: DispatcherTool {
             catalogFolders = snapshot.folders.filter { ids.contains($0.id) && WorkspaceKnowledgeSelection.allows($0.baseId, in: allowedBaseIDs) }
         default: catalogBases = bases; catalogFolders = snapshot.folders.filter { WorkspaceKnowledgeSelection.allows($0.baseId, in: allowedBaseIDs) }
         }
-        let catalog = "Knowledge bases:\n" + catalogBases.prefix(limit).map { "- \($0.name) (base_id: \($0.id))" }.joined(separator: "\n")
+        let catalogHeading = allowedBaseIDs == nil ? "Knowledge bases:" : "Project-selected knowledge bases:"
+        let catalog = catalogHeading + "\n" + catalogBases.prefix(limit).map { "- \($0.name) (base_id: \($0.id))" }.joined(separator: "\n")
             + "\nFolders (\(min(limit, catalogFolders.count)) of \(catalogFolders.count)):\n"
             + catalogFolders.prefix(limit).map { folder in
                 let base = bases.first { $0.id == folder.baseId }?.name ?? "unfiled"
@@ -299,8 +304,10 @@ struct KnowledgeSaveTool: DispatcherTool {
             name: "knowledge_save",
             description: "Create or update a knowledge entry. Update when 'id' is given, or when an entry with "
                 + "the same title already exists in the target base; otherwise a new entry is created. "
-                + "If 'base' names a knowledge base that does not exist yet, it is created.",
-            parametersSchemaJSON: #"{"type":"object","properties":{"folder_id":{"type":"string","description":"Folder UUID from knowledge_list; empty string selects the base root. Omit to preserve the current folder when staying in the same base."},"title":{"type":"string","description":"Entry title"},"content":{"type":"string","description":"Markdown body; omit to keep the existing body when updating"},"kind":{"type":"string","enum":["document","wiki"],"description":"document = reference material, wiki = distilled know-how (default document)"},"tags":{"type":"array","items":{"type":"string"},"description":"Optional tags; replaces the existing tags when updating"},"base":{"type":"string","description":"Knowledge base name (default: the unfiled area, or the existing entry's base when updating)"},"id":{"type":"string","description":"Id of an existing entry to update"}},"required":["title"]}"#
+                + (allowedBaseIDs == nil
+                    ? "New entries default to unfiled. If 'base' names a missing base, it is created."
+                    : "For a new entry, supply a selected base name or folder_id from knowledge_list. This project can only write to its selected bases."),
+            parametersSchemaJSON: #"{"type":"object","properties":{"folder_id":{"type":"string","description":"Folder UUID from knowledge_list; empty string selects the base root. Omit to preserve the current folder when staying in the same base."},"title":{"type":"string","description":"Entry title"},"content":{"type":"string","description":"Markdown body; omit to keep the existing body when updating"},"kind":{"type":"string","enum":["document","wiki"],"description":"document = reference material, wiki = distilled know-how (default document)"},"tags":{"type":"array","items":{"type":"string"},"description":"Optional tags; replaces the existing tags when updating"},"base":{"type":"string","description":"Target knowledge base name. Omit to keep an existing entry in its current base."},"id":{"type":"string","description":"Id of an existing entry to update"}},"required":["title"]}"#
         )
     }
     var requiresConfirmation: Bool { true }
@@ -326,6 +333,7 @@ struct KnowledgeSaveTool: DispatcherTool {
         }
         var targetBaseID = matchingBases.first?.id
         if !baseName.isEmpty, targetBaseID == nil {
+            guard allowedBaseIDs == nil else { throw WorkspaceProjectError.outsideKnowledgeScope }
             let base = KnowledgeBase(name: baseName)
             newBase = base; targetBaseID = base.id
         }
@@ -474,7 +482,12 @@ struct AgentsListTool: DispatcherTool {
             return "No agents configured in this space."
         }
         let lines = agents.map { agent -> String in
-            let skills = agent.skillNames.isEmpty ? "all skills" : agent.skillNames.joined(separator: ", ")
+            let skills: String
+            switch agent.skillAccessMode {
+            case .all: skills = "all enabled skills"
+            case .selected: skills = agent.skillNames.isEmpty ? "no skills selected" : agent.skillNames.joined(separator: ", ")
+            case .noSkills: skills = "no skills"
+            }
             let summary = agent.description.isEmpty ? "" : " — \(agent.description)"
             return "- \(agent.displayName) [\(agent.isEnabled ? "on" : "off")\(agent.knowledgeEnabled ? ", knowledge" : "")]"
                 + "\(summary) (skills: \(skills)) (id: \(agent.id.uuidString))"
@@ -493,7 +506,7 @@ struct AgentsSaveTool: DispatcherTool {
             description: "Create or update an agent. Update when 'id' is given, or when an agent with the same "
                 + "name already exists; otherwise a new (enabled) agent is created. Omitted fields keep their "
                 + "current value when updating.",
-            parametersSchemaJSON: #"{"type":"object","properties":{"id":{"type":"string","description":"Id of an existing agent to update"},"name":{"type":"string","description":"Agent name (stable identifier shown in the roster)"},"nickname":{"type":"string","description":"Optional display name"},"icon":{"type":"string","description":"Single emoji used as the avatar"},"description":{"type":"string","description":"One-line summary of what this agent does"},"system_prompt":{"type":"string","description":"Role and responsibilities prompt for the agent"},"personality":{"type":"string","description":"Optional personality; must be one of the documented values"},"speaking_style":{"type":"string","description":"Optional speaking style; must be one of the documented values"},"model_name":{"type":"string","description":"Optional model override (empty = provider default)"},"knowledge_enabled":{"type":"boolean","description":"Attach relevant knowledge entries when delegating"},"enabled":{"type":"boolean","description":"Whether the agent is available for delegation"},"skills":{"type":"array","items":{"type":"string"},"description":"Mounted skill names; empty array = all skills available"}},"required":["name"]}"#
+            parametersSchemaJSON: #"{"type":"object","properties":{"id":{"type":"string","description":"Id of an existing agent to update"},"name":{"type":"string","description":"Agent name (stable identifier shown in the roster)"},"nickname":{"type":"string","description":"Optional display name"},"icon":{"type":"string","description":"Single emoji used as the avatar"},"description":{"type":"string","description":"One-line summary of what this agent does"},"system_prompt":{"type":"string","description":"Role and responsibilities prompt for the agent"},"personality":{"type":"string","description":"Optional personality; must be one of the documented values"},"speaking_style":{"type":"string","description":"Optional speaking style; must be one of the documented values"},"model_name":{"type":"string","description":"Optional model override (empty = provider default)"},"knowledge_enabled":{"type":"boolean","description":"Attach relevant knowledge entries when delegating"},"enabled":{"type":"boolean","description":"Whether the agent is available for delegation"},"skills":{"type":"array","items":{"type":"string"},"description":"Mounted skill names; supplying an empty array disables skill access unless skill_access is explicitly all"},"skill_access":{"type":"string","enum":["all","selected","none"],"description":"Skill access mode. Omitted when updating keeps the current mode unless skills is supplied. selected with an empty list grants no skills."}},"required":["name"]}"#
         )
     }
     var requiresConfirmation: Bool { true }
@@ -557,6 +570,13 @@ struct AgentsSaveTool: DispatcherTool {
             agent.skillNames = skills
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
+            agent.skillAccessMode = agent.skillNames.isEmpty ? .noSkills : .selected
+        }
+        if let rawMode = args["skill_access"] as? String {
+            guard let mode = Agent.SkillAccessMode(rawValue: rawMode) else {
+                throw LLMError.configurationError(reason: "skill_access must be all, selected, or none")
+            }
+            agent.skillAccessMode = mode
         }
         agent.updatedAt = Date()
 
@@ -696,6 +716,7 @@ struct SkillSetEnabledTool: DispatcherTool {
 
 /// 联网检索：返回标题/链接/摘要候选，正文由 web_fetch 按需抓取
 struct WebSearchTool: DispatcherTool {
+    var space: AppSpace? = nil
     var definition: ToolDefinition {
         ToolDefinition(
             name: "web_search",
@@ -717,7 +738,7 @@ struct WebSearchTool: DispatcherTool {
         }
         let limit = min(max((args["limit"] as? Int) ?? 5, 1), 10)
         // 检索通道失败返回空数组：降级为「无结果」，不阻断本轮对话
-        let results = await DuckDuckGoSearchChannel().search(query: query)
+        let results = await DuckDuckGoSearchChannel(space: space).search(query: query)
         let top = Array(WebSearchService.merge([results], limit: limit))
         guard !top.isEmpty else {
             return "No web results for \"\(query)\". The search endpoint may be unreachable; "

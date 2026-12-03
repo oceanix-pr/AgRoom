@@ -104,8 +104,7 @@ struct MailServerDraftTests {
         let abandoned = try await before.service.abandonUpload(pending)
         #expect(abandoned.pending == nil && abandoned.abandonedMessageIDs == [pending.pending!.messageID])
         #expect(await before.client.draftAppendCount == 1)
-        let model = await MailComposeViewModel(draft: before.draft, space: .work,
-            hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: before.queue)),
+        let model = await MailComposeViewModel(draft: before.draft, spaceScope: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: before.queue)).scope(for: .work),
             fromDescription: before.account.emailAddress, isAIPanelVisible: false)
         await model.loadIfNeeded()
         #expect(await model.serverDraftStatusKey == "mail.serverDraft.localOnly")

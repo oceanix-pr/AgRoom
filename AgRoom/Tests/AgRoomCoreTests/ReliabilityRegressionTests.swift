@@ -40,13 +40,13 @@ struct ReliabilityRegressionTests {
     func cancelledSSEWithoutNewline() async throws {
         let state = RegressionFlag()
         let consumer = Task {
-            let source = AsyncStream<UInt8> { continuation in
-                for _ in 0..<8192 { continuation.yield(65) }
+            let source = AsyncThrowingStream<Data, Error> { continuation in
+                continuation.yield(Data(repeating: 65, count: 8192))
                 continuation.finish()
             }
             withUnsafeCurrentTask { $0?.cancel() }
             do {
-                for try await _ in BoundedLLMLines(bytes: source) {}
+                for try await _ in SSEFrameStream(chunks: source) {}
             } catch is CancellationError { await state.set() }
         }
         try await consumer.value
@@ -163,9 +163,9 @@ struct ReliabilityRegressionTests {
     @Test("SSE limits reject oversized individual events before a complete line is allocated")
     func responseLimits() async throws {
         let data = Data(repeating: 65, count: LLMResponseLimits.eventBytes + 1)
-        let stream = AsyncStream<UInt8> { continuation in for byte in data { continuation.yield(byte) }; continuation.finish() }
+        let stream = AsyncThrowingStream<Data, Error> { continuation in continuation.yield(data); continuation.finish() }
         do {
-            for try await _ in BoundedLLMLines(bytes: stream) {}
+            for try await _ in SSEFrameStream(chunks: stream) {}
             Issue.record("Expected size rejection")
         } catch LLMError.responseTooLarge {}
         #expect(!DispatcherEngine.isRetryable(LLMError.responseTooLarge))

@@ -17,7 +17,7 @@ public enum MailMoveReviewError: String, Error, Sendable {
 public struct MailMoveReview: Sendable {
     // Ephemeral, never serialized. Even a restored database with identical UUIDs
     // cannot reuse a review created for a different physical space connection.
-    fileprivate let originQueue: DatabaseQueue
+    fileprivate let originQueue: any DatabaseWriter
     public let account: MailAccount
     public let messages: [MailMessage]
     public let folders: [MailFolder]

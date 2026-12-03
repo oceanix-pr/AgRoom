@@ -10,18 +10,18 @@ public final class ModelParameterService: @unchecked Sendable {
         public var preferences: ModelParameterPreferences
         public var capabilities: ModelCapabilities?
     }
-    private let queue: DatabaseQueue
+    private let queue: any DatabaseWriter
     private let fetch: @Sendable (URLRequest) async throws -> Data
     static let maximumBytes = 16 * 1024 * 1024
     public static let didChange = Notification.Name("agroom.modelParameters.changed")
     private static let sharedPreferenceKey = "automatic"
 
-    public init(databaseQueue: DatabaseQueue) {
+    public init(databaseQueue: any DatabaseWriter) {
         queue = databaseQueue
         fetch = Self.fetchMetadata
     }
 
-    init(databaseQueue: DatabaseQueue, fetch: @escaping @Sendable (URLRequest) async throws -> Data) {
+    init(databaseQueue: any DatabaseWriter, fetch: @escaping @Sendable (URLRequest) async throws -> Data) {
         queue = databaseQueue; self.fetch = fetch
     }
 
@@ -83,7 +83,7 @@ public final class ModelParameterService: @unchecked Sendable {
             try Self.requireCurrent(provider, db: db)
             let data = try Self.preferenceData(provider: provider, endpoint: endpoint, db: db)
             var preferences = try data.map { try JSONDecoder().decode(ModelParameterPreferences.self, from: $0) } ?? .init()
-            preferences.reasoningEffort = effort == .standard ? nil : effort
+            preferences.reasoningEffort = effort
             let updated = try JSONEncoder().encode(preferences)
             try db.execute(sql: "INSERT INTO model_parameter_preferences(providerID,endpoint,model,mode,payload) VALUES(?,?,?,?,?) ON CONFLICT(providerID,endpoint,model,mode) DO UPDATE SET payload=excluded.payload",
                 arguments: [provider.id.uuidString, endpoint, provider.model, Self.sharedPreferenceKey, updated])

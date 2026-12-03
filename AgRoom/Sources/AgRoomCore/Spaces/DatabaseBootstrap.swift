@@ -14,7 +14,7 @@ import GRDB
 public enum DatabaseBootstrap {
 
     /// 全局库迁移：LLM 提供者配置等非隐私数据
-    public static func prepareGlobal(_ queue: DatabaseQueue) throws {
+    public static func prepareGlobal(_ queue: any DatabaseWriter) throws {
         var migrator = DatabaseMigrator()
         migrator.registerMigration("v1_llm_providers") { db in
             try ProviderConfigService.createSchema(db)
@@ -28,31 +28,77 @@ public enum DatabaseBootstrap {
         migrator.registerMigration("v1_model_parameters") { db in
             try ModelParameterService.createSchema(db)
         }
+        migrator.registerMigration("v4_llm_providers_prompt_caching") { db in
+            try ProviderConfigService.addPromptCachingColumn(db)
+        }
         try migrator.migrate(queue)
     }
 
+    static func migrateSkills(_ queue: any DatabaseWriter, directory: URL) {
+        do {
+            try SkillStore(directoryURL: directory).migrateLegacyIfNeeded { try queue.read(SkillService.legacySkills) }
+        } catch {
+            HubLogger.shared.warning("Legacy skill migration deferred: \(HubLogger.safeErrorSummary(error))")
+        }
+    }
+
     /// 空间库迁移：会话 / 智体 / 技能 / 记忆 / 知识（每空间独立库，各自迁移）
-    public static func prepareSpace(_ queue: DatabaseQueue) throws {
-        queue.writeWithoutTransaction { MailService.installConversationFunction($0) }
+    public static func prepareSpace(_ queue: any DatabaseWriter, noteCipher: NoteContentCipher = .plaintext) throws {
+        queue.writeWithoutTransaction { db in
+            MailService.installConversationFunction(db)
+            SpaceSearchService.installSearchFunctions(db)
+        }
         var migrator = DatabaseMigrator()
-        migrator.registerMigration("v5_note_capture_reports") { db in
+        registerNotes(&migrator, cipher: noteCipher)
+        registerConversation(&migrator)
+        registerKnowledge(&migrator)
+        registerMail(&migrator)
+        registerAutomation(&migrator)
+        registerWorkspace(&migrator)
+        registerProduct(&migrator)
+        try migrator.migrate(queue)
+    }
+
+    private static func registerNotes(_ migrator: inout DatabaseMigrator, cipher noteCipher: NoteContentCipher) {
+        migrator.registerMigration("v1_notes") { db in
             try NoteStore.createSchema(db)
-            try NoteStore.createCaptureReportSchema(db)
-        }
-        migrator.registerMigration("v4_note_voiceprints") { db in
-            try NoteStore.createVoiceprintSchema(db)
-        }
-        migrator.registerMigration("v3_note_workflows") { db in
-            try NoteStore.createSchema(db)
-            try NoteStore.createWorkflowSchema(db)
         }
         migrator.registerMigration("v2_note_transcription") { db in
             try NoteStore.createSchema(db)
             try NoteStore.createTranscriptionSchema(db)
         }
-        migrator.registerMigration("v1_notes") { db in
+        migrator.registerMigration("v3_note_workflows") { db in
             try NoteStore.createSchema(db)
+            try NoteStore.createWorkflowSchema(db)
         }
+        migrator.registerMigration("v4_note_voiceprints") { db in
+            try NoteStore.createVoiceprintSchema(db)
+        }
+        migrator.registerMigration("v5_note_capture_reports") { db in
+            try NoteStore.createSchema(db)
+            try NoteStore.createCaptureReportSchema(db)
+        }
+        migrator.registerMigration("v7_note_media_files") { db in
+            try NoteStore.createMediaFileSchema(db)
+            try NoteStore.createVisualSchema(db)
+            try NoteStore.createWorkflowLeaseSchema(db)
+            try NoteStore.createSpeakerAnalysisSchema(db)
+        }
+        migrator.registerMigration("v8_note_media_leases") { db in
+            try NoteStore.createMediaFileSchema(db)
+        }
+        migrator.registerMigration("v1_note_cipher_cleanup") { db in
+            try db.execute(sql: "CREATE TABLE note_cipher_cleanup (id INTEGER PRIMARY KEY CHECK(id = 1), generation TEXT NOT NULL)")
+        }
+        migrator.registerMigration("v1_note_entry_type") { db in
+            try NoteStore.backfillEntryTypes(db, cipher: noteCipher)
+        }
+        migrator.registerMigration("v1_note_media_duration") { db in
+            try db.alter(table: "note_media") { $0.add(column: "duration", .double) }
+        }
+    }
+
+    private static func registerConversation(_ migrator: inout DatabaseMigrator) {
         migrator.registerMigration("v1_agents") { db in
             try AgentService.createSchema(db)
         }
@@ -69,17 +115,6 @@ public enum DatabaseBootstrap {
         migrator.registerMigration("v3_memories_source") { db in
             try MemoryService.createSchema(db)
             try MemoryService.addSourceColumns(db)
-        }
-        migrator.registerMigration("v1_knowledge") { db in
-            try KnowledgeService.createSchema(db)
-        }
-        migrator.registerMigration("v2_knowledge_embeddings") { db in
-            // 兼容迁移记录存在、但旧备份未含知识表的历史数据库。
-            try KnowledgeService.createSchema(db)
-            try KnowledgeRetrievalService.createSchema(db)
-        }
-        migrator.registerMigration("v3_knowledge_hierarchy") { db in
-            try KnowledgeService.addHierarchyColumns(db)
         }
         migrator.registerMigration("v1_chat") { db in
             try SessionService.createSchema(db)
@@ -99,12 +134,70 @@ public enum DatabaseBootstrap {
         migrator.registerMigration("v5_chat_restore_versions") { db in
             try SessionService.createRestoreSchema(db)
         }
+        migrator.registerMigration("v1_provider_usage") { db in
+            try UsageService.createSchema(db)
+            try SessionService.backfillUsage(db)
+        }
+        migrator.registerMigration("v2_provider_usage_breakdown") { db in
+            try UsageService.addBreakdownColumns(db)
+        }
+        migrator.registerMigration("v2_agent_model_provider") { db in
+            try AgentService.createSchema(db)
+        }
+        migrator.registerMigration("v3_provider_usage_image_tokens") { db in
+            try UsageService.addBreakdownColumns(db)
+        }
+        migrator.registerMigration("v4_provider_usage_request_context") { db in
+            try UsageService.addBreakdownColumns(db)
+        }
+        migrator.registerMigration("v4_chat_data_policy") { db in
+            try SessionService.addDataPolicyColumn(db)
+        }
+        migrator.registerMigration("v4_memory_recall_and_extraction") { db in
+            try MemoryService.migrateRecall(db)
+        }
+        migrator.registerMigration("v5_memory_multilingual_terms", migrate: MemoryService.rebuildMultilingualTerms)
+        migrator.registerMigration("v3_agent_skill_access") { db in
+            try AgentService.createSchema(db)
+        }
+        migrator.registerMigration("v6_chat_disclosed_tools", migrate: SessionService.addToolDisclosure)
+        migrator.registerMigration("v7_chat_message_projections", migrate: SessionService.addMessageProjections)
+    }
+
+    private static func registerKnowledge(_ migrator: inout DatabaseMigrator) {
+        migrator.registerMigration("v1_knowledge") { db in
+            try KnowledgeService.createSchema(db)
+        }
+        migrator.registerMigration("v2_knowledge_embeddings") { db in
+            // 兼容迁移记录存在、但旧备份未含知识表的历史数据库。
+            try KnowledgeService.createSchema(db)
+            try KnowledgeRetrievalService.createSchema(db)
+        }
+        migrator.registerMigration("v3_knowledge_hierarchy") { db in
+            try KnowledgeService.addHierarchyColumns(db)
+        }
+        migrator.registerMigration("v1_knowledge_graph") { db in
+            try KnowledgeGraphService.createSchema(db)
+        }
+        migrator.registerMigration("v1_knowledge_terms", migrate: KnowledgeService.createTermIndex)
+        migrator.registerMigration("v2_knowledge_graph_indexes") { db in
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_kg_relations_item ON knowledge_graph_relations(itemId);
+                CREATE INDEX IF NOT EXISTS idx_kg_similarity_to ON knowledge_graph_similarity(toId);
+                """)
+        }
+        migrator.registerMigration("v1_knowledge_imports") { db in
+            try KnowledgeImportService.createSchema(db)
+        }
+        migrator.registerMigration("v2_knowledge_search", migrate: KnowledgeService.upgradeSearchIndex)
+        migrator.registerMigration("v1_knowledge_assets") { db in
+            try KnowledgeService.createAssetSchema(db)
+        }
+    }
+
+    private static func registerMail(_ migrator: inout DatabaseMigrator) {
         migrator.registerMigration("v1_mail") { db in
             try MailService.createSchema(db)
-        }
-        migrator.registerMigration("v7_mail_integrity") { db in
-            try MailService.createSchema(db)
-            try MailService.addIntegrityGuards(db)
         }
         // 草稿投递凭证列：v1 建表时还没有「已投递」标记，旧库需补列
         migrator.registerMigration("v2_mail_draft_delivery") { db in
@@ -128,6 +221,13 @@ public enum DatabaseBootstrap {
         migrator.registerMigration("v6_mail_draft_source") { db in
             try MailService.createSchema(db)
             try MailService.addDraftSourceColumns(db)
+        }
+        migrator.registerMigration("v7_mail_integrity") { db in
+            try MailService.createSchema(db)
+            try MailService.addIntegrityGuards(db)
+        }
+        migrator.registerMigration("v8_mail_sync_coverage") { db in
+            try MailService.createCoverageSchema(db)
         }
         migrator.registerMigration("v9_mail_raw_messages") { db in
             try MailService.createRawSchema(db)
@@ -167,6 +267,15 @@ public enum DatabaseBootstrap {
                 try db.alter(table: "mail_drafts") { $0.add(column: "bodyStylesData", .blob) }
             }
         }
+        migrator.registerMigration("v1_mail_agent_draft_receipts") { db in
+            try MailService.createAgentDraftReceiptSchema(db)
+        }
+        migrator.registerMigration("v1_mail_signature_state") { db in
+            try MailService.addDraftAttachmentColumns(db)
+        }
+    }
+
+    private static func registerAutomation(_ migrator: inout DatabaseMigrator) {
         // 多智体协作任务快照：计划 + 最近报告，供任务板与重启后回看
         migrator.registerMigration("v1_team_tasks") { db in
             try TeamTaskStore.createSchema(db)
@@ -197,6 +306,18 @@ public enum DatabaseBootstrap {
         migrator.registerMigration("v1_scheduled_runs") { db in
             try ScheduledRunStore.createSchema(db)
         }
+        migrator.registerMigration("v1_team_discussions") { db in
+            try TeamDiscussionStore.createSchema(db)
+        }
+        migrator.registerMigration("v4_team_write_directory_identity") { db in
+            try db.alter(table: "team_writes") { table in
+                table.add(column: "rootDevice", .integer)
+                table.add(column: "rootInode", .integer)
+            }
+        }
+    }
+
+    private static func registerWorkspace(_ migrator: inout DatabaseMigrator) {
         // 任务文件恢复点：保存修改前内容与 AI 写入摘要，供同空间恢复。
         migrator.registerMigration("v1_task_file_recoveries") { db in
             try TaskFileRecoveryStore.createSchema(db)
@@ -210,34 +331,28 @@ public enum DatabaseBootstrap {
         migrator.registerMigration("v1_coding_tasks") { db in
             try CodingTaskStore.createSchema(db)
         }
-        migrator.registerMigration("v1_provider_usage") { db in
-            try UsageService.createSchema(db)
-            try SessionService.backfillUsage(db)
-        }
-        migrator.registerMigration("v2_provider_usage_breakdown") { db in
-            try UsageService.addBreakdownColumns(db)
-        }
-
-        migrator.registerMigration("v1_knowledge_graph") { db in
-            try KnowledgeGraphService.createSchema(db)
-        }
-        migrator.registerMigration("v1_product_preferences") { db in
-            try ProductPreferencesService.createSchema(db)
-        }
         migrator.registerMigration("v1_workspace_projects") { db in
             try WorkspaceProjectStore.createSchema(db)
         }
         migrator.registerMigration("v1_execution_goals") { db in
             try GoalStore.createSchema(db)
         }
+        migrator.registerMigration("v4_mcp_submission_receipts") { db in
+            try MCPServerConfigService.createSubmissionSchema(db)
+        }
+        migrator.registerMigration("v2_task_file_recovery_root_identity") { db in
+            if try !db.columns(in: "task_file_recoveries").contains(where: { $0.name == "rootIdentity" }) {
+                try db.alter(table: "task_file_recoveries") { $0.add(column: "rootIdentity", .blob) }
+            }
+        }
+    }
+
+    private static func registerProduct(_ migrator: inout DatabaseMigrator) {
+        migrator.registerMigration("v1_product_preferences") { db in
+            try ProductPreferencesService.createSchema(db)
+        }
         migrator.registerMigration("v1_product_events") { db in
             try ProductPreferencesService.createMetricsSchema(db)
-        }
-        migrator.registerMigration("v8_mail_sync_coverage") { db in
-            try MailService.createCoverageSchema(db)
-        }
-        migrator.registerMigration("v1_mail_agent_draft_receipts") { db in
-            try MailService.createAgentDraftReceiptSchema(db)
         }
         migrator.registerMigration("v1_product_task_runs") { db in
             try ProductTaskRunStore.createSchema(db)
@@ -255,9 +370,6 @@ public enum DatabaseBootstrap {
         migrator.registerMigration("v3_artifact_comparisons") { db in
             try TaskArtifactStore.createComparisonSchema(db)
         }
-        migrator.registerMigration("v1_knowledge_imports") { db in
-            try KnowledgeImportService.createSchema(db)
-        }
         migrator.registerMigration("v2_scheduled_experience") { db in
             if !(try db.columns(in: "scheduled_tasks")).contains(where: { $0.name == "optionsJSON" }) {
                 try db.alter(table: "scheduled_tasks") { $0.add(column: "optionsJSON", .text) }
@@ -269,41 +381,8 @@ public enum DatabaseBootstrap {
         migrator.registerMigration("v1_product_task_center_cleared") { db in
             try ProductTaskCenterStore.createSchema(db)
         }
-        migrator.registerMigration("v2_agent_model_provider") { db in
-            try AgentService.createSchema(db)
-        }
         migrator.registerMigration("v1_first_task_guidance") { db in
             try ProductPreferencesService.backfillFirstTaskGuidance(db)
-        }
-        migrator.registerMigration("v3_provider_usage_image_tokens") { db in
-            try UsageService.addBreakdownColumns(db)
-        }
-        migrator.registerMigration("v4_provider_usage_request_context") { db in
-            try UsageService.addBreakdownColumns(db)
-        }
-        migrator.registerMigration("v1_team_discussions") { db in
-            try TeamDiscussionStore.createSchema(db)
-        }
-        migrator.registerMigration("v7_note_media_files") { db in
-            try NoteStore.createMediaFileSchema(db)
-            try NoteStore.createVisualSchema(db)
-            try NoteStore.createWorkflowLeaseSchema(db)
-            try NoteStore.createSpeakerAnalysisSchema(db)
-        }
-        migrator.registerMigration("v8_note_media_leases") { db in
-            try NoteStore.createMediaFileSchema(db)
-        }
-        migrator.registerMigration("v4_team_write_directory_identity") { db in
-            try db.alter(table: "team_writes") { table in
-                table.add(column: "rootDevice", .integer)
-                table.add(column: "rootInode", .integer)
-            }
-        }
-        migrator.registerMigration("v4_chat_data_policy") { db in
-            try SessionService.addDataPolicyColumn(db)
-        }
-        migrator.registerMigration("v4_mcp_submission_receipts") { db in
-            try MCPServerConfigService.createSubmissionSchema(db)
         }
         // Local undo rights belong to the original workspace and are never imported with artifacts.
         migrator.registerMigration("v4_artifact_edit_receipts") { db in
@@ -314,17 +393,5 @@ public enum DatabaseBootstrap {
                 t.column("undone", .boolean).notNull().defaults(to: false)
             }
         }
-        migrator.registerMigration("v2_task_file_recovery_root_identity") { db in
-            if try !db.columns(in: "task_file_recoveries").contains(where: { $0.name == "rootIdentity" }) {
-                try db.alter(table: "task_file_recoveries") { $0.add(column: "rootIdentity", .blob) }
-            }
-        }
-        migrator.registerMigration("v1_note_cipher_cleanup") { db in
-            try db.execute(sql: "CREATE TABLE note_cipher_cleanup (id INTEGER PRIMARY KEY CHECK(id = 1), generation TEXT NOT NULL)")
-        }
-        migrator.registerMigration("v4_memory_recall_and_extraction") { db in
-            try MemoryService.migrateRecall(db)
-        }
-        try migrator.migrate(queue)
     }
 }

@@ -53,7 +53,7 @@ extension CloudProvider {
                     boundaries += 1
                 } else { input.append(["role": "system", "content": message.text]) }
             case .user:
-                var content: [[String: Any]] = [["type": "input_text", "text": message.text]]
+                var content: [[String: Any]] = [["type": "input_text", "text": message.wireText]]
                 for image in message.images {
                     content.append(["type": "input_image", "image_url": "data:\(image.mimeType);base64,\(image.data.base64EncodedString())"])
                 }
@@ -159,10 +159,10 @@ extension CloudProvider {
         }.joined()
     }
 
-    func parseResponsesStream(_ bytes: URLSession.AsyncBytes, requiresExplicitPhase: Bool, onDelta: @Sendable (String) -> Void,
+    func parseResponsesStream(_ bytes: HTTPBodyChunks, requiresExplicitPhase: Bool, onDelta: @Sendable (String) -> Void,
         onReasoningDelta: (@Sendable (String) -> Void)?, monitor: StreamActivityMonitor,
         usageProgress: ProviderUsageProgress, generation: StreamGenerationTracker?) async throws -> ChatReply {
-        var payload = "", eventType = "", visible = "", reasoning = ""
+        var visible = "", reasoning = ""
         var arguments: [String: String] = [:]
         var commentary = "", allDeltas = ""
         var itemText: [ResponseTextItem: String] = [:]
@@ -170,10 +170,9 @@ extension CloudProvider {
         var phasesByID: [String: String] = [:], phasesByIndex: [Int: String] = [:]
         var deferText = false
 
-        func consume() throws -> ChatReply? {
+        func consume(_ payload: String, eventType: String) throws -> ChatReply? {
             try Task.checkCancellation()
             guard !payload.isEmpty else { return nil }
-            defer { payload = ""; eventType = "" }
             guard let json = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] else {
                 throw LLMError.responseParsingFailed(reason: "Invalid Responses stream event")
             }
@@ -258,23 +257,11 @@ extension CloudProvider {
             return nil
         }
 
-        for try await line in BoundedLLMLines(bytes: bytes) {
-            try Task.checkCancellation()
-            monitor.touch()
-            if line.isEmpty {
-                if let reply = try consume() { return reply }
-            } else if line.hasPrefix("event:") {
-                eventType = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-            } else if line.hasPrefix("data:") {
-                var value = String(line.dropFirst(5))
-                if value.hasPrefix(" ") { value.removeFirst() }
-                if !payload.isEmpty { payload += "\n" }
-                payload += value
-                try LLMResponseLimits.check(payload, limit: LLMResponseLimits.eventBytes)
-            }
+        for try await frame in SSEFrameStream(chunks: bytes.chunks, onActivity: { monitor.touch() }) {
+            guard case .event(let name, let data) = frame else { continue }
+            if let reply = try consume(String(decoding: data, as: UTF8.self), eventType: name ?? "") { return reply }
         }
         try Task.checkCancellation()
-        if let reply = try consume() { return reply }
         throw LLMError.streamIncomplete(partialCharacters: visible.count)
     }
 }

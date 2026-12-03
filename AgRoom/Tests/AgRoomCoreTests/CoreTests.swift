@@ -302,18 +302,20 @@ struct DispatcherNamingTests {
         #expect(name.allSatisfy { $0.isASCII })
     }
 
-    @Test("Agent persona prompt injects personality, style and greeting rule")
+    @Test("Agent persona preserves task language and structured output")
     func agentPersonaPrompt() {
         // 未设置 → 空片段（不注入，旧行为）
         #expect(Agent(name: "a").personaPromptFragment.isEmpty)
 
-        // 已设置 → 含性格、风格、名字与「来帮您」招呼规则
+        // 已设置 → 保留性格、风格和名字，不强制问候或输出中文。
         let agent = Agent(name: "小助", nickname: "阿宝", personality: "可爱", speakingStyle: "活泼有趣")
         let fragment = agent.personaPromptFragment
         #expect(fragment.contains("可爱"))
         #expect(fragment.contains("活泼有趣"))
-        #expect(fragment.contains("阿宝"))  // 招呼语用昵称（显示名）
-        #expect(fragment.contains("来帮您"))
+        #expect(fragment.contains("阿宝"))
+        #expect(fragment.contains("without a greeting"))
+        #expect(fragment.contains("requested language"))
+        #expect(!fragment.contains("mandatory on EVERY response"))
 
         // 旧数据兼容解码：缺 personality/speakingStyle 字段的 JSON
         let legacyJSON = #"{"id":"E621E1B8-9C11-3380-93B9-D130D5C3B42B","name":"旧智体","icon":"🤖","description":"d","systemPrompt":"s","modelName":"","knowledgeEnabled":true,"isEnabled":true,"skillNames":[],"createdAt":0,"updatedAt":0}"#
@@ -461,18 +463,18 @@ struct DispatcherNamingTests {
     @Test("Balanced JSON extraction skips braces inside string literals")
     func balancedJSONExtraction() {
         #expect(
-            SkillGenerator.extractTopLevelJSONCandidates(from: #"prefix {"a": "v{x}al"} suffix"#)
+            StructuredModelOutput.extractTopLevelJSONCandidates(from: #"prefix {"a": "v{x}al"} suffix"#)
                 == [#"{"a": "v{x}al"}"#]
         )
-        #expect(SkillGenerator.extractTopLevelJSONCandidates(from: "no braces") == [])
+        #expect(StructuredModelOutput.extractTopLevelJSONCandidates(from: "no braces") == [])
         // 完全没有 }（深度截断）：整段作为未闭合候选保留（供截断抢救）
         #expect(
-            SkillGenerator.extractTopLevelJSONCandidates(from: #"{"name": "x", "scripts": [{"path": "scripts/a.py""#)
+            StructuredModelOutput.extractTopLevelJSONCandidates(from: #"{"name": "x", "scripts": [{"path": "scripts/a.py""#)
                 == [#"{"name": "x", "scripts": [{"path": "scripts/a.py""#]
         )
         // 外层未闭合但内层有 }（截断）：同样保留未闭合尾段
         #expect(
-            SkillGenerator.extractTopLevelJSONCandidates(from: #"{"name": "x", "scripts": [{"path": "scripts/a.py"}"#)
+            StructuredModelOutput.extractTopLevelJSONCandidates(from: #"{"name": "x", "scripts": [{"path": "scripts/a.py"}"#)
                 == [#"{"name": "x", "scripts": [{"path": "scripts/a.py"}"#]
         )
     }
@@ -545,12 +547,12 @@ struct DispatcherNamingTests {
         let reasoningOpen = "<" + "reasoning" + ">"
         let reasoningClose = "</" + "reasoning" + ">"
         // 未闭合的 think 标签：其后全部内容被丢弃
-        let stripped = SkillGenerator.stripReasoningBlocks("\(thinkOpen)thinking content without close { broken")
+        let stripped = StructuredModelOutput.stripReasoningBlocks("\(thinkOpen)thinking content without close { broken")
         #expect(!stripped.contains("thinking content"))
-        #expect(SkillGenerator.stripReasoningBlocks("no tags here") == "no tags here")
+        #expect(StructuredModelOutput.stripReasoningBlocks("no tags here") == "no tags here")
         // 多种标签对混合：成对块被整体移除
         let mixed = "a " + thinkOpen + "b" + thinkClose + " c " + reasoningOpen + "d" + reasoningClose + " e"
-        let nested = SkillGenerator.stripReasoningBlocks(mixed)
+        let nested = StructuredModelOutput.stripReasoningBlocks(mixed)
         #expect(nested.contains("a") && nested.contains("e"))
         #expect(!nested.contains("b") && !nested.contains("d"))
     }
@@ -752,17 +754,17 @@ struct ResourceBoundTests {
 
     @Test("web_fetch 只接受文本类响应：二进制与图片在收正文前就被拒绝")
     func fetchContentTypeGate() {
-        #expect(BoundedDownloader.isReadableText("text/html; charset=utf-8"))
-        #expect(BoundedDownloader.isReadableText("text/plain"))
-        #expect(BoundedDownloader.isReadableText("application/xhtml+xml"))
-        #expect(BoundedDownloader.isReadableText("application/json"))
+        #expect(HTTPBodyChunks.readableText("text/html; charset=utf-8"))
+        #expect(HTTPBodyChunks.readableText("text/plain"))
+        #expect(HTTPBodyChunks.readableText("application/xhtml+xml"))
+        #expect(HTTPBodyChunks.readableText("application/json"))
         // 未声明类型：按文本尝试
-        #expect(BoundedDownloader.isReadableText(""))
+        #expect(HTTPBodyChunks.readableText(""))
         // 二进制/图片/压缩包不抓正文
-        #expect(!BoundedDownloader.isReadableText("image/png"))
-        #expect(!BoundedDownloader.isReadableText("application/octet-stream"))
-        #expect(!BoundedDownloader.isReadableText("application/pdf"))
-        #expect(!BoundedDownloader.isReadableText("application/zip"))
+        #expect(!HTTPBodyChunks.readableText("image/png"))
+        #expect(!HTTPBodyChunks.readableText("application/octet-stream"))
+        #expect(!HTTPBodyChunks.readableText("application/pdf"))
+        #expect(!HTTPBodyChunks.readableText("application/zip"))
     }
 
     @Test("web_fetch 接收上限固定为 2 MB")
@@ -2199,8 +2201,9 @@ struct SkillUsageStatsTests {
         #expect(stats.loads == 1)
         #expect(stats.runs == 2)
         #expect(stats.failures == 2)
-        #expect(stats.total == 5)
-        #expect(abs((stats.failureRate ?? 0) - 0.4) < 0.0001)
+        #expect(stats.loadFailures == 1)
+        #expect(stats.total == 4)
+        #expect(abs((stats.failureRate ?? 0) - 0.5) < 0.0001)
         #expect(abs(stats.lastUsed.timeIntervalSince(now)) < 5)
 
         // 无记录技能不在统计里；失败率定义在有事件时才有
@@ -3093,7 +3096,7 @@ struct SkillEnablementTests {
     func runtimeGate(disableBeforeConstruction: Bool) async throws {
         let (store, root) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
-        _ = await store.listSnapshot()
+        _ = await store.metadataSnapshot()
         // 独立实例模拟 UI 开关：不能靠原 Store 的缓存失效碰巧通过。
         let manager = SkillStore(directoryURL: store.directoryURL)
         if disableBeforeConstruction { try manager.setEnabled(name: "enabled", enabled: false) }
@@ -3110,8 +3113,8 @@ struct SkillEnablementTests {
             #expect(try await search.execute(argumentsJSON: searchArgs).contains("enabled"))
             try manager.setEnabled(name: "enabled", enabled: false)
         }
-        let cached = await store.listSnapshot()
-        #expect(cached.first { $0.name == "enabled" }?.isEnabled == true)
+        let cached = await store.metadataSnapshot()
+        #expect(cached.first { $0.name == "enabled" }?.isEnabled == false)
         await #expect(throws: SkillStore.StoreError.disabled("enabled")) {
             try await load.execute(argumentsJSON: loadArgs)
         }
@@ -3141,14 +3144,14 @@ struct SkillEnablementTests {
     func searchAfterExternalEnable() async throws {
         let (store, root) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
-        _ = await store.listSnapshot()
+        _ = await store.metadataSnapshot()
         let search = SkillSearchTool(store: store)
         let args = #"{"query":"disabled"}"#
         #expect(!(try await search.execute(argumentsJSON: args)).contains("- disabled [matched in "))
         let manager = SkillStore(directoryURL: store.directoryURL)
         try manager.setEnabled(name: "disabled", enabled: true)
-        let cached = await store.listSnapshot()
-        #expect(cached.first { $0.name == "disabled" }?.isEnabled == false)
+        let cached = await store.metadataSnapshot()
+        #expect(cached.first { $0.name == "disabled" }?.isEnabled == true)
         #expect(try await search.execute(argumentsJSON: args).contains("- disabled [matched in name]:"))
         let scoped = SkillSearchTool(store: store, allowedSkillNames: ["enabled"])
         #expect(!(try await scoped.execute(argumentsJSON: args)).contains("- disabled [matched in "))
@@ -5073,7 +5076,11 @@ private final class PythonReviewStubProtocol: URLProtocol, @unchecked Sendable {
 }
 
 private final class TwoCallStubProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var toolName = "stub_confirm"
+    private static let toolNameStorage = Mutex<String>("stub_confirm")
+    static var toolName: String {
+        get { toolNameStorage.withLock { $0 } }
+        set { toolNameStorage.withLock { $0 = newValue } }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -5199,14 +5206,22 @@ struct ApprovalQueueReevaluationTests {
 
 /// 返回固定 SSE 正文的模型桩：验证「正常完成 / 异常 EOF / error 事件」的完成判定
 private final class StaticSSEStubProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var body = ""
-    nonisolated(unsafe) static var requestCount = 0
+    private static let bodyStorage = Mutex<String>("")
+    static var body: String {
+        get { bodyStorage.withLock { $0 } }
+        set { bodyStorage.withLock { $0 = newValue } }
+    }
+    private static let requestCountStorage = Mutex<Int>(0)
+    static var requestCount: Int {
+        get { requestCountStorage.withLock { $0 } }
+        set { requestCountStorage.withLock { $0 = newValue } }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        Self.requestCount += 1
+        Self.requestCountStorage.withLock { $0 += 1 }
         let response = HTTPURLResponse(
             url: request.url!,
             statusCode: 200,
@@ -6037,7 +6052,7 @@ struct EngineHostCapabilitiesTests {
     func appAndHeadlessToolSurfaces() throws {
         let queue = try DatabaseQueue()
         let hub = Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue))
-        let injected = AppHostToolFactory.make(hub: hub, space: .work, sessionID: nil)
+        let injected = AppHostToolFactory.make(spaceScope: hub.scope(for: .work), space: .work, sessionID: nil)
         let app = AppHostToolFactory.capabilities
         let injectedNames = Set(injected.map { $0.definition.name })
         #expect(injectedNames == EngineHostCapabilities.browserToolNames.union(EngineHostCapabilities.nativeAppToolNames))
@@ -6052,7 +6067,8 @@ struct EngineHostCapabilitiesTests {
             hostCapabilities: app, chatMode: .chat, isScheduled: false,
             allowedToolNames: nil, parentRunID: nil
         ))
-        let candidates: [any DispatcherTool] = injected + [OCRTool(), TranscribeAudioTool(), folderDraft, CurrentTimeTool()]
+        let candidates: [any DispatcherTool] = injected + [OCRTool(), VideoFramesTool(files: .standard.scoped(to: []), space: .work),
+            TranscribeAudioTool(), folderDraft, CurrentTimeTool()]
         let appTools = EngineAssembly.filterTools(candidates, allowedToolNames: nil,
             excludedToolNames: [], hostCapabilities: app)
         let appNames = Set(appTools.map { $0.definition.name })
@@ -7335,7 +7351,11 @@ struct ChatSearchMatchingTests {
 /// 用 URLProtocol 桩件驱动流式协议：第 1 次回复发起工具调用，第 2 次回复收敛为文本。
 /// 这样可以在真实引擎循环里观察「工具到底有没有被执行」。
 private final class LLMStubProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var toolName = "stub_write"
+    private static let toolNameStorage = Mutex<String>("stub_write")
+    static var toolName: String {
+        get { toolNameStorage.withLock { $0 } }
+        set { toolNameStorage.withLock { $0 = newValue } }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -7419,7 +7439,11 @@ private final class CountingWriteTool: DispatcherTool, @unchecked Sendable {
 /// 同一模型回复内或跨回复复用 tool_call id，模拟不可信 Provider 的真实流式形状。
 private final class JournalDuplicateIDStubProtocol: URLProtocol, @unchecked Sendable {
     enum Mode { case sameBatch, laterRound, laterRoundThenNew, conflictAndNewSameBatch }
-    nonisolated(unsafe) static var mode: Mode = .sameBatch
+    private static let modeStorage = Mutex<Mode>(.sameBatch)
+    static var mode: Mode {
+        get { modeStorage.withLock { $0 } }
+        set { modeStorage.withLock { $0 = newValue } }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -9590,7 +9614,7 @@ private final class MemoryExtractionStubProtocol: URLProtocol, @unchecked Sendab
         } else {
             switch model {
             case "sources":
-                output = #"{"memories":[{"content":"项目报告使用英文","category":"decision","source":1,"quote":"本项目改用英文","basis":"stated","scope":"workspace","replaces":1},{"content":"项目可能需要术语表","category":"fact","source":2,"quote":"可能需要术语表","basis":"stated","scope":"workspace"}]}"#
+                output = #"{"memories":[{"content":"项目报告使用英文","category":"decision","source":1,"quote":"本项目改用英文","basis":"stated","scope":"workspace","replaces":1},{"content":"项目可能需要术语表","category":"fact","source":2,"quote":"可能需要 术语表","basis":"stated","scope":"workspace"},null,{"content":"invalid","source":5}]}"#
             case "invalid-source":
                 output = #"{"memories":[{"content":"invented","source":1,"quote":"never said","basis":"stated","scope":"space"}]}"#
             case "memory-visibility":
@@ -9602,6 +9626,7 @@ private final class MemoryExtractionStubProtocol: URLProtocol, @unchecked Sendab
                 }
             case "empty": output = #"{"memories":[]}"#
             case "malformed": output = #"{"memories":[{"content":"unfinished"#
+            case "wrong-envelope": output = #"{"memories":"not an array"}"#
             case "invalid-entry": output = #"{"memories":[{"content":"valid"},{"category":"fact"}]}"#
             case "blank": output = ""
             case "prose": output = "No memories found."
@@ -9695,7 +9720,7 @@ struct AutomaticMemoryExtractionTests {
         #expect(try await memory.getAll().count == 42)
     }
 
-    @Test("无效、空白、截断或结构不完整的响应不能冒充空结果", arguments: ["malformed", "invalid-entry", "blank", "prose"])
+    @Test("无效、空白、截断或结构不完整的响应不能冒充空结果", arguments: ["malformed", "wrong-envelope", "blank", "prose"])
     func malformedIsFailure(model: String) async throws {
         let memory = try service()
         await #expect(throws: MemoryDistiller.ExtractionError.self) {
@@ -9703,6 +9728,15 @@ struct AutomaticMemoryExtractionTests {
                 .distill(transcript: "User: private-note")
         }
         #expect(try await memory.getAll().isEmpty)
+    }
+
+    @Test("同批缺字段的候选不会丢掉合法条目")
+    func mixedEntries() async throws {
+        let memory = try service()
+        let saved = try await MemoryDistiller(provider: provider(model: "invalid-entry"), memoryService: memory)
+            .distill(transcript: "User: private-note")
+        #expect(saved.map(\.content) == ["valid"])
+        #expect(try await memory.getAll().map(\.id) == saved.map(\.id))
     }
 
     @Test("请求失败向上抛出，不产生记忆")
@@ -9881,7 +9915,7 @@ struct AutomaticMemoryExtractionTests {
     @Test("Validated source messages and workspace-specific corrections survive extraction and undo", arguments: [false, true])
     func attributedExtraction(anthropic: Bool) async throws {
         let project = UUID(), other = UUID(), session = UUID()
-        let messages = [ChatMessage(role: .user, content: "private-note 本项目改用英文"), ChatMessage(role: .assistant, content: "可能需要术语表")]
+        let messages = [ChatMessage(role: .user, content: "private-note 本项目改用英文"), ChatMessage(role: .assistant, content: "可能需要\n  术语表")]
         let memory = try await service(sessionID: session, messages: messages)
         var general = MemoryItem(content: "日常用中文", category: .preference)
         general.alwaysInclude = true
@@ -9904,17 +9938,15 @@ struct AutomaticMemoryExtractionTests {
         #expect(try await memory.extractionCursor(sessionID: session) == batch.through)
     }
 
-    @Test("Invalid evidence fails atomically and leaves the source window available for retry")
+    @Test("Invalid evidence is discarded and the checked source window advances")
     func invalidSource() async throws {
         let messages = [ChatMessage(role: .user, content: "private-note example")]
         let batch = MemoryExtractionCheckpoint(sessionID: UUID(), after: nil, through: messages[0].id)
         let memory = try await service(sessionID: batch.sessionID, messages: messages)
         let distiller = MemoryDistiller(provider: provider(model: "invalid-source"), memoryService: memory)
-        await #expect(throws: MemoryDistiller.ExtractionError.self) {
-            try await distiller.distill(messages: messages, checkpoint: batch, workspaceID: UUID())
-        }
+        #expect(try await distiller.distill(messages: messages, checkpoint: batch, workspaceID: UUID()).isEmpty)
         #expect(try await memory.getAll().isEmpty)
-        #expect(try await memory.extractionCursor(sessionID: batch.sessionID) == nil)
+        #expect(try await memory.extractionCursor(sessionID: batch.sessionID) == batch.through)
     }
 
     @Test("取消提炼会在发送前和写库前核对当前权限", arguments: [true, false])

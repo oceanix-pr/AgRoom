@@ -58,7 +58,7 @@ struct PythonPackageDownloader: Sendable {
         let start = ProcessInfo.processInfo.systemUptime
         guard timeout.isFinite, timeout > 0 else { throw ScriptIsolationError.invalidScope }
         let deadline = start + timeout
-        let root = try AppDirectory(url: run, create: false)
+        let root = try SafeDirectoryHandle(url: run, create: false)
         let cache = try root.child("network", create: true, exclusive: true)
         let cacheURL = try cache.kernelURL()
         let output = try root.child("output", create: false)
@@ -109,7 +109,7 @@ struct PythonPackageDownloader: Sendable {
         return URLSession(configuration: configuration)
     }
 
-    private func fetch(_ message: Request, url: URL, cache: AppDirectory,
+    private func fetch(_ message: Request, url: URL, cache: SafeDirectoryHandle,
                        cacheURL: URL, remainingBytes: Int, deadline: TimeInterval) async throws -> Int {
         let remaining = deadline - ProcessInfo.processInfo.systemUptime
         guard remaining > 0 else { throw URLError(.timedOut) }

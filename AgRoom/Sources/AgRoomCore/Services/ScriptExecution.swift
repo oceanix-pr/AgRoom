@@ -11,59 +11,32 @@ enum ScriptFileIdentity {
 
     static func readStamped(_ url: URL, root: URL?, limit: Int = 128 * 1024 * 1024) throws
         -> (data: Data, stamp: ArtifactFileStamp) {
-        var parentDescriptors: [Int32] = []
-        defer { for descriptor in parentDescriptors.reversed() { close(descriptor) } }
-        let descriptor: Int32
-        if let root {
-            guard url.path.hasPrefix(root.path + "/") else { throw CocoaError(.fileReadNoPermission) }
-            let components = String(url.path.dropFirst(root.path.count + 1)).split(separator: "/").map(String.init)
-            guard components.allSatisfy({ $0 != "." && $0 != ".." }), let leaf = components.last else {
-                throw CocoaError(.fileReadNoPermission)
+        if let root, !url.path.hasPrefix(root.path + "/") { throw CocoaError(.fileReadNoPermission) }
+        do {
+            let parent = try SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: false)
+            return try parent.withRegularFile(url.lastPathComponent, limit: limit) { fd, info in
+                (try SafeDirectoryHandle.read(fd: fd, limit: limit), ArtifactFileStamp(info))
             }
-            var parent = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard parent >= 0 else { throw CocoaError(.fileReadNoPermission) }
-            parentDescriptors.append(parent)
-            for component in components.dropLast() {
-                parent = openat(parent, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                guard parent >= 0 else { throw CocoaError(.fileReadNoPermission) }
-                parentDescriptors.append(parent)
-            }
-            descriptor = openat(parent, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        } else {
-            descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        }
-        guard descriptor >= 0 else { throw CocoaError(.fileReadNoSuchFile) }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        defer { try? handle.close() }
-        var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_size >= 0, info.st_size <= limit else { throw CocoaError(.fileReadTooLarge) }
-        var contents = Data()
-        while let data = try handle.read(upToCount: min(64 * 1024, limit + 1 - contents.count)), !data.isEmpty {
-            contents.append(data)
-            guard contents.count <= limit else { throw CocoaError(.fileReadTooLarge) }
-        }
-        var after = stat()
-        let stamp = ArtifactFileStamp(info)
-        guard fstat(descriptor, &after) == 0, ArtifactFileStamp(after) == stamp, contents.count == info.st_size else {
-            throw TaskArtifactError.changedFile
-        }
-        return (contents, stamp)
+        } catch SafeFileError.changed { throw TaskArtifactError.changedFile }
+        catch SafeFileError.tooLarge { throw CocoaError(.fileReadTooLarge) }
+        catch SafeFileError.missing { throw CocoaError(.fileReadNoSuchFile) }
+        catch is SafeFileError { throw CocoaError(.fileReadNoPermission) }
     }
     static func digest(at url: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        var info = stat()
-        guard fstat(handle.fileDescriptor, &info) == 0,
-              info.st_mode & S_IFMT == S_IFREG,
-              info.st_size <= 128 * 1024 * 1024 else { return nil }
-        var hash = SHA256()
-        do {
-            while let data = try handle.read(upToCount: 64 * 1024), !data.isEmpty {
-                hash.update(data: data)
+        let limit = 128 * 1024 * 1024
+        guard let parent = try? SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: false) else { return nil }
+        return try? parent.withRegularFile(url.lastPathComponent, limit: limit) { fd, info in
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            var hash = SHA256(), count = 0
+            while let block = try handle.read(upToCount: 64 * 1024), !block.isEmpty {
+                try Task.checkCancellation()
+                guard block.count <= limit - count else { throw SafeFileError.tooLarge }
+                hash.update(data: block)
+                count += block.count
             }
+            guard count == info.st_size else { throw SafeFileError.changed }
             return hash.finalize().map { String(format: "%02x", $0) }.joined()
-        } catch { return nil }
+        }
     }
 }
 

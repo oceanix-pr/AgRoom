@@ -123,8 +123,20 @@ public struct KnowledgeCitation: Codable, Equatable, Identifiable, Sendable {
     public let passage: Int
     public let offset: Int
     public var excerpt: String? = nil
-    public var id: String { "\(itemID):\(passage)" }
-    public var link: String { "knowledge://\(itemID.uuidString)/\(passage)" }
+    public var evidence: KnowledgeEvidence? = nil
+    public var id: String { "\(itemID):\(passage)" + (evidence.map { ":" + $0.revisionID.uuidString } ?? "") }
+    public var link: String { "knowledge://\(itemID.uuidString)/\(passage)" + (evidence.map { "?revision=" + $0.revisionID.uuidString } ?? "") }
+
+    public func matches(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false), parts.scheme == "knowledge",
+              parts.host.flatMap(UUID.init(uuidString:)) == itemID, parts.path == "/\(passage)",
+              parts.user == nil, parts.password == nil, parts.port == nil, parts.fragment == nil else { return false }
+        if let evidence {
+            return parts.queryItems?.count == 1 && parts.queryItems?.first?.name == "revision"
+                && parts.queryItems?.first?.value.flatMap(UUID.init(uuidString:)) == evidence.revisionID
+        }
+        return parts.query == nil
+    }
 
     /// Retrieval hits are candidates. Only explicit final-answer links become answer sources.
     /// Unknown IDs, other passages, and examples inside code blocks cannot invent citations.
@@ -139,13 +151,19 @@ public struct KnowledgeCitation: Codable, Equatable, Identifiable, Sendable {
             }
             return fence == nil
         }.joined(separator: "\n").replacingOccurrences(of: #"`[^`]*`"#, with: "", options: .regularExpression)
-        let pattern = #"\]\(<?knowledge://([A-Fa-f0-9-]{36})/([1-9][0-9]*)>?\)"#
+        let pattern = #"\]\(<?knowledge://([A-Fa-f0-9-]{36})/([1-9][0-9]*)(?:\?revision=([A-Fa-f0-9-]{36}))?>?\)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         let ns = prose as NSString
         let ids = Set(regex.matches(in: prose, range: NSRange(location: 0, length: ns.length)).compactMap { match -> String? in
             guard let uuid = UUID(uuidString: ns.substring(with: match.range(at: 1))),
                   let passage = Int(ns.substring(with: match.range(at: 2))) else { return nil }
-            return "\(uuid):\(passage)"
+            let revision: UUID?
+            if match.range(at: 3).location == NSNotFound { revision = nil }
+            else {
+                guard let value = UUID(uuidString: ns.substring(with: match.range(at: 3))) else { return nil }
+                revision = value
+            }
+            return "\(uuid):\(passage)" + (revision.map { ":" + $0.uuidString } ?? "")
         })
         var seen = Set<String>()
         return candidates.reversed().filter { ids.contains($0.id) && seen.insert($0.id).inserted }.reversed()
@@ -158,8 +176,11 @@ public struct KnowledgeCitation: Codable, Equatable, Identifiable, Sendable {
                 guard let raw = row["item_id"] as? String, let id = UUID(uuidString: raw),
                       let title = row["title"] as? String, let passage = row["passage"] as? Int, passage > 0,
                       let offset = row["offset"] as? Int, offset >= 0 else { return nil }
+                var evidence: KnowledgeEvidence?
+                if let value = row["evidence"], let data = try? JSONSerialization.data(withJSONObject: value), data.count <= 128 * 1024,
+                   let decoded = try? JSONDecoder().decode(KnowledgeEvidence.self, from: data), decoded.isValid { evidence = decoded }
                 return .init(itemID: id, title: title, passage: passage, offset: offset,
-                             excerpt: row["content"] as? String)
+                             excerpt: row["content"] as? String, evidence: evidence)
             }
         }
         // Legacy trace results used a textual header; keep historical conversations readable.

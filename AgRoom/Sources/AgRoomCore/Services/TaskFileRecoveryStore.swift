@@ -59,9 +59,9 @@ public struct TaskFileRecoveryRecord: Codable, Sendable, Identifiable, Equatable
 /// 空间库中的任务恢复点。所有读写绑定当前空间数据库连接，不缓存到 Hub。
 public final class TaskFileRecoveryStore: @unchecked Sendable {
     public let space: AppSpace
-    private let databaseQueue: DatabaseQueue
+    private let databaseQueue: any DatabaseWriter
 
-    public init(space: AppSpace, databaseQueue: DatabaseQueue) {
+    public init(space: AppSpace, databaseQueue: any DatabaseWriter) {
         self.space = space
         self.databaseQueue = databaseQueue
     }

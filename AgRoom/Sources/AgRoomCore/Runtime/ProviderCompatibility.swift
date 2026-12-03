@@ -59,7 +59,8 @@ extension CloudProvider {
         let effort = config.reasoningEffort ?? (config.reasoningBudget == nil ? .standard : .deep)
         guard effort != .standard else { return nil }
         let profile = reasoningProfile(config)
-        if profile.dialect == .gpt || profile.dialect == .kimi {
+        if profile.dialect == .gpt || profile.dialect == .kimi
+            || config.modelCapabilities?.reasoningEfforts?.contains(effort.rawValue) == true {
             let selected = profile.selection(effort)
             return selected == .standard ? nil : selected.rawValue
         }
@@ -92,6 +93,8 @@ extension CloudProvider {
     func withRequestAdaptation<Value: Sendable>(config initial: LLMConfig,
         operation: (LLMConfig) async throws -> Value) async throws -> Value {
         var config = initial
+        let cache = cacheCompatibility(initial)
+        if cache?.observed == true { config.promptCachePolicy = .providerDefault }
         var corrected = Set<String>()
         while true {
             try Task.checkCancellation()
@@ -99,6 +102,12 @@ extension CloudProvider {
             catch let error as LLMError {
                 guard case .networkError(let status, let message) = error, status == 400 || status == 422 else { throw error }
                 let lower = message.lowercased()
+                if status == 400, let cache, config.promptCachePolicy == .automatic,
+                   rejectsPromptCaching(lower, config: config) {
+                    cache.remember()
+                    config.promptCachePolicy = .providerDefault
+                    continue
+                }
                 if Self.isUnsupportedParameterMessage(message),
                    wireProtocol(for: config) == .chatCompletions,
                    !corrected.contains("tokenParameter") {
@@ -128,18 +137,6 @@ extension CloudProvider {
                 throw error
             }
         }
-    }
-
-    static func sseEvent(_ line: String) -> String? {
-        guard line.hasPrefix("event:") else { return nil }
-        return String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-    }
-
-    static func sseData(_ line: String) -> String? {
-        guard line.hasPrefix("data:") else { return nil }
-        var value = String(line.dropFirst(5))
-        if value.hasPrefix(" ") { value.removeFirst() }
-        return value
     }
 
     public static func isUnsupportedParameterMessage(_ message: String) -> Bool {

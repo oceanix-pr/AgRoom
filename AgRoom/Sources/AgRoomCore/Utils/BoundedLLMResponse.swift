@@ -17,43 +17,14 @@ enum LLMResponseLimits {
     }
 }
 
-/// Limits are checked before constructing a complete SSE line.
-struct BoundedLLMLines<Base: AsyncSequence>: AsyncSequence where Base.Element == UInt8 {
-    typealias Element = String
-    let bytes: Base
-    func makeAsyncIterator() -> Iterator { Iterator(base: bytes.makeAsyncIterator()) }
-    struct Iterator: AsyncIteratorProtocol {
-        var base: Base.AsyncIterator
-        var received = 0
-        mutating func next() async throws -> String? {
-            try Task.checkCancellation()
-            var line = Data()
-            while let byte = try await base.next() {
-                received += 1
-                if received.isMultiple(of: 4096) { try Task.checkCancellation() }
-                guard received <= LLMResponseLimits.responseBytes, line.count < LLMResponseLimits.eventBytes else {
-                    throw LLMError.responseTooLarge
-                }
-                if byte == 10 {
-                    try Task.checkCancellation()
-                    if line.last == 13 { line.removeLast() }
-                    return String(decoding: line, as: UTF8.self)
-                }
-                line.append(byte)
-            }
-            return line.isEmpty ? nil : String(decoding: line, as: UTF8.self)
-        }
-    }
-}
-
 extension CloudProvider {
     func boundedData(for request: URLRequest) async throws -> (Data, URLResponse) {
         let (bytes, response) = try await responseBytes(for: request)
         defer { bytes.task.cancel() }
         var data = Data()
-        for try await byte in bytes {
-            guard data.count < LLMResponseLimits.responseBytes else { throw LLMError.responseTooLarge }
-            data.append(byte)
+        for try await block in bytes.chunks {
+            try Task.checkCancellation()
+            data.append(block)
         }
         try Task.checkCancellation()
         return (data, response)

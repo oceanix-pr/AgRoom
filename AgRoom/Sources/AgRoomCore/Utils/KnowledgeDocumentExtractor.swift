@@ -35,22 +35,14 @@ enum KnowledgeSourceFile {
         defer { if access { input.stopAccessingSecurityScopedResource() } }
         let url = try validatedURL(input, space: space)
         do {
-            let parent = try AppDirectory(url: url.deletingLastPathComponent(), create: false)
-            let fd = openat(parent.fd, url.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-            guard fd >= 0 else { throw errno == ENOENT ? KnowledgeImportError.sourceMissing : KnowledgeImportError.permission }
-            defer { Darwin.close(fd) }
-            var before = stat(), after = stat(), current = stat()
-            guard fstat(fd, &before) == 0 else { throw KnowledgeImportError.unreadable }
-            let bytes = try AppDirectory.read(fd: fd, limit: maximumBytes)
+            let parent = try SafeDirectoryHandle(url: input.deletingLastPathComponent(), create: false)
+            let bytes = try parent.read(input.lastPathComponent, limit: maximumBytes)
+            try parent.verifyIdentity(at: url.deletingLastPathComponent())
             try Task.checkCancellation()
-            guard fstat(fd, &after) == 0, fstatat(parent.fd, url.lastPathComponent, &current, AT_SYMLINK_NOFOLLOW) == 0,
-                  before.st_ino == current.st_ino, before.st_dev == current.st_dev,
-                  before.st_size == after.st_size, before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
-                  before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
-                  before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { throw KnowledgeImportError.changed }
             return KnowledgeFileSnapshot(url: url, data: bytes, hash: digest(bytes))
-        } catch let error as NativeAppError {
-            switch error.code {
+        } catch let error as SafeFileError {
+            switch error {
+            case .changed: throw KnowledgeImportError.changed
             case .tooLarge: throw KnowledgeImportError.tooLarge
             case .missing: throw KnowledgeImportError.sourceMissing
             case .unsafePath: throw KnowledgeImportError.permission
@@ -61,14 +53,14 @@ enum KnowledgeSourceFile {
 }
 
 public enum KnowledgeDocumentExtractor {
-    public static let supportedExtensions = ["md", "markdown", "txt", "pdf"] + OCRService.supportedExtensions
+    public static let supportedExtensions = ["md", "markdown", "txt", "csv", "tsv", "pdf"] + OCRService.supportedExtensions
     public static let maximumContentBytes = 4 * 1024 * 1024
 
     static func extract(_ snapshot: KnowledgeFileSnapshot, options: KnowledgeImportOptions) async throws -> KnowledgeExtraction {
         let title = snapshot.url.deletingPathExtension().lastPathComponent
         let ext = snapshot.url.pathExtension.lowercased()
         let extraction: KnowledgeExtraction
-        if ["md", "markdown", "txt"].contains(ext) {
+        if ["md", "markdown", "txt", "csv", "tsv"].contains(ext) {
             let text: String?
             switch options.encoding {
             case "utf8": text = String(data: snapshot.data, encoding: .utf8)
@@ -79,13 +71,25 @@ public enum KnowledgeDocumentExtractor {
             default: throw KnowledgeImportError.encoding
             }
             guard let text else { throw KnowledgeImportError.encoding }
-            extraction = .init(title: title, blocks: [.init(text: text.trimmingCharacters(in: CharacterSet(charactersIn: "\u{feff}")))], parser: "text-v1")
+            let body = text.trimmingCharacters(in: CharacterSet(charactersIn: "\u{feff}"))
+            if ext == "csv" || ext == "tsv" {
+                extraction = try KnowledgeTableExtractor.extract(body, title: title, separator: ext == "csv" ? "," : "\t")
+            } else { extraction = .init(title: title, blocks: [.init(text: body)], parser: "text-v1") }
         } else if ext == "pdf" {
             extraction = try await pdf(snapshot.data, title: title, options: options)
         } else if OCRService.supportedExtensions.contains(ext) {
             guard options.ocr != .textOnly else { throw KnowledgeImportError.empty }
-            let text = try await OCRService.recognizeCancellable(imageData: snapshot.data)
-            extraction = .init(title: title, blocks: [.init(kind: "image", text: text, location: .init(page: 1))], warnings: ["ocr"], parser: "vision-image-v1")
+            let asset = try KnowledgeAsset(contents: snapshot.data, name: snapshot.url.lastPathComponent)
+            var blocks = [KnowledgeBlock(kind: "image", text: asset.markdown, location: .init(page: 1))]
+            var warnings = ["ocr"]
+            do {
+                let lines = try await OCRService.recognizeLinesCancellable(imageData: snapshot.data)
+                guard lines.count <= 20_000 else { throw KnowledgeImportError.tooLarge }
+                blocks += lines.map { .init(kind: "ocr", text: $0.text, location: .init(page: 1, rectangle: $0.rectangle)) }
+            } catch OCRService.OCRError.noTextFound { warnings = ["imageWithoutText"] }
+            var image = KnowledgeExtraction(title: title, blocks: blocks, warnings: warnings, parser: "vision-image-v3")
+            image.pendingAssets = [asset]
+            extraction = image
         } else { throw KnowledgeImportError.unsupported }
         guard !extraction.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw KnowledgeImportError.empty }
         guard extraction.content.utf8.count <= maximumContentBytes else { throw KnowledgeImportError.tooLarge }
@@ -101,35 +105,43 @@ public enum KnowledgeDocumentExtractor {
         var blocks: [KnowledgeBlock] = [], warnings: [String] = [], bytes = 0
         for index in (first - 1)..<last {
             try Task.checkCancellation()
-            guard let page = document.page(at: index) else { throw KnowledgeImportError.corrupt }
-            var text = page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let (page, text) = try autoreleasepool {
+                guard let page = document.page(at: index) else { throw KnowledgeImportError.corrupt }
+                return (page, page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            }
             let needsOCR = options.ocr == .force || (options.ocr == .automatic && text.count < 40)
             if needsOCR {
                 do {
-                    text = try await OCRService.recognizeCancellable(cgImage: render(page))
+                    let lines = try await OCRService.recognizeLinesCancellable(cgImage: render(page))
+                    bytes += lines.reduce(0) { $0 + $1.text.utf8.count + 2 }
+                    guard bytes <= maximumContentBytes, blocks.count + lines.count <= 20_000 else { throw KnowledgeImportError.tooLarge }
                     warnings.append("ocr:\(index + 1)")
+                    blocks += lines.map { .init(kind: "ocr", text: $0.text, location: .init(page: index + 1, rectangle: $0.rectangle)) }
+                    continue
                 } catch OCRService.OCRError.noTextFound { warnings.append("blank:\(index + 1)") }
             } else if text.isEmpty { warnings.append("noTextLayer:\(index + 1)") }
             bytes += text.utf8.count
             guard bytes <= maximumContentBytes else { throw KnowledgeImportError.tooLarge }
             blocks.append(.init(kind: "page", text: text, location: .init(page: index + 1)))
         }
-        return .init(title: title, blocks: blocks, warnings: warnings, parser: "pdf-vision-v1", metadata: ["pageCount": String(document.pageCount), "firstPage": String(first), "lastPage": String(last)])
+        return .init(title: title, blocks: blocks, warnings: warnings, parser: "pdf-vision-v2", metadata: ["pageCount": String(document.pageCount), "firstPage": String(first), "lastPage": String(last)])
     }
 
     private static func render(_ page: PDFPage) throws -> CGImage {
-        guard let reference = page.pageRef else { throw KnowledgeImportError.corrupt }
-        let bounds = reference.getBoxRect(.mediaBox)
-        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else { throw KnowledgeImportError.corrupt }
-        let scale = min(3, 2400 / max(bounds.width, bounds.height))
-        let width = max(1, Int(bounds.width * scale)), height = max(1, Int(bounds.height * scale))
-        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw KnowledgeImportError.tooLarge }
-        let target = CGRect(x: 0, y: 0, width: width, height: height)
-        context.setFillColor(CGColor(gray: 1, alpha: 1)); context.fill(target)
-        context.concatenate(reference.getDrawingTransform(.mediaBox, rect: target, rotate: 0, preserveAspectRatio: true))
-        context.drawPDFPage(reference)
-        guard let image = context.makeImage() else { throw KnowledgeImportError.corrupt }
-        return image
+        try autoreleasepool {
+            guard let reference = page.pageRef else { throw KnowledgeImportError.corrupt }
+            let bounds = reference.getBoxRect(.mediaBox)
+            guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else { throw KnowledgeImportError.corrupt }
+            let scale = min(3, 2400 / max(bounds.width, bounds.height))
+            let width = max(1, Int(bounds.width * scale)), height = max(1, Int(bounds.height * scale))
+            guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw KnowledgeImportError.tooLarge }
+            let target = CGRect(x: 0, y: 0, width: width, height: height)
+            context.setFillColor(CGColor(gray: 1, alpha: 1)); context.fill(target)
+            context.concatenate(reference.getDrawingTransform(.mediaBox, rect: target, rotate: 0, preserveAspectRatio: true))
+            context.drawPDFPage(reference)
+            guard let image = context.makeImage() else { throw KnowledgeImportError.corrupt }
+            return image
+        }
     }
 }

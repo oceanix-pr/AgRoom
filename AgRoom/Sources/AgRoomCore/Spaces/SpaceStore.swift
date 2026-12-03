@@ -67,7 +67,7 @@ public final class SpaceStore {
 
     /// 全局共享库（LLM 提供者配置等非隐私数据）。非 let：全局库重试成功后需替换连接，
     /// 让依赖它的组合服务（Provider）按新连接重建。
-    public private(set) var globalQueue: DatabaseQueue?
+    public private(set) var globalQueue: (any DatabaseWriter)?
 
     /// 全局库的不可用状态（nil = 正常）。**与空间故障分开存储**：
     /// 全局库是跨空间共享的前置依赖，它的故障不能随「打开某个健康空间库」被清掉。
@@ -101,7 +101,7 @@ public final class SpaceStore {
     }
 
     struct MountedDatabase: Sendable {
-        let queue: DatabaseQueue
+        let queue: any DatabaseWriter
         let cipher: NoteContentCipher
     }
 
@@ -111,7 +111,7 @@ public final class SpaceStore {
     private let open: OpenDatabase?
     private let persistsSelection: Bool
 
-    init(space: AppSpace, databaseQueue: DatabaseQueue) {
+    init(space: AppSpace, databaseQueue: any DatabaseWriter) {
         current = space
         persistsSelection = false
         open = nil
@@ -132,6 +132,9 @@ public final class SpaceStore {
     /// 切换空间（持久化选择；UI 侧依据 current 变化重建页面）
     public func switchTo(_ space: AppSpace) {
         guard space != current else { return }
+        DuckDuckGoSearchChannel.clear(space: current)
+        ScopedHTTPTransportPool.shared.invalidate(space: current)
+        SourceKitLSPTransport.invalidate(current)
         selectionGeneration &+= 1
         current = space
         if persistsSelection { UserDefaults.standard.set(space.rawValue, forKey: StorageKeys.currentSpace) }
@@ -139,7 +142,7 @@ public final class SpaceStore {
     }
 
     /// Reads only authenticated, published connections. Rendering and service creation never open files.
-    public func queue(for space: AppSpace) -> DatabaseQueue? {
+    public func queue(for space: AppSpace) -> (any DatabaseWriter)? {
         guard issue(for: space) == nil else { return nil }
         return mounted[space]?.queue
     }
@@ -151,7 +154,7 @@ public final class SpaceStore {
 
     /// All simultaneous callers for a file await the same authentication and publication.
     @discardableResult
-    public func prepare(_ space: AppSpace) async -> DatabaseQueue? {
+    public func prepare(_ space: AppSpace) async -> (any DatabaseWriter)? {
         guard open != nil else { return queue(for: space) }
         if globalQueue == nil && globalIssue == nil { await mount(nil) }
         guard globalIssue == nil, globalQueue != nil else { return nil }
@@ -190,13 +193,17 @@ public final class SpaceStore {
         let space = current
         guard open != nil else { return issue(for: space) }
         if globalIssue != nil { globalIssue = nil; globalQueue = nil }
-        if issues[space] != nil { issues[space] = nil; mounted[space] = nil }
+        if issues[space] != nil {
+            DuckDuckGoSearchChannel.clear(space: space)
+            ScopedHTTPTransportPool.shared.invalidate(space: space)
+            issues[space] = nil; mounted[space] = nil
+        }
         _ = await prepare(space)
         return issue(for: space)
     }
 
     /// 当前空间的数据库连接
-    public var currentQueue: DatabaseQueue? {
+    public var currentQueue: (any DatabaseWriter)? {
         queue(for: current)
     }
 
@@ -263,18 +270,23 @@ public final class SpaceStore {
             // 改为有限等待：冲突时阻塞至多 5s 再放弃，消掉「随机写失败」这一失败模式
             config.busyMode = .timeout(5)
             config.prepareDatabase { db in
-                try db.execute(sql: "PRAGMA journal_mode=WAL")
-                try db.execute(sql: "PRAGMA foreign_keys=ON")
+                MailService.installConversationFunction(db)
+                SpaceSearchService.installSearchFunctions(db)
+                try db.execute(sql: "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY")
             }
-            let queue = try DatabaseQueue(path: dbURL.path, configuration: config)
+            let queue = try DatabasePool(path: dbURL.path, configuration: config)
             var cipher = NoteContentCipher.plaintext
             if fileName == globalDatabaseFileName {
                 try DatabaseBootstrap.prepareGlobal(queue)
             } else {
-                try DatabaseBootstrap.prepareSpace(queue)
                 if let space = AppSpace.allCases.first(where: { $0.databaseFileName == fileName }) {
                     cipher = try NoteContentCipher.database(queue, space: space.rawValue)
-                    try NoteContentCipher.protect(queue, cipher: cipher)
+                }
+                try DatabaseBootstrap.prepareSpace(queue, noteCipher: cipher)
+                try NoteContentCipher.protect(queue, cipher: cipher)
+                if let space = AppSpace.allCases.first(where: { $0.databaseFileName == fileName }) {
+                    DatabaseBootstrap.migrateSkills(queue, directory: appDir.appendingPathComponent(space.rawValue)
+                        .appendingPathComponent("skills"))
                 }
             }
             return .success(MountedDatabase(queue: queue, cipher: cipher))

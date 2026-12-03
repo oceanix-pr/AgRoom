@@ -1,4 +1,36 @@
 import Foundation
+import Synchronization
+
+final class BoundedStreamAccumulator: Sendable {
+    private struct State {
+        var text = ""
+        var bytes = 0
+        var truncated = false
+    }
+    private let state = Mutex(State())
+    let byteLimit: Int
+    init(byteLimit: Int) { self.byteLimit = max(0, byteLimit) }
+
+    func append(_ delta: String) {
+        state.withLock { state in
+            guard !state.truncated else { return }
+            let remaining = byteLimit - state.bytes
+            let count = delta.utf8.count
+            if count <= remaining {
+                state.text.append(delta)
+                state.bytes += count
+            } else {
+                var prefix = delta.utf8.prefix(remaining)
+                while String(bytes: prefix, encoding: .utf8) == nil { prefix = prefix.dropLast() }
+                state.text.append(String(decoding: prefix, as: UTF8.self))
+                state.bytes += prefix.count
+                state.truncated = true
+            }
+        }
+    }
+    func reset() { state.withLock { $0 = State() } }
+    var snapshot: (text: String, truncated: Bool) { state.withLock { ($0.text, $0.truncated) } }
+}
 
 // MARK: - Scheduled Run Result
 
@@ -61,12 +93,12 @@ public enum ScheduledRunner {
                     makeEngine: (@MainActor (DaemonRunSettings, ScheduledPromptContext) async throws -> DispatcherEngine)?) async -> ScheduledRunResult {
         let started = Date(), options = task.effectiveOptions
         var engine: DispatcherEngine?
-        var partial = ""
-        var partialTruncated = false
+        let accumulator = BoundedStreamAccumulator(byteLimit: ScheduledCapabilityProfile.outputTextLimit)
         var experience = ScheduledRunExperience(budget: options.budget)
         if options.notifyOnlyOnChange { experience.definitionFingerprint = task.comparisonFingerprint }
         func result(_ status: ScheduledRunStatus, output: String? = nil, code: String? = nil, error: String? = nil) -> ScheduledRunResult {
             let trace = engine?.traceEntries ?? []
+            let (partial, partialTruncated) = accumulator.snapshot
             var source = output ?? (partial.isEmpty ? nil : partial)
             var collectedTruncated = false
             if status != .succeeded {
@@ -121,13 +153,8 @@ public enum ScheduledRunner {
                     allowsTeamWrites: false, allowedToolNames: allowed, scheduledContext: context, sessionID: nil, runID: runID)
             }
             engine = built
-            built.onDelta = { delta in
-                if partial.utf8.count < ScheduledCapabilityProfile.outputTextLimit {
-                    let value = Self.boundedOutput(partial + delta)
-                    partial = value.text; partialTruncated = partialTruncated || value.truncated
-                } else { partialTruncated = true }
-            }
-            built.onThought = { _ in partial = ""; partialTruncated = false }
+            built.onDelta = { accumulator.append($0) }
+            built.onThought = { _ in accumulator.reset() }
             let outcome = try await TaskDeadline.run(until: deadline) { try await built.run(userMessage: task.prompt, history: []) }
             try Task.checkCancellation()
             switch outcome {

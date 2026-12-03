@@ -119,9 +119,21 @@ public final class DatabaseWorkbench: @unchecked Sendable {
 
     private let lock = NSLock()
     private var _readOnly: Bool
-    private struct FileIdentity: Equatable { let device: UInt64; let inode: UInt64 }
-    private struct CachedQueue { let identity: FileIdentity; let queue: DatabaseQueue }
+    /// Eviction releases the cache's ownership. A running query keeps its own lease.
+    private final class CachedQueue {
+        let identity: FileIdentityStamp.Identity
+        let queue: DatabaseQueue
+        init(identity: FileIdentityStamp.Identity, queue: DatabaseQueue) {
+            self.identity = identity
+            self.queue = queue
+        }
+        deinit { try? queue.close() }
+    }
+
     private var queueCache: [String: CachedQueue] = [:]
+    private var recency: [String] = []
+    var cachedQueueCount: Int { lock.withLock { queueCache.count } }
+    deinit { queueCache.removeAll() }
     private let queryTimeout: TimeInterval
 
     public init(readOnly: Bool = false, queryTimeout: TimeInterval = 30) {
@@ -193,7 +205,10 @@ public final class DatabaseWorkbench: @unchecked Sendable {
                 guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { throw WorkbenchError.invalidDeletion }
             } else if errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
-        let cached = lock.withLock { queueCache.removeValue(forKey: target.path) }
+        let cached = lock.withLock {
+            recency.removeAll { $0 == target.path }
+            return queueCache.removeValue(forKey: target.path)
+        }
         // Closing outside the lock checkpoints the last owned WAL connection before unlinking it.
         try cached?.queue.close()
         try FileManager.default.removeItem(at: target)
@@ -241,7 +256,9 @@ public final class DatabaseWorkbench: @unchecked Sendable {
     public func tables(at path: String) throws -> [String] {
         let lease = try ResourceMaintenance.Lease(key: Self.canonicalPath(path), exclusive: false)
         defer { withExtendedLifetime(lease) {} }
-        let queue = try openQueue(path: path)
+        let connection = try openQueue(path: path)
+        defer { withExtendedLifetime(connection) {} }
+        let queue = connection.queue
         return try queue.read { db in
             try String.fetchAll(db, sql: """
                 SELECT name FROM sqlite_master
@@ -256,7 +273,9 @@ public final class DatabaseWorkbench: @unchecked Sendable {
         guard isValidIdentifier(table) else { return 0 }
         let lease = try ResourceMaintenance.Lease(key: Self.canonicalPath(path), exclusive: false)
         defer { withExtendedLifetime(lease) {} }
-        let queue = try openQueue(path: path)
+        let connection = try openQueue(path: path)
+        defer { withExtendedLifetime(connection) {} }
+        let queue = connection.queue
         return try queue.read { db in
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \"\(table)\"") ?? 0
         }
@@ -323,7 +342,9 @@ public final class DatabaseWorkbench: @unchecked Sendable {
         guard Self.firstKeyword(in: sql) != "pragma" else { return false }
         let lease = try ResourceMaintenance.Lease(key: Self.canonicalPath(path), exclusive: false)
         defer { withExtendedLifetime(lease) {} }
-        let queue = try openQueue(path: path)
+        let connection = try openQueue(path: path)
+        defer { withExtendedLifetime(connection) {} }
+        let queue = connection.queue
         return try queue.read { db in
             let statement = try db.makeStatement(sql: sql)
             try statement.validateArguments(parameters?.statementArguments ?? StatementArguments())
@@ -346,7 +367,9 @@ public final class DatabaseWorkbench: @unchecked Sendable {
         let key = Self.canonicalPath(path)
         let lease = ResourceMaintenance.owned.contains(key) ? nil : try ResourceMaintenance.Lease(key: key, exclusive: false)
         defer { withExtendedLifetime(lease) {} }
-        let queue = try openQueue(path: path)
+        let connection = try openQueue(path: path)
+        defer { withExtendedLifetime(connection) {} }
+        let queue = connection.queue
         let trimmed = sql.trimmingCharacters(in: .whitespacesAndNewlines)
         let start = Date()
         let onlyReads = readOnly
@@ -500,27 +523,36 @@ public final class DatabaseWorkbench: @unchecked Sendable {
         URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
     }
 
-    private func openQueue(path: String) throws -> DatabaseQueue {
+    private func openQueue(path: String) throws -> CachedQueue {
         let path = Self.canonicalPath(path)
-        var info = stat()
-        guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
-            throw WorkbenchError.databaseNotFound(path)
+        let url = URL(fileURLWithPath: path)
+        guard let identity = try? FileIdentityStamp.read(url).identity else { throw WorkbenchError.databaseNotFound(path) }
+        func hit() -> CachedQueue? {
+            guard let existing = queueCache[path], existing.identity == identity else { return nil }
+            recency.removeAll { $0 == path }
+            recency.append(path)
+            return existing
         }
-        let identity = FileIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
-        if let existing = lock.withLock({ queueCache[path] }), existing.identity == identity { return existing.queue }
+        if let existing = lock.withLock(hit) { return existing }
         var configuration = Configuration()
         configuration.prepareDatabase { db in
             sqlite3_limit(db.sqliteConnection, SQLITE_LIMIT_ATTACHED, 0)
             sqlite3_limit(db.sqliteConnection, SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)
             sqlite3_limit(db.sqliteConnection, SQLITE_LIMIT_SQL_LENGTH, 128 * 1024)
         }
-        let opened = try DatabaseQueue(path: path, configuration: configuration)
-        let result: (DatabaseQueue, CachedQueue?) = lock.withLock {
-            if let existing = queueCache[path], existing.identity == identity { return (existing.queue, nil) }
-            return (opened, queueCache.updateValue(CachedQueue(identity: identity, queue: opened), forKey: path))
+        let opened = CachedQueue(identity: identity, queue: try DatabaseQueue(path: path, configuration: configuration))
+        guard try FileIdentityStamp.read(url).identity == identity else { throw WorkbenchError.databaseNotFound(path) }
+        var retired: CachedQueue?
+        let result = lock.withLock {
+            if let existing = hit() { return existing }
+            recency.removeAll { $0 == path }
+            recency.append(path)
+            retired = queueCache.updateValue(opened, forKey: path)
+            if recency.count > 4 { retired = queueCache.removeValue(forKey: recency.removeFirst()) }
+            return opened
         }
-        withExtendedLifetime(result.1) {}
-        return result.0
+        withExtendedLifetime(retired) {}
+        return result
     }
 }
 

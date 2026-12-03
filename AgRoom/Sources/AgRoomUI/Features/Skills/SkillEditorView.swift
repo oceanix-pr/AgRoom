@@ -7,7 +7,7 @@ import AgRoomCore
 /// 技能文件夹内所有文件（SKILL.md / examples/ / references/ / scripts/ …）均可在此直接编辑保存。
 /// skillName 为 nil 时显示占位（三栏结构常驻，避免选/不选技能时列数变化导致宽度跳动）
 struct SkillEditorView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     let skillName: String?
     let onSkillChanged: () -> Void
 
@@ -49,11 +49,12 @@ struct SkillEditorView: View {
     @State private var validation = SkillValidationRecord.unverified
     @State private var isValidating = false
     @State private var showingRuntimeValidationConfirmation = false
+    @State private var validationReadID = UUID()
 
     private let fileAreaService = FileAreaService.standard
 
-    init(hub: Hub, skillName: String?, onSkillChanged: @escaping () -> Void) {
-        self.hub = hub
+    init(spaceScope: SpaceScope, skillName: String?, onSkillChanged: @escaping () -> Void) {
+        self.spaceScope = spaceScope
         self.skillName = skillName
         self.onSkillChanged = onSkillChanged
         self._treeWidth = State(
@@ -126,9 +127,9 @@ struct SkillEditorView: View {
             }
         }
         .onAppear {
-            store = hub.makeSkillStore()
+            store = spaceScope.makeSkillStore()
             workspaceFolderPaths = fileAreaService.folderPathsUnderFilesRoot()
-            workspaces = WorkspaceRegistry.shared.workspaces(for: hub.spaceStore.current)
+            workspaces = WorkspaceRegistry.shared.workspaces(for: spaceScope.space)
             guard hasSkill else { return }
             reloadFiles(selecting: "SKILL.md")
             reloadValidation()
@@ -136,7 +137,7 @@ struct SkillEditorView: View {
         // AI 重写技能（基于现有内容重新生成，就地覆盖 SKILL.md 与脚本）
         .sheet(isPresented: $showingRewrite) {
             if let skillName {
-                SkillRewriteSheet(hub: hub, skillName: skillName) {
+                SkillRewriteSheet(spaceScope: spaceScope, skillName: skillName) {
                     reloadFiles(selecting: "SKILL.md")
                     onSkillChanged()
                 }
@@ -145,7 +146,7 @@ struct SkillEditorView: View {
         // 版本历史：versions/ 快照列表 + 回滚（重写/导入/回滚前自动快照）
         .sheet(isPresented: $showingVersions) {
             if let skillName {
-                SkillVersionsSheet(hub: hub, skillName: skillName) {
+                SkillVersionsSheet(scope: spaceScope, skillName: skillName) {
                     reloadFiles(selecting: "SKILL.md")
                     onSkillChanged()
                 }
@@ -155,7 +156,7 @@ struct SkillEditorView: View {
         .sheet(isPresented: $showingPolish) {
             if let skillName {
                 SkillPolishSheet(
-                    hub: hub,
+                    spaceScope: spaceScope,
                     skillName: skillName,
                     path: selectedPath,
                     content: content
@@ -187,8 +188,7 @@ struct SkillEditorView: View {
             titleVisibility: .visible
         ) {
             Button(L.string("skills.editor.dirty.save")) {
-                saveCurrentFile()
-                proceedPendingSwitch()
+                if saveCurrentFile() { proceedPendingSwitch() }
             }
             Button(L.string("skills.editor.dirty.discard"), role: .destructive) {
                 proceedPendingSwitch()
@@ -355,7 +355,15 @@ struct SkillEditorView: View {
             validation = .unverified
             return
         }
-        validation = store.validationRecord(name: skillName)
+        validation = .unverified
+        let readID = UUID()
+        validationReadID = readID
+        // 包摘要可能读取较多资源；离开主 actor 后核对，避免打开编辑器时阻塞界面。
+        Task {
+            let record = await Task.detached { store.validationRecord(name: skillName) }.value
+            guard self.skillName == skillName, validationReadID == readID else { return }
+            validation = record
+        }
     }
 
     private func runSyntaxValidation() {
@@ -385,7 +393,7 @@ struct SkillEditorView: View {
             var last: SkillValidationRecord = .unverified
             for path in paths {
                 last = await service.smokeTest(name: skillName, relativePath: path)
-                if last.outcome == .failed || last.outcome == .timedOut { break }
+                if last.outcome != .runtimePassed { break }
             }
             await MainActor.run {
                 validation = last
@@ -724,8 +732,10 @@ struct SkillEditorView: View {
         }
     }
 
-    private func saveCurrentFile() {
-        guard let store, let skillName, !isBinary, isDirty else { return }
+    @discardableResult
+    private func saveCurrentFile() -> Bool {
+        guard let store, let skillName, !isBinary else { return false }
+        guard isDirty else { return true }
         // SKILL.md 保存前校验 frontmatter，防止写坏整个技能
         if selectedPath == "SKILL.md" {
             do {
@@ -733,27 +743,19 @@ struct SkillEditorView: View {
             } catch {
                 errorMessage = L.errorDescription(error)
                 showErrorAlert = true
-                return
+                return false
             }
         }
         do {
             try store.writeFile(name: skillName, relativePath: selectedPath, content: content)
             savedContent = content
-            // 内容变化后旧验证结论不再可信；运行验证必须重新执行。
-            if selectedPath == "SKILL.md" || selectedPath.hasSuffix(".py") {
-                store.saveValidationRecord(
-                    SkillValidationRecord(
-                        outcome: .unverified,
-                        detail: "The skill changed; run syntax and runtime checks again."
-                    ),
-                    name: skillName
-                )
-                reloadValidation()
-            }
+            reloadValidation()
             onSkillChanged()
+            return true
         } catch {
             errorMessage = L.errorDescription(error)
             showErrorAlert = true
+            return false
         }
     }
 
@@ -788,7 +790,7 @@ struct SkillEditorView: View {
 /// 版本历史：列出 versions/ 快照（新→旧），点击回滚。
 /// 回滚前自动快照当前状态（保底可撤销），编辑器随之刷新
 struct SkillVersionsSheet: View {
-    let hub: Hub
+    let scope: SpaceScope
     let skillName: String
     /// 回滚完成回调（编辑器重新加载文件树与内容）
     let onRolledBack: () -> Void
@@ -891,12 +893,12 @@ struct SkillVersionsSheet: View {
     }
 
     private func load() {
-        versions = (try? hub.makeSkillStore()?.listVersions(name: skillName)) ?? []
+        versions = (try? scope.makeSkillStore()?.listVersions(name: skillName)) ?? []
     }
 
     private func rollback(_ version: SkillStore.SkillVersion) {
         do {
-            try hub.makeSkillStore()?.rollback(name: skillName, versionId: version.id)
+            try scope.makeSkillStore()?.rollback(name: skillName, versionId: version.id)
             load()
             onRolledBack()
         } catch {
@@ -911,7 +913,7 @@ struct SkillVersionsSheet: View {
 /// AI 润色单个文件：以当前文件全文 + 改进说明调用 SkillGenerator.polishFile，
 /// 结果直接落盘（覆盖前自动快照到 versions/），编辑器随之刷新
 struct SkillPolishSheet: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     let space: AppSpace
     let skillName: String
     /// 当前打开的文件（编辑器已保存版本；脏状态被入口禁用）
@@ -921,8 +923,12 @@ struct SkillPolishSheet: View {
     let onApplied: () -> Void
 
     init(hub: Hub, skillName: String, path: String, content: String, onApplied: @escaping () -> Void) {
-        self.hub = hub
-        self.space = hub.spaceStore.current
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current), skillName: skillName, path: path, content: content, onApplied: onApplied)
+    }
+
+    init(spaceScope: SpaceScope, skillName: String, path: String, content: String, onApplied: @escaping () -> Void) {
+        self.spaceScope = spaceScope
+        self.space = spaceScope.space
         self.skillName = skillName
         self.path = path
         self.content = content
@@ -1006,16 +1012,16 @@ struct SkillPolishSheet: View {
     }
 
     private func startPolish() {
-        guard !isRunning, hub.spaceStore.current == space else { return }
+        guard !isRunning, spaceScope.isCurrent && spaceScope.space == space else { return }
         isRunning = true
         runTask = Task {
             do {
-                guard let provider = try await hub.makeActiveProvider(for: space, source: "skill-edit") else {
+                guard let provider = try await spaceScope.makeActiveProvider(source: "skill-edit") else {
                     throw LLMError.providerUnavailable
                 }
                 try Task.checkCancellation()
-                guard hub.spaceStore.current == space else { throw CancellationError() }
-                guard let store = hub.makeSkillStore(for: space), store.space == space else {
+                guard spaceScope.isCurrent && spaceScope.space == space else { throw CancellationError() }
+                guard let store = spaceScope.makeSkillStore(), store.space == space else {
                     throw LLMError.configurationError(reason: "Skill store unavailable")
                 }
                 let polished = try await SkillGenerator(provider: provider)
@@ -1026,7 +1032,7 @@ struct SkillPolishSheet: View {
                     skillName: skillName,
                     path: path,
                     originSpace: space,
-                    currentSpace: { hub.spaceStore.current }
+                    currentSpace: { spaceScope.selectedSpace }
                 )
                 HubLogger.shared.info("AI skill file polish completed")
                 onApplied()

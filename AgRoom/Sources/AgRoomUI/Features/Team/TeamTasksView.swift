@@ -6,7 +6,7 @@ import AgRoomCore
 /// 多智体协作任务板：左侧任务列表，右侧计划、子任务、验证结论与产物。
 /// 只读展示；P1 不支持从任务板恢复运行中的任务。
 public struct TeamTasksView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     private let space: AppSpace
     private let source: ProductRoute?
     @Environment(\.globalSearchText) private var searchText
@@ -25,6 +25,8 @@ public struct TeamTasksView: View {
     @State private var revertPrompt: RevertPrompt?
     @State private var taskPendingRetry: TeamTaskRecord?
     @State private var retryingTaskID: UUID?
+    @State private var showWorkflowDraft = false
+    @State private var refreshTickets: [UUID: UUID] = [:]
 
     private enum RevertPrompt {
         case single(TeamWriteRecord)
@@ -32,12 +34,16 @@ public struct TeamTasksView: View {
     }
 
     public init(hub: Hub) {
-        self.init(hub: hub, source: nil)
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current))
     }
 
-    init(hub: Hub, source: ProductRoute?) {
-        self.hub = hub; self.space = hub.spaceStore.current
-        self.source = source?.space == hub.spaceStore.current ? source : nil
+    public init(spaceScope: SpaceScope) {
+        self.init(spaceScope: spaceScope, source: nil)
+    }
+
+    init(spaceScope: SpaceScope, source: ProductRoute?) {
+        self.spaceScope = spaceScope; self.space = spaceScope.space
+        self.source = source?.space == spaceScope.selectedSpace ? source : nil
     }
 
     public var body: some View {
@@ -62,6 +68,10 @@ public struct TeamTasksView: View {
             else { selectedTaskID = nil; presentError(L.string("product.tasks.source_unavailable")) }
         }
         .task { await pollApprovals() }
+        .onReceive(NotificationCenter.default.publisher(for: TeamTaskStore.didChange)) { notification in
+            if let id = notification.object as? UUID { Task { await refreshTask(id) } }
+        }
+        .sheet(isPresented: $showWorkflowDraft) { TeamWorkflowDraftView(spaceScope: spaceScope, space: space) }
         .task(id: selectedTaskID) {
             await loadWriteRecords()
             await loadProgress()
@@ -85,7 +95,7 @@ public struct TeamTasksView: View {
             }
         }
         .confirmationDialog(
-            L.string(taskPendingRetry?.retryAction == .revise ? "team.revise.confirm.title" : "team.retry.confirm.title"),
+            L.string(taskPendingRetry.map { retryKey($0) + ".confirm.title" } ?? "team.retry.confirm.title"),
             isPresented: Binding(
                 get: { taskPendingRetry != nil },
                 set: { if !$0 { taskPendingRetry = nil } }
@@ -93,10 +103,10 @@ public struct TeamTasksView: View {
             titleVisibility: .visible,
             presenting: taskPendingRetry
         ) { task in
-            Button(L.string(task.retryAction == .revise ? "team.revise" : "team.retry")) { retry(task) }
+            Button(L.string(retryKey(task))) { retry(task) }
             Button(L.string("common.cancel"), role: .cancel) {}
         } message: { task in
-            Text(L.format(task.retryAction == .revise ? "team.revise.confirm.message" : "team.retry.confirm.message", task.goal))
+            Text(L.format(retryKey(task) + ".confirm.message", task.goal))
             if let scope = task.plan.retryScope {
                 Text(L.format("team.retry.workspace", scope.workspaceName.isEmpty ? L.string("workspace.default.name") : scope.workspaceName))
             }
@@ -146,7 +156,7 @@ public struct TeamTasksView: View {
     // MARK: - Data
 
     private var store: TeamTaskStore? {
-        hub.makeTeamTaskStore(for: space)
+        spaceScope.makeTeamTaskStore()
     }
 
     private var selectedTask: TeamTaskRecord? {
@@ -163,6 +173,7 @@ public struct TeamTasksView: View {
     }
 
     private func load() async {
+        refreshTickets.removeAll()
         guard let store else {
             presentError(L.string("team.load_failed"))
             return
@@ -203,6 +214,36 @@ public struct TeamTasksView: View {
         task.retryAction != nil && task.plan.retryScope != nil && !writeRecords.contains { $0.taskID == task.id }
     }
 
+    private func refreshTask(_ id: UUID) async {
+        guard let store else { return }
+        let ticket = UUID()
+        refreshTickets[id] = ticket
+        defer {
+            if refreshTickets[id] == ticket { refreshTickets[id] = nil }
+        }
+        do {
+            let updated = try await store.task(id: id)
+            guard !Task.isCancelled, spaceScope.isCurrent && spaceScope.space == space, refreshTickets[id] == ticket else { return }
+            if let updated {
+                if let index = tasks.firstIndex(where: { $0.id == id }) {
+                    guard tasks[index].updatedAt <= updated.updatedAt else { return }
+                    tasks[index] = updated
+                } else {
+                    tasks.append(updated)
+                }
+                tasks.sort { $0.updatedAt > $1.updatedAt }
+                if selectedTaskID == nil { selectedTaskID = id }
+                if selectedTaskID == id { await loadWriteRecords() }
+            } else {
+                tasks.removeAll { $0.id == id }
+                if selectedTaskID == id { selectedTaskID = tasks.first?.id }
+            }
+        } catch {
+            guard !Task.isCancelled, refreshTickets[id] == ticket else { return }
+            presentError(L.actionableError(error, fallbackKey: "error.actionable.team"))
+        }
+    }
+
     private func retry(_ task: TeamTaskRecord) {
         guard retryingTaskID == nil, canRetry(task) else { return }
         retryingTaskID = task.id
@@ -210,8 +251,7 @@ public struct TeamTasksView: View {
             defer { retryingTaskID = nil }
             do {
                 let result = try await EngineAssembly.retryTeamPlan(
-                    spaceStore: hub.spaceStore,
-                    space: space,
+                    scope: spaceScope,
                     plan: task.plan,
                     parentTaskID: task.id,
                     workspacePath: task.plan.retryScope?.directories.first?.canonicalPath ?? "",
@@ -229,6 +269,7 @@ public struct TeamTasksView: View {
 
     private func delete(_ task: TeamTaskRecord) {
         guard let store else { return }
+        refreshTickets[task.id] = nil
         Task {
             do {
                 await TeamApprovalCenter.shared.cancel(taskID: task.id)
@@ -387,6 +428,12 @@ public struct TeamTasksView: View {
                 Text(L.string("nav.team"))
                     .font(MeetTypography.sectionTitle)
                 Spacer()
+                Button { showWorkflowDraft = true } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.plain)
+                .help(L.string("team.create"))
+                .accessibilityLabel(L.string("team.create"))
                 Button {
                     Task { await load() }
                 } label: {
@@ -481,6 +528,9 @@ public struct TeamTasksView: View {
                 Label(L.string("team.empty"), systemImage: "person.3")
             } description: {
                 Text(L.string("team.empty.desc"))
+            } actions: {
+                Button(L.string("team.create")) { showWorkflowDraft = true }
+                    .buttonStyle(.borderedProminent)
             }
         }
     }
@@ -489,11 +539,16 @@ public struct TeamTasksView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 header(task)
+                workflowCard(task.plan)
                 if !task.plan.acceptance.isEmpty {
                     acceptanceCard(task.plan.acceptance)
                 }
                 if let verification = task.report?.verification {
                     verificationCard(verification)
+                }
+                if let checks = task.report?.checks, !checks.isEmpty { checksCard(checks) }
+                if task.report?.reuseInvalidated == true {
+                    Text(L.string("team.resume.invalidated")).font(.callout).foregroundStyle(.secondary)
                 }
                 if !task.status.isTerminal, !progressEntries.isEmpty {
                     progressSection
@@ -515,6 +570,7 @@ public struct TeamTasksView: View {
                     .font(.title3.weight(.semibold))
                     .textSelection(.enabled)
                 Spacer(minLength: 0)
+                Button(L.string("team.discussion.from_task")) { discuss(task) }.controlSize(.small)
                 retryButton(task)
                 StatusBadge(text: statusText(task.status), color: statusColor(task.status))
             }
@@ -556,6 +612,27 @@ public struct TeamTasksView: View {
         .meetCard()
     }
 
+    private func workflowCard(_ plan: TeamPlan) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(plan.effectiveWorkflow.displayName, systemImage: plan.effectiveWorkflow.symbol).font(.headline)
+            Text(plan.effectiveWorkflow.explanation).font(.caption).foregroundStyle(.secondary)
+            if let reason = plan.collaborationReason { Text(reason).font(.callout).textSelection(.enabled) }
+            ForEach(Array(plan.subtasks.enumerated()), id: \.element.id) { index, subtask in
+                let dependencies = plan.subtasks.filter { subtask.dependsOn.contains($0.id) }.map(subtaskName)
+                HStack(alignment: .top, spacing: 8) {
+                    Text("\(index + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(subtaskName(subtask)).font(.subheadline)
+                        Text(dependencies.isEmpty ? L.string("team.workflow.independent")
+                            : L.format("team.workflow.depends", dependencies.joined(separator: " · ")))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading).meetCard()
+    }
+
     @ViewBuilder
     private func retryButton(_ task: TeamTaskRecord) -> some View {
         if canRetry(task) {
@@ -564,7 +641,7 @@ public struct TeamTasksView: View {
                 taskPendingRetry = task
             } label: {
                 Label {
-                    Text(L.string(revises ? "team.revise" : "team.retry"))
+                    Text(L.string(retryKey(task)))
                 } icon: {
                     if retryingTaskID == task.id {
                         ProgressView().controlSize(.small)
@@ -643,7 +720,7 @@ public struct TeamTasksView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text(subtask.title)
+                Text(subtaskName(subtask))
                     .font(.subheadline.weight(.medium))
                 StatusBadge(
                     text: report.map { outcomeText($0.outcome) } ?? L.string("team.status.pending"),
@@ -654,7 +731,27 @@ public struct TeamTasksView: View {
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
+            DisclosureGroup(L.string("team.subtask.instructions")) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(subtask.objective).textSelection(.enabled)
+                    ForEach(Array(subtask.acceptance.enumerated()), id: \.offset) { _, criterion in
+                        Text("• \(criterion)").textSelection(.enabled)
+                    }
+                }
+                .font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .font(.caption)
             if let report {
+                if let assignment = report.assignment {
+                    Text(L.format("team.assignment", assignment.name, assignment.model,
+                        L.string("team.assignment.\(assignment.reason.rawValue)"))).font(.caption).foregroundStyle(.secondary)
+                }
+                if let sourceID = report.reusedFromTaskID {
+                    HStack {
+                        Text(L.format("team.resume.observed", report.observedAt?.formatted(date: .abbreviated, time: .shortened) ?? "—"))
+                        Button(L.string("team.resume.source")) { ProductRoute.open(space: space, page: "team", taskID: sourceID) }
+                    }.font(.caption).foregroundStyle(.secondary)
+                }
                 Text(L.teamMessage(report.summary))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -690,7 +787,7 @@ public struct TeamTasksView: View {
             ForEach(progressEntries) { entry in
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(entry.subtaskTitle)
+                        Text(L.teamMessage(entry.subtaskTitle))
                             .font(.subheadline.weight(.medium))
                         Text(entry.agentName)
                             .font(.caption2)
@@ -815,7 +912,7 @@ public struct TeamTasksView: View {
     }
 
     private func loadWriteRecords() async {
-        guard let taskID = selectedTaskID, let store = hub.makeTeamWriteStore(for: space) else {
+        guard let taskID = selectedTaskID, let store = spaceScope.makeTeamWriteStore() else {
             writeRecords = []
             return
         }
@@ -831,7 +928,7 @@ public struct TeamTasksView: View {
     }
 
     private func revert(_ record: TeamWriteRecord) {
-        guard let store = hub.makeTeamWriteStore(for: space) else { return }
+        guard let store = spaceScope.makeTeamWriteStore() else { return }
         revertingRecordID = record.id
         Task {
             do {
@@ -847,7 +944,7 @@ public struct TeamTasksView: View {
     }
 
     private func revertAll(taskID: UUID) {
-        guard let store = hub.makeTeamWriteStore(for: space) else { return }
+        guard let store = spaceScope.makeTeamWriteStore() else { return }
         isRevertingAll = true
         Task {
             do {
@@ -887,7 +984,7 @@ public struct TeamTasksView: View {
                             Text("[\(artifact.kind)]")
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.secondary)
-                            Text(artifact.title)
+                            Text(L.teamMessage(artifact.title))
                                 .font(.subheadline.weight(.medium))
                             Spacer(minLength: 0)
                             Text(artifact.producer)
@@ -963,9 +1060,58 @@ public struct TeamTasksView: View {
     private func outcomeColor(_ outcome: TeamSubtaskOutcome) -> Color {
         switch outcome {
         case .succeeded: return .green
+        case .skipped: return .secondary
         case .needsInput: return .orange
         case .blocked: return .orange
         case .failed: return .red
+        }
+    }
+
+    private func retryKey(_ task: TeamTaskRecord) -> String {
+        switch task.retryAction {
+        case .revise: "team.revise"
+        case .resume: "team.resume"
+        default: "team.retry"
+        }
+    }
+    private func subtaskName(_ task: TeamSubtask) -> String {
+        task.revisionRound.map { L.format("team.auto.round", $0) } ?? task.title
+    }
+
+    private func checksCard(_ checks: [TeamCheckResult]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L.string("team.checks.title")).font(.headline)
+            ForEach(checks, id: \.index) { check in
+                HStack {
+                    Label(L.string("team.check.\(check.kind.rawValue)"), systemImage: check.passed ? "checkmark.circle" : "xmark.circle")
+                    Spacer()
+                    Text(L.string(check.passed ? "team.verification.passed" : "team.verification.failed"))
+                }.font(.caption)
+                if !check.detail.isEmpty {
+                    Text(check.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled)
+                }
+            }
+        }.padding(16).frame(maxWidth: .infinity, alignment: .leading).meetCard()
+    }
+
+    private func discuss(_ task: TeamTaskRecord) {
+        Task {
+            do {
+                guard spaceScope.isCurrent && spaceScope.space == space, let store = spaceScope.makeTeamDiscussionStore(),
+                      let source = try await self.store?.task(id: task.id), let service = spaceScope.makeAgentService() else {
+                    throw TeamDiscussionError.unavailable
+                }
+                var discussion = TeamDiscussion(title: String(source.goal.prefix(200)), sourceTaskID: source.id)
+                let agents = try await service.getAll()
+                discussion.memberIDs = Array(agents.filter(\.isEnabled).prefix(2).map(\.id))
+                let material = source.goal + "\n\n" + source.plan.acceptance.joined(separator: "\n")
+                    + "\n\n" + (source.report?.digest() ?? "")
+                guard material.count <= 16_000 else { throw TeamDiscussionError.limitReached }
+                discussion.messages = [.init(kind: .reference, speaker: L.string("team.discussion.reference"), text: material)]
+                let saved = try await store.save(discussion)
+                guard !Task.isCancelled, spaceScope.isCurrent && spaceScope.space == space else { return }
+                ProductRoute.post(.init(space: space, page: "team", contentID: saved.id.uuidString))
+            } catch { presentError(L.actionableError(error, fallbackKey: "team.discussion.error")) }
         }
     }
 }

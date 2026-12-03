@@ -91,7 +91,12 @@ actor WebDocumentLoader {
     typealias Transport = @Sendable (URL, URL?) async throws -> WebDocument
     private let transport: Transport
     private var cache: [String: WebDocument] = [:]
-    init(transport: @escaping Transport = WebDocumentLoader.download) { self.transport = transport }
+    nonisolated let space: AppSpace?
+    init(space: AppSpace? = nil) {
+        self.space = space
+        self.transport = { try await Self.download($0, scope: $1, space: space) }
+    }
+    init(transport: @escaping Transport) { self.space = nil; self.transport = transport }
 
     func load(_ url: URL, scope: URL? = nil, refresh: Bool = false) async throws -> WebDocument {
         guard WebDocumentURL.allowed(url) else { throw WebDocumentError.invalidURL }
@@ -107,34 +112,17 @@ actor WebDocumentLoader {
         return doc
     }
 
-    static func download(_ url: URL, scope: URL?) async throws -> WebDocument {
-        guard WebDocumentURL.allowed(url) else { throw WebDocumentError.invalidURL }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpCookieStorage = nil
-        configuration.httpShouldSetCookies = false
-        configuration.urlCredentialStorage = nil
-        configuration.timeoutIntervalForRequest = 20
-        configuration.timeoutIntervalForResource = 30
-        let session = URLSession(configuration: configuration, delegate: DocumentRedirectPolicy(scope: scope), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: url)
+    static func download(_ url: URL, scope: URL?, space: AppSpace?) async throws -> WebDocument {
+        var request = URLRequest(url: url, timeoutInterval: 20)
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X) AgRoom", forHTTPHeaderField: "User-Agent")
-        let (stream, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let finalURL = http.url, WebDocumentURL.allowed(finalURL) else { throw WebDocumentError.unavailable }
-        if let scope, !WebDocumentURL.contains(finalURL, in: scope) { throw WebDocumentError.outsideScope }
+        let download = try await HTTPBodyChunks.download(request, space: space, scope: scope,
+                                                         limit: WebFetchTool.maxDownloadBytes, overflow: .truncate)
+        let http = download.response, data = download.data
+        guard let finalURL = http.url else { throw WebDocumentError.unavailable }
         let type = http.value(forHTTPHeaderField: "Content-Type") ?? ""
-        guard BoundedDownloader.isReadableText(type.lowercased()) else { throw WebDocumentError.unavailable }
-        var data = Data()
-        var truncated = false
-        for try await byte in stream {
-            try Task.checkCancellation()
-            if data.count >= WebFetchTool.maxDownloadBytes { truncated = true; break }
-            data.append(byte)
-        }
         let source = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) ?? ""
         guard !source.isEmpty else { throw WebDocumentError.unavailable }
-        return WebDocument.extract(source, url: finalURL, contentType: type, truncated: truncated,
+        return WebDocument.extract(source, url: finalURL, contentType: type, truncated: download.truncated,
                                    etag: http.value(forHTTPHeaderField: "ETag"),
                                    lastModified: http.value(forHTTPHeaderField: "Last-Modified"))
     }
@@ -167,18 +155,6 @@ enum WebDocumentURL {
         guard contains(url, in: scope), url.query == nil,
               !["logout", "signout", "delete", "remove", "unsubscribe", "sign-in", "login"].contains(where: url.path.lowercased().contains) else { return false }
         return ["", "html", "htm", "md", "markdown", "txt"].contains(url.pathExtension.lowercased())
-    }
-}
-
-private final class DocumentRedirectPolicy: NSObject, URLSessionTaskDelegate, Sendable {
-    let scope: URL?
-    init(scope: URL?) { self.scope = scope }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        guard let url = request.url, WebDocumentURL.allowed(url), scope.map({ WebDocumentURL.contains(url, in: $0) }) ?? true else {
-            completionHandler(nil); return
-        }
-        completionHandler(request)
     }
 }
 

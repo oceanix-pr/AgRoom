@@ -86,7 +86,19 @@ public final class FileAreaService: @unchecked Sendable {
     public let scopedRoots: [URL]?
     private let scopedIdentities: [String: TaskDirectoryIdentity]
 
-    public init(baseDirectory: URL? = nil, additionalRoots: [URL] = [], scopedRoots: [URL]? = nil) {
+    private let attachmentRoot: URL?
+    private let attachmentIdentity: TaskDirectoryIdentity?
+    private let attachmentLease: SafeDirectoryHandle?
+    var readableRoots: [URL] { managedRoots + (attachmentRoot.map { [$0] } ?? []) }
+
+    public convenience init(baseDirectory: URL? = nil, additionalRoots: [URL] = [], scopedRoots: [URL]? = nil) {
+        self.init(baseDirectory: baseDirectory, additionalRoots: additionalRoots, scopedRoots: scopedRoots, attachments: nil, identity: nil, lease: nil)
+    }
+
+    private init(baseDirectory: URL?, additionalRoots: [URL], scopedRoots: [URL]?, attachments: URL?, identity: TaskDirectoryIdentity?, lease: SafeDirectoryHandle?) {
+        self.attachmentLease = lease
+        self.attachmentRoot = attachments
+        self.attachmentIdentity = identity
         let base = baseDirectory ?? Self.documentsDirectory
             .appendingPathComponent("AgRoom", isDirectory: true)
         self.baseDirectory = base
@@ -128,6 +140,26 @@ public final class FileAreaService: @unchecked Sendable {
 
     public func scoped(to roots: [URL]) -> FileAreaService {
         FileAreaService(baseDirectory: baseDirectory, scopedRoots: roots.filter(ScriptSandbox.permitsProjectRoot))
+    }
+
+    func readingAttachments(in handle: SafeDirectoryHandle) throws -> FileAreaService {
+        guard scopedRoots != nil, flock(handle.fd, LOCK_SH | LOCK_NB) == 0 else { throw AreaError.unsafePath }
+        let root = try handle.kernelURL()
+
+        return FileAreaService(baseDirectory: baseDirectory, additionalRoots: additionalRoots, scopedRoots: scopedRoots,
+                               attachments: root, identity: try TaskDirectoryIdentity.capture(root), lease: handle)
+    }
+
+    /// Mutation and project tools use resolveManaged, which excludes the run's staging directory.
+    func resolveReadable(_ path: String) throws -> URL {
+        if let root = attachmentRoot, let url = Self.expandHome(path), Self.isInside(url, root: root) {
+            guard !url.pathComponents.contains(".."), attachmentIdentity?.matches(root) == true,
+                  url.standardizedFileURL.path == url.resolvingSymlinksInPath().standardizedFileURL.path else {
+                throw AreaError.unsafePath
+            }
+            return url.standardizedFileURL
+        }
+        return try resolveManaged(path)
     }
 
     public var defaultReadRoot: URL { scopedRoots?.first ?? filesRoot }
@@ -238,8 +270,8 @@ public final class FileAreaService: @unchecked Sendable {
 
     /// Pin both parents and refuse replacement if another writer takes the name.
     private func relocate(_ source: URL, to target: URL) throws {
-        let from = try AppDirectory(url: source.deletingLastPathComponent(), create: false)
-        let to = try AppDirectory(url: target.deletingLastPathComponent(), create: false)
+        let from = try SafeDirectoryHandle(url: source.deletingLastPathComponent(), create: false)
+        let to = try SafeDirectoryHandle(url: target.deletingLastPathComponent(), create: false)
         _ = try resolveManaged(source.path)
         _ = try resolveManaged(target.path)
         if renameatx_np(from.fd, source.lastPathComponent, to.fd, target.lastPathComponent, UInt32(RENAME_EXCL)) == 0 { return }
@@ -261,7 +293,7 @@ public final class FileAreaService: @unchecked Sendable {
 
     /// 列出目录内容（文件夹在前，按名称排序）；includeHidden=false 时过滤隐藏项
     public func entries(at path: String, includeHidden: Bool = true) throws -> [FileAreaEntry] {
-        let dir = try resolveManaged(path)
+        let dir = try resolveReadable(path)
         guard directoryExists(dir) else { throw AreaError.notFound(path) }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
         var result: [FileAreaEntry] = []
@@ -440,7 +472,7 @@ public final class FileAreaService: @unchecked Sendable {
 
     /// 读文本文件（体积超限拒绝；二进制读取失败按错误返回）
     public func readText(at path: String) throws -> String {
-        let url = try resolveManaged(path)
+        let url = try resolveReadable(path)
         guard FileManager.default.fileExists(atPath: url.path) else { throw AreaError.notFound(path) }
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         if let size = attrs?[.size] as? Int, size > Self.maxFileBytes {
@@ -481,7 +513,7 @@ public final class FileAreaService: @unchecked Sendable {
             if let roots = scopedRoots {
                 guard let root = roots.filter({ Self.isInside(url, root: $0) }).max(by: { $0.path.count < $1.path.count }),
                       let identity = scopedIdentities[root.path] else { throw AreaError.unsafePath }
-                var folder = try AppDirectory(url: root, create: false)
+                var folder = try SafeDirectoryHandle(url: root, create: false)
                 var info = stat()
                 guard fstat(folder.fd, &info) == 0, UInt64(bitPattern: Int64(info.st_dev)) == identity.device,
                       UInt64(info.st_ino) == identity.inode else { throw AreaError.unsafePath }

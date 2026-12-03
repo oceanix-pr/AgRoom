@@ -5,39 +5,42 @@ import AgRoomCore
 struct NoteMediaPlayer: View {
     let player: AVPlayer
     @Bindable var model: NotesModel
-    @State private var peaks: [Float] = []
-    @State private var duration = 0.0
-    @State private var loading = true
-    @State private var failed = false
+    @State private var playing = false
+
     var body: some View {
-        VStack(spacing: 8) {
-            VideoPlayer(player: player).frame(height: 180)
-            if loading { ProgressView().controlSize(.small) }
-            else if failed { Text(L.string("notes.waveform.failed")).font(.caption).foregroundStyle(.secondary) }
-            else {
-                GeometryReader { geo in
+        let duration = model.playbackDuration
+        VStack(spacing: 6) {
+            HStack {
+                Button {
+                    if playing { player.pause() }
+                    else { player.currentItem?.forwardPlaybackEndTime = .invalid; player.play() }
+                } label: { Image(systemName: playing ? "pause.fill" : "play.fill") }
+                    .buttonStyle(.borderless).accessibilityLabel(L.string(playing ? "notes.playback.pause" : "notes.play"))
+                Slider(value: Binding(get: { min(duration, max(0, model.playbackTime)) }, set: { model.seek($0) }),
+                       in: 0...max(0.001, duration)).disabled(duration <= 0).accessibilityLabel(L.string("notes.transcript.seek"))
+                Text(Duration.seconds(model.playbackTime).formatted(.time(pattern: .minuteSecond)))
+                Text("/")
+                Text(Duration.seconds(duration).formatted(.time(pattern: .minuteSecond)))
+            }.font(.caption).monospacedDigit()
+            if model.waveformFailed {
+                Text(L.string("notes.waveform.failed")).font(.caption).foregroundStyle(.secondary)
+            } else if model.waveform.isEmpty {
+                ProgressView().controlSize(.small).frame(height: 32)
+            } else {
+                GeometryReader { geometry in
                     Canvas { context, size in
-                        let width = size.width / Double(max(1,peaks.count))
-                        for (index, peak) in peaks.enumerated() {
-                            let height = max(1,Double(peak) * size.height)
-                            context.fill(Path(CGRect(x: Double(index) * width,y: (size.height - height) / 2,width: max(1,width - 1),height: height)),with: .color(Double(index) / Double(peaks.count) * duration <= model.playbackTime ? .accentColor : .secondary.opacity(0.4)))
+                        let width = size.width / Double(model.waveform.count)
+                        for (index, peak) in model.waveform.enumerated() {
+                            let height = max(1, Double(peak) * size.height)
+                            let rect = CGRect(x: Double(index) * width, y: (size.height - height) / 2, width: max(1, width - 1), height: height)
+                            let elapsed = Double(index) * duration / Double(model.waveform.count) <= model.playbackTime
+                            context.fill(Path(rect), with: .color(elapsed ? .accentColor : .secondary.opacity(0.65)))
                         }
-                    }.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 0).onChanged { value in model.seek(min(1,max(0,value.location.x / max(1,geo.size.width))) * duration) })
-                }.frame(height: 48).accessibilityLabel(L.string("notes.waveform"))
+                    }.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                        model.seek(min(1, max(0, value.location.x / max(1, geometry.size.width))) * duration)
+                    })
+                }.frame(height: 32).accessibilityLabel(L.string("notes.waveform"))
             }
-            if duration > 0 {
-                Slider(value: Binding(get: { min(duration, max(0, model.playbackTime)) }, set: { model.seek($0) }), in: 0...duration)
-                    .accessibilityLabel(L.string("notes.transcript.seek"))
-                HStack { Text(Duration.seconds(model.playbackTime).formatted(.time(pattern: .hourMinuteSecond))); Spacer(); Text(Duration.seconds(duration).formatted(.time(pattern: .hourMinuteSecond))) }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
-            }
-        }.task(id: ObjectIdentifier(player)) {
-            loading = true; failed = false
-            do {
-                guard let asset = player.currentItem?.asset as? AVURLAsset else { throw NoteStoreError.missing }
-                duration = try await asset.load(.duration).seconds
-                peaks = try await NoteWaveform.peaks(asset.url)
-            } catch { if !Task.isCancelled { failed = true } }
-            loading = false
-        }
+        }.onReceive(player.publisher(for: \.timeControlStatus)) { playing = $0 != .paused }
     }
 }

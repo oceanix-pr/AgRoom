@@ -6,18 +6,36 @@ import Testing
 @Suite("Prompt caching and bounded context")
 struct PromptCachingTests {
     private func body(endpoint: String, model: String, policy: PromptCachePolicy? = .automatic,
-                      space: AppSpace? = .work) throws -> [String: Any] {
+                      space: AppSpace? = .work, sessionID: UUID? = nil, enabled: Bool = true,
+                      tools: [ToolDefinition] = []) throws -> [String: Any] {
         let provider = CloudProvider(config: .init(id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
-            name: "Fixture", endpoint: endpoint, model: model), apiKey: "fixture")
+            name: "Fixture", endpoint: endpoint, model: model, promptCachingEnabled: enabled), apiKey: "fixture")
         var config = LLMConfig(modelName: model)
         config.promptCachePolicy = policy
-        return try ProviderRequestContext.$current.withValue(.init(space: space)) {
+        return try ProviderRequestContext.$current.withValue(.init(sessionID: sessionID, space: space)) {
             let request = try provider.buildChatRequest(messages: [.init(role: .system, text: "stable rules"),
                 .init(role: .system, text: "project context"), .init(role: .user, text: "private task")],
-                tools: [], config: config, stream: false)
+                tools: tools, config: config, stream: false)
             let data = try #require(request.httpBody)
             return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         }
+    }
+
+    @Test("Routing keys are stable within a session, opaque across sessions, and controlled by the provider")
+    func routingKeyIsolation() throws {
+        let session = UUID(), endpoint = "https://project.openai.azure.com/openai/v1/chat/completions"
+        func key(_ id: UUID, enabled: Bool = true) throws -> String? {
+            try body(endpoint: endpoint, model: "gpt-4o", sessionID: id, enabled: enabled)["prompt_cache_key"] as? String
+        }
+        let first = try #require(try key(session))
+        #expect(try key(session) == first)
+        #expect(try key(UUID()) != first)
+        #expect(!first.contains(session.uuidString))
+        #expect(try key(session, enabled: false) == nil)
+        let tool = ToolDefinition(name: "clock", description: "Current time", parametersSchemaJSON: #"{"type":"object"}"#)
+        let request = try body(endpoint: "https://api.anthropic.com/v1/messages", model: "claude-sonnet", tools: [tool])
+        let blocks = try #require(request["tools"] as? [[String: Any]])
+        #expect((blocks.last?["cache_control"] as? [String: String])?["type"] == "ephemeral")
     }
 
     @Test("Cache fields follow official endpoint and model capabilities without changing privacy mode")
@@ -36,7 +54,7 @@ struct PromptCachingTests {
         let otherSpace = try body(endpoint: "https://api.openai.com/v1/responses", model: "gpt-5.6", space: .personal)
         #expect(modern["prompt_cache_key"] as? String != otherSpace["prompt_cache_key"] as? String)
         let claude = try body(endpoint: "https://api.anthropic.com/v1/messages", model: "claude-sonnet-4-6")
-        #expect((claude["cache_control"] as? [String: String]) == ["type": "ephemeral"])
+        #expect((claude["system"] as? [[String: Any]])?.last?["cache_control"] as? [String: String] == ["type": "ephemeral"])
         #expect(claude["prompt_cache_options"] == nil)
     }
 
@@ -53,7 +71,7 @@ struct PromptCachingTests {
         }
         #expect(try body(endpoint: "https://api.openai.com/v1/responses", model: "gpt-5.6", space: nil)["prompt_cache_options"] == nil)
         #expect(ModelParameterPreferences().resolved(mode: .coding, capabilities: nil).config.promptCachePolicy == .automatic)
-        #expect(ModelParameterPreferences().resolved(mode: .chat, capabilities: nil).config.promptCachePolicy == .providerDefault)
+        #expect(ModelParameterPreferences().resolved(mode: .chat, capabilities: nil).config.promptCachePolicy == .automatic)
         let old = try JSONDecoder().decode(ModelParameterPreferences.self, from: Data("{}".utf8))
         #expect(old.promptCachePolicy == nil)
     }
@@ -96,5 +114,43 @@ struct PromptCachingTests {
         #expect(breakdown.history == TokenEstimator.estimate("historical input"))
         #expect(breakdown.conversation == TokenEstimator.estimate("current input"))
         #expect(breakdown.total == TokenEstimator.estimate(messages: messages))
+    }
+}
+
+extension PromptCachingTests {
+    @Test("Anthropic cache markers skip empty, signed and redacted content")
+    func eligibleBlocks() throws {
+        let provider = CloudProvider(config: .init(name: "Fixture", endpoint: "https://gateway.invalid/v1/messages", model: "claude-sonnet"), apiKey: "")
+        var config = LLMConfig.default
+        config.promptCachePolicy = .automatic
+        let values = [["type":"text","text":"actual input"],["type":"text","text":"  "],["type":"thinking","thinking":"opaque"],["type":"redacted_thinking","data":"opaque"]]
+        var body: [String: Any] = ["system":"   ", "messages":[["role":"user","content":values]]]
+        provider.applyPromptCaching(to: &body, config: config)
+        let messages = try #require(body["messages"] as? [[String: Any]])
+        let blocks = try #require(messages[0]["content"] as? [[String: Any]])
+        #expect(body["system"] as? String == "   ")
+        #expect(blocks.first?["cache_control"] != nil && blocks.dropFirst().allSatisfy { $0["cache_control"] == nil })
+    }
+
+    @Test("Opted-in Anthropic HTTPS gateways mark only the system, last tool and last user content block")
+    func rollingAnthropicMarker() throws {
+        let endpoint = "https://gateway.invalid/v1/messages"
+        let provider = CloudProvider(config: .init(name: "Fixture", endpoint: endpoint, model: "claude-sonnet", promptCachingEnabled: true), apiKey: "")
+        let tools = [["name": "first"], ["name": "last"]]
+        let first: [String: Any] = ["role": "user", "content": "initial"]
+        let results: [String: Any] = ["role": "user", "content": [
+            ["type": "tool_result", "tool_use_id": "one", "content": "first"],
+            ["type": "tool_result", "tool_use_id": "two", "content": "last"]]]
+        var body: [String: Any] = ["system": "rules", "tools": tools, "messages": [first, results, ["role": "assistant", "content": "next"]]]
+        var config = LLMConfig(); config.promptCachePolicy = .automatic
+        provider.applyPromptCaching(to: &body, config: config)
+        let systems = try #require(body["system"] as? [[String: Any]])
+        let declared = try #require(body["tools"] as? [[String: Any]])
+        let messages = try #require(body["messages"] as? [[String: Any]])
+        let blocks = try #require(messages[1]["content"] as? [[String: Any]])
+        #expect(systems[0]["cache_control"] != nil && declared[1]["cache_control"] != nil && blocks[1]["cache_control"] != nil)
+        #expect(declared[0]["cache_control"] == nil && blocks[0]["cache_control"] == nil && messages[0]["content"] as? String == "initial")
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)
+        #expect(json.components(separatedBy: "\"cache_control\"").count - 1 == 3)
     }
 }

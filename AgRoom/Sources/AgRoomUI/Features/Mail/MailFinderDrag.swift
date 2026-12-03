@@ -9,7 +9,7 @@ import AgRoomCore
     let id = UUID()
     let message: MailMessage
     let space: AppSpace
-    private let hub: Hub
+    private let spaceScope: SpaceScope
     private(set) var raw: MailRawMessage?
     private(set) var review: MailExportReview?
     private(set) var busy = false
@@ -18,15 +18,19 @@ import AgRoomCore
     private var task: Task<Void, Never>?
     private var closed = false
     var filename: String { MailExportDestination.safeName(String(message.subject.prefix(100)).isEmpty ? "mail" : String(message.subject.prefix(100))) + ".eml" }
-    init(message: MailMessage, hub: Hub, space: AppSpace) { self.message = message; self.hub = hub; self.space = space }
+    convenience init(message: MailMessage, hub: Hub, space: AppSpace) {
+        self.init(message: message, spaceScope: hub.scope(for: space), space: space)
+    }
+
+    init(message: MailMessage, spaceScope: SpaceScope, space: AppSpace) { self.message = message; self.spaceScope = spaceScope; self.space = space }
 
     func prepare(download: Bool = false) {
-        guard !closed, !busy, hub.spaceStore.current == space else { return }
+        guard !closed, !busy, spaceScope.isCurrent && spaceScope.space == space else { return }
         let token = UUID(); generation = token; busy = true; error = nil; raw = nil; review = nil
         task = Task {
             defer { if generation == token { busy = false; task = nil } }
             do {
-                guard let mail = hub.makeMailService(for: space), let sync = hub.makeMailSyncService(for: space) else { throw MailExportError.changed }
+                guard let mail = spaceScope.makeMailService(), let sync = spaceScope.makeMailSyncService() else { throw MailExportError.changed }
                 let reference = MailSourceReference(message: message, space: space)
                 _ = try await mail.resolveSourceReference(reference, in: space)
                 let frozen = try await mail.reviewExport(ids: [message.id])
@@ -34,7 +38,7 @@ import AgRoomCore
                       source.message.uid == message.uid else { throw MailExportError.changed }
                 let value = try await sync.rawMessage(messageId: message.id, downloadIfNeeded: download, exportReview: frozen)
                 try await mail.validateExport(frozen)
-                guard generation == token, !closed, !Task.isCancelled, hub.spaceStore.current == space else { return }
+                guard generation == token, !closed, !Task.isCancelled, spaceScope.isCurrent && spaceScope.space == space else { return }
                 raw = value; review = frozen
             } catch {
                 if generation == token, !closed, !Task.isCancelled { self.error = MailErrorText.message(for: error) }
@@ -43,9 +47,9 @@ import AgRoomCore
     }
 
     func write(_ data: Data, review: MailExportReview, to url: URL) async throws {
-        guard !closed, hub.spaceStore.current == space, let mail = hub.makeMailService(for: space) else { throw MailExportError.changed }
+        guard !closed, spaceScope.isCurrent && spaceScope.space == space, let mail = spaceScope.makeMailService() else { throw MailExportError.changed }
         try await mail.validateExport(review)
-        guard !closed, hub.spaceStore.current == space, !Task.isCancelled else { throw CancellationError() }
+        guard !closed, spaceScope.isCurrent && spaceScope.space == space, !Task.isCancelled else { throw CancellationError() }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         // Finder supplies an exact destination. Existing files are never replaced.

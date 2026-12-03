@@ -37,18 +37,18 @@ struct ArtifactFileStamp: Equatable, Sendable {
 /// Preview files are disposable, verified copies; neither paths in model text nor
 /// a version ID from another database can authorize a private file read.
 public struct TaskArtifactStore: Sendable {
-    let queue: DatabaseQueue
+    let queue: any DatabaseWriter
     public let space: AppSpace
     let previewRoot: URL
     private let operationSnapshotLimit: Int
     public static let maximumSnapshotBytes = 64 * 1024 * 1024
     public static let maximumOperationSnapshotBytes = 256 * 1024 * 1024
 
-    public init(databaseQueue: DatabaseQueue, space: AppSpace, previewRoot: URL) {
+    public init(databaseQueue: any DatabaseWriter, space: AppSpace, previewRoot: URL) {
         self.init(databaseQueue: databaseQueue, space: space, previewRoot: previewRoot, operationSnapshotLimit: Self.maximumOperationSnapshotBytes)
     }
 
-    init(databaseQueue: DatabaseQueue, space: AppSpace, previewRoot: URL, operationSnapshotLimit: Int) {
+    init(databaseQueue: any DatabaseWriter, space: AppSpace, previewRoot: URL, operationSnapshotLimit: Int) {
         queue = databaseQueue; self.space = space; self.previewRoot = previewRoot
         self.operationSnapshotLimit = min(Self.maximumOperationSnapshotBytes, max(1, operationSnapshotLimit))
     }
@@ -210,7 +210,7 @@ public struct TaskArtifactStore: Sendable {
         }
         let root = previewRoot
         do { return try await Task.detached {
-            let directory = try AppDirectory(url: root, create: true).child(id.uuidString, create: true)
+            let directory = try SafeDirectoryHandle(url: root, create: true).child(id.uuidString, create: true)
             let name = Self.snapshotName(record.artifact)
             _ = try BackupFileIO.components(name)
             if directory.exists(name) {
@@ -276,7 +276,7 @@ public struct TaskArtifactStore: Sendable {
         let root = root.standardizedFileURL
         guard file.isFileURL, file.standardizedFileURL.path.hasPrefix(root.path + "/") else { throw TaskArtifactError.unsafeFile }
         let relative = String(file.standardizedFileURL.path.dropFirst(root.path.count + 1))
-        let directory = try AppDirectory(url: root, create: false)
+        let directory = try SafeDirectoryHandle(url: root, create: false)
         if let rootIdentity {
             var info = stat()
             guard fstat(directory.fd, &info) == 0, rootIdentity.matches(root),
@@ -291,7 +291,7 @@ public struct TaskArtifactStore: Sendable {
         guard fstat(fd, &before) == 0, before.st_mode & S_IFMT == S_IFREG, before.st_nlink == 1, before.st_size >= 0 else { throw TaskArtifactError.unsafeFile }
         if let expected { guard ArtifactFileStamp(before) == expected else { throw TaskArtifactError.changedFile } }
         guard before.st_size <= maximumSnapshotBytes else { return Frozen(data: nil, size: Int(before.st_size), digest: nil) }
-        let data = try AppDirectory.read(fd: fd, limit: maximumSnapshotBytes)
+        let data = try SafeDirectoryHandle.read(fd: fd, limit: maximumSnapshotBytes)
         guard fstat(fd, &after) == 0, before.st_size == after.st_size, data.count == after.st_size,
               before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
               before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { throw TaskArtifactError.changedFile }
@@ -307,6 +307,12 @@ final class ToolArtifactCapture: @unchecked Sendable {
     let origin: TaskArtifactStore.Origin
     private let lock = NSLock()
     private var values: [TaskArtifact] = []
+    private var _modelImages: [EngineImage] = []
+    /// Ephemeral multimodal output, kept out of persistent artifact metadata and trace text.
+    var modelImages: [EngineImage] {
+        get { lock.withLock { _modelImages } }
+        set { lock.withLock { _modelImages = newValue } }
+    }
     private var _evidence: ToolExecutionEvidence?
     var evidence: ToolExecutionEvidence? {
         get { lock.withLock { _evidence } }
@@ -371,11 +377,11 @@ final class ToolArtifactCapture: @unchecked Sendable {
         let files: [URL], skipped: Int
         do { (files, skipped) = try await Task.detached {
             var files: [URL] = [], skipped = 0, count = 0
-            func walk(_ directory: AppDirectory, at url: URL, depth: Int) throws {
+            func walk(_ directory: SafeDirectoryHandle, at url: URL, depth: Int) throws {
                 guard depth <= 12 else { throw TaskArtifactError.unsafeFile }
                 for name in try directory.names(limit: 4096).sorted() {
                     count += 1
-                    guard count <= 4096 else { throw NativeAppError(.capacity) }
+                    guard count <= 4096 else { throw SafeFileError.capacity }
                     var info = stat()
                     guard fstatat(directory.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw TaskArtifactError.unavailable }
                     let child = url.appendingPathComponent(name)
@@ -384,7 +390,7 @@ final class ToolArtifactCapture: @unchecked Sendable {
                     else { skipped += 1 }
                 }
             }
-            try walk(AppDirectory(url: root, create: false), at: root, depth: 0)
+            try walk(SafeDirectoryHandle(url: root, create: false), at: root, depth: 0)
             return (files, skipped)
         }.value } catch {
             throw ToolExecutionFailure(message: "Files may have been produced, but output discovery could not finish safely. Do not repeat the operation automatically. Output directory: \(root.path)")
@@ -475,11 +481,11 @@ struct ShellArtifactObservation: Sendable {
 
     private static func scan(root: URL, identity: TaskDirectoryIdentity, paths: [String], denied: [URL]) throws -> Scan {
         guard identity.matches(root) else { throw TaskArtifactError.unsafeFile }
-        let directory = try AppDirectory(url: root, create: false)
+        let directory = try SafeDirectoryHandle(url: root, create: false)
         var result = Scan(), visited = Set<String>()
-        func visit(_ parent: AppDirectory, name: String, relative: String, depth: Int) throws {
+        func visit(_ parent: SafeDirectoryHandle, name: String, relative: String, depth: Int) throws {
             guard visited.insert(relative).inserted else { return }
-            guard visited.count <= entryLimit, depth <= depthLimit else { throw NativeAppError(.capacity) }
+            guard visited.count <= entryLimit, depth <= depthLimit else { throw SafeFileError.capacity }
             let url = root.appendingPathComponent(relative)
             if isDenied(url, denied: denied) { result.skipped += 1; return }
             var info = stat()
@@ -493,7 +499,7 @@ struct ShellArtifactObservation: Sendable {
                 result.files[relative] = ArtifactFileStamp(info)
             } else { result.skipped += 1 }
         }
-        func walk(_ directory: AppDirectory, relative: String, depth: Int) throws {
+        func walk(_ directory: SafeDirectoryHandle, relative: String, depth: Int) throws {
             for name in try directory.names(limit: entryLimit).sorted() {
                 try visit(directory, name: name, relative: relative.isEmpty ? name : relative + "/" + name, depth: depth + 1)
             }

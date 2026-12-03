@@ -4,13 +4,13 @@ import GRDB
 /// Durable receipts belong to the same space database as the work that produced them.
 /// JobCenter keeps only a small indicator cache; this table is paged by the task center.
 public struct ProductJobRunStore: Sendable {
-    private let queue: DatabaseQueue
+    private let queue: any DatabaseWriter
     public let space: AppSpace
     var storageIdentity: String { queue.maintenanceKey }
     static let maximumRecordBytes = 2 * 1024 * 1024
     static let hostID = UUID().uuidString
 
-    public init(databaseQueue: DatabaseQueue, space: AppSpace) { queue = databaseQueue; self.space = space }
+    public init(databaseQueue: any DatabaseWriter, space: AppSpace) { queue = databaseQueue; self.space = space }
 
     static func createSchema(_ db: Database) throws {
         try db.create(table: "product_job_runs", ifNotExists: true) { t in

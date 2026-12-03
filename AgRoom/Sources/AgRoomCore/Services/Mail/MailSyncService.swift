@@ -277,6 +277,41 @@ public actor MailSyncService {
         }
     }
 
+    public func importSignature(from source: MailSignatureSource, preview: MailSignaturePreview, range: NSRange) async throws -> MailComposePreset {
+        guard source.database === mail.databaseQueue else { throw MailSignatureImportError.changed }
+        let selected = try MailRichText(text: preview.text, styles: preview.styles).selection(range)
+        guard !selected.text.isEmpty, selected.text.utf8.count <= 32 * 1024 else { throw MailComposePresetError.capacity }
+        return try await withSignatureSession(account: source.account) { client in
+            func status() async throws -> RemoteFolderStatus {
+                try await MailDeadline.call(self.timeoutBudget.folderStatus, label: "signatureIdentity", client: client) {
+                    try await client.folderStatus(path: source.folder.path)
+                }
+            }
+            guard try await status().uidValidity == source.uidValidity else { throw MailSignatureImportError.changed }
+            let body = try await MailDeadline.call(self.timeoutBudget.fetchBody, label: "signatureBody", client: client) {
+                try await client.fetchBody(path: source.folder.path, uid: source.id, maxBytes: min(self.bodyByteLimit, 1024 * 1024))
+            }
+            guard (body.textBody?.utf8.count ?? 0) <= min(self.bodyByteLimit, 1024 * 1024),
+                  (body.htmlBody?.utf8.count ?? 0) <= min(self.bodyByteLimit, 1024 * 1024) else { throw MailExportError.tooLarge }
+            guard try MailSignaturePreview(body: body) == preview else { throw MailSignatureImportError.changed }
+            var files: [MailDraftAttachment] = []
+            for id in Set(selected.styles.compactMap(\.inlineImageID)).sorted() {
+                try Task.checkCancellation()
+                let matches = preview.attachments.filter { $0.contentId?.trimmingCharacters(in: CharacterSet(charactersIn: "<>")) == id }
+                guard matches.count == 1, let part = matches.first, let partID = part.partID,
+                      part.mimeType.lowercased().hasPrefix("image/") else { throw MailSignatureImportError.changed }
+                let data = try await MailDeadline.call(self.timeoutBudget.fetchBody, label: "signatureImage", client: client) {
+                    try await client.fetchAttachment(path: source.folder.path, uid: source.id, partID: partID, maxBytes: 1024 * 1024)
+                }
+                files.append(.init(filename: MailExportDestination.safeName(part.filename), mimeType: part.mimeType, data: data, contentID: id))
+                try MailDraftAttachment.validate(files)
+                guard files.reduce(0, { $0 + $1.data.count }) <= 1024 * 1024 else { throw MailComposePresetError.capacity }
+            }
+            guard try await status().uidValidity == source.uidValidity else { throw MailSignatureImportError.changed }
+            return .init(kind: .signature, name: "Imported", body: selected.text, bodyStyles: selected.styles, attachments: files)
+        }
+    }
+
     private func withSignatureSession<T: Sendable>(account: MailAccount,
         read: @escaping @Sendable (any MailProtocolClient) async throws -> T) async throws -> T {
         try await coordinator.withLease(space: space, accountId: account.id, maintenanceKey: mail.databaseQueue.maintenanceKey) {
@@ -380,7 +415,7 @@ public actor MailSyncService {
         }
     }
 
-    private func performSyncFolder(accountId: UUID, folderId: UUID, historyBatches: Int = 1, rebuild: Bool = false) async throws -> Int {
+    private func performSyncFolder(accountId: UUID, folderId: UUID, historyBatches: Int = 0, rebuild: Bool = false) async throws -> Int {
         let context = try await prepare(accountId: accountId)
         guard let folder = try await mail.folders(accountId: accountId).first(where: { $0.id == folderId }) else {
             throw MailSyncError.folderNotFound
@@ -557,7 +592,7 @@ public actor MailSyncService {
             if let cached = attachment.localPath {
                 let url = URL(fileURLWithPath: cached).standardizedFileURL
                 if insideBoundary(url),
-                   let parent = try? AppDirectory(url: url.deletingLastPathComponent(), create: false),
+                   let parent = try? SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: false),
                    (try? parent.checkRegular(url.lastPathComponent, missingOK: false, limit: maxBytes)) != nil {
                     return url
                 }
@@ -641,7 +676,7 @@ public actor MailSyncService {
         let resolved = attachmentDirectory.standardizedFileURL.resolvingSymlinksInPath().path
         let boundary = attachmentBoundary.path
         guard resolved == boundary || resolved.hasPrefix(boundary + "/") else { throw MailAttachmentError.corrupt }
-        let root = try AppDirectory(url: attachmentDirectory, create: true)
+        let root = try SafeDirectoryHandle(url: attachmentDirectory, create: true)
         let child = try root.child(attachment.id.uuidString, create: true)
         let filename = Self.attachmentFilename(attachment)
         try child.checkRegular(filename, limit: MailDraftAttachment.maximumFileBytes)
@@ -1336,8 +1371,7 @@ public actor MailSyncService {
             throw MailSyncError.folderNotFound
         }
 
-        let stored = try await mail.saveLocalMessage(
-            MailMessage(
+        let message = MailMessage(
                 accountId: draft.accountId,
                 folderId: sent.id,
                 uid: 0,
@@ -1355,17 +1389,14 @@ public actor MailSyncService {
                 snippet: Self.snippet(outgoing.bodyText),
                 bodyState: .ready
             )
-        )
-        try await mail.saveBody(
-            MailBody(messageId: stored.id, textBody: outgoing.bodyText, htmlBody: outgoing.htmlBody)
-        )
         guard let serialized = outgoing.serializedData else { throw MailAttachmentError.corrupt }
-        try await mail.saveRawMessage(id: stored.id, raw: .init(data: serialized, kind: .generated), expected: stored)
-        try await mail.saveAttachments(outgoing.attachments.enumerated().map { index, attachment in
-            MailAttachment(messageId: stored.id, filename: attachment.filename, mimeType: attachment.mimeType,
-                           sizeBytes: attachment.data.count, partID: "local:\(index)")
-        })
-        return stored
+        let wireAttachments = outgoing.attachments.filter { $0.contentID != nil } + outgoing.attachments.filter { $0.contentID == nil }
+        let attachments = wireAttachments.enumerated().map { index, attachment in
+            MailAttachment(messageId: message.id, filename: attachment.filename, mimeType: attachment.mimeType,
+                           sizeBytes: attachment.data.count, contentId: attachment.contentID, isInline: attachment.contentID != nil, partID: "local:\(index)")
+        }
+        return try await mail.saveLocalSentCopy(message: message, body: MailBody(messageId: message.id, textBody: outgoing.bodyText, htmlBody: outgoing.htmlBody),
+            raw: .init(data: serialized, kind: .generated), attachments: attachments)
     }
 
     /// 本地生成 Message-ID（落副本与投递凭证共用，便于用户到服务器核对）。
@@ -1384,7 +1415,7 @@ public actor MailSyncService {
     ///
     /// 返回本次拉取的条数。取消发生在批间：已写入的批次保留（游标＝该批最大 UID），
     /// 下次同步从游标续传，不会重复也不会丢。
-    private func sync(folder: MailFolder, client: MailProtocolClient, historyBatches: Int = 1) async throws -> Int {
+    private func sync(folder: MailFolder, client: MailProtocolClient, historyBatches: Int = 0) async throws -> Int {
         try await mail.requireFolderLocation(folder)
         let status = try await withDeadline(
             timeoutBudget.folderStatus,
@@ -1402,11 +1433,31 @@ public actor MailSyncService {
             try await mail.clearCoverage(folderID: folder.id, expectedFolder: folder)
         }
 
+        let coverage = try await mail.coverage(folderID: folder.id)
+        let sameIdentity = status.uidValidity != nil && status.uidValidity == folder.uidValidity
+        // checkedAt is the last exhaustive UID reconciliation, not the last STATUS poll.
+        let recentFullCheck = coverage.checkedAt.map { Date().timeIntervalSince($0) < 6 * 3600 } ?? false
+        let fullyKnown = sameIdentity && recentFullCheck && coverage.isComplete && coverage.remoteCount == coverage.cachedCount
+        let sameCursor = status.uidNext != nil && status.uidNext == folder.uidNext
+        if fullyKnown, historyBatches == 0, sameCursor, coverage.cachedCount == status.messageCount,
+           folder.unreadCount == status.unreadCount, try await mail.pendingFlags(folderID: folder.id).isEmpty {
+            try await mail.updateFolderSync(folderId: folder.id, uidValidity: status.uidValidity, uidNext: status.uidNext,
+                unread: status.unreadCount, total: status.messageCount, expectedFolder: folder)
+            return 0
+        }
         let previouslyCached = try await mail.cachedServerUIDs(folderID: folder.id)
-        let remoteUIDs = try await withDeadline(timeoutBudget.fetchSummaries, label: "allUIDs", client: client) {
-            try await client.allUIDs(path: folder.path)
-        }.filter { $0 > 0 && $0 < MailService.localUIDFloor }.sorted()
-        let remoteSet = Set(remoteUIDs)
+        // Equal UID and count proves membership unchanged. When both grow by
+        // exactly the same amount, every newly assigned UID must still exist.
+        let growth = Int64(status.uidNext ?? 0) - Int64(folder.uidNext ?? 0)
+        let membershipKnown = fullyKnown && historyBatches == 0 && folder.uidNext != nil && status.uidNext != nil &&
+            growth >= 0 && growth == Int64(status.messageCount) - Int64(previouslyCached.count)
+        var remoteUIDs: [UInt32] = []
+        if !membershipKnown {
+            remoteUIDs = try await withDeadline(timeoutBudget.fetchSummaries, label: "allUIDs", client: client) {
+                try await client.allUIDs(path: folder.path)
+            }.filter { $0 > 0 && $0 < MailService.localUIDFloor }.sorted()
+        }
+        var remoteSet = membershipKnown ? previouslyCached : Set(remoteUIDs)
 
         // 游标按 **UID 窗口上界** 推进，而不是按「本批返回条数」判定结束。
         //
@@ -1462,6 +1513,7 @@ public actor MailSyncService {
                         Self.message(from: $0, accountId: folder.accountId, folderId: folder.id)
                     }, expectedFolder: folder
                 )
+                if membershipKnown { remoteSet.formUnion(batch.map(\.uid)) }
                 fetched += batch.count
             }
 
@@ -1482,9 +1534,17 @@ public actor MailSyncService {
             }
         }
 
+        var fullInventory = !membershipKnown
+        if membershipKnown && remoteSet.count != status.messageCount {
+            remoteUIDs = try await withDeadline(timeoutBudget.fetchSummaries, label: "allUIDs", client: client) {
+                try await client.allUIDs(path: folder.path)
+            }.filter { $0 > 0 && $0 < MailService.localUIDFloor }.sorted()
+            remoteSet = Set(remoteUIDs)
+            fullInventory = true
+        }
         // Backfill by actual UIDs, not numeric windows: sparse UID spaces must not
         // require thousands of empty requests to reach older messages.
-        if !isFirstSync || historyBatches > 1 {
+        if fullInventory && (!isFirstSync || historyBatches > 1) {
             let cached = try await mail.cachedServerUIDs(folderID: folder.id)
             let missing = remoteUIDs.filter { !cached.contains($0) }.suffix(batchSize * min(max(historyBatches, 1), 4))
             for start in stride(from: 0, to: missing.count, by: batchSize) {
@@ -1521,7 +1581,7 @@ public actor MailSyncService {
         let starred = try await withDeadline(timeoutBudget.fetchSummaries, label: "starred", client: client) {
             try await client.searchUIDs(path: folder.path, flag: .flagged)
         }
-        try await mail.reconcile(folderID: folder.id, previouslyCached: previouslyCached, remote: remoteSet, seen: Set(seen), starred: Set(starred), expectedFolder: folder)
+        try await mail.reconcile(folderID: folder.id, previouslyCached: previouslyCached, remote: remoteSet, seen: Set(seen), starred: Set(starred), expectedFolder: folder, fullInventory: fullInventory)
 
         try await mail.updateFolderSync(
             folderId: folder.id,

@@ -145,7 +145,7 @@ actor NativeAppScriptReviewStore {
 
     func identity(definition: NativeAppDefinition, environment: String) async throws -> NativeAppScriptReviewIdentity {
         try await nativeAppStorageOperation {
-            try await NativeAppDisk.shared.scriptReviewIdentity(workspace, definition: definition, environment: environment)
+            try await workspace.disk.scriptReviewIdentity(workspace, definition: definition, environment: environment)
         }
     }
 
@@ -155,7 +155,7 @@ actor NativeAppScriptReviewStore {
 
     func receipt(_ identity: NativeAppScriptReviewIdentity) async throws -> NativeAppScriptReviewReceipt? {
         let data = try await nativeAppStorageOperation {
-            try await NativeAppDisk.shared.scriptReviewReceipt(workspace)
+            try await workspace.disk.scriptReviewReceipt(workspace)
         }
         guard let data, let receipt = try? JSONDecoder().decode(NativeAppScriptReviewReceipt.self, from: data),
               try receipt.verifies(identity, key: signingKey()) else { return nil }
@@ -170,14 +170,14 @@ actor NativeAppScriptReviewStore {
         let receipt = try NativeAppScriptReviewReceipt(identity: identity, key: signingKey(), source: source)
         let data = try JSONEncoder().encode(receipt)
         try await nativeAppStorageOperation {
-            try await NativeAppDisk.shared.saveScriptReviewReceipt(workspace, definition: definition, identity: identity, data: data, expectedRevision: expectedRevision)
+            try await workspace.disk.saveScriptReviewReceipt(workspace, definition: definition, identity: identity, data: data, expectedRevision: expectedRevision)
         }
         return receipt
     }
 
     func revision() async throws -> String {
         try await nativeAppStorageOperation {
-            try await NativeAppDisk.shared.scriptReviewRevision(workspace)
+            try await workspace.disk.scriptReviewRevision(workspace)
         }
     }
 

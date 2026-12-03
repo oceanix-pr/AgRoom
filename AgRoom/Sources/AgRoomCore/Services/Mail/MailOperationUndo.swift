@@ -25,7 +25,7 @@ actor MailOperationUndoClaims {
 public struct MailOperationUndoReceipt: Sendable, Identifiable {
     public let id = UUID()
     public var count: Int { entries.count }
-    let originQueue: DatabaseQueue
+    let originQueue: any DatabaseWriter
     let entries: [MailOperationUndoEntry]
     let claims = MailOperationUndoClaims()
 }

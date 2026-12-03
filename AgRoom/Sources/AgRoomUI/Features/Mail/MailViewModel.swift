@@ -11,8 +11,8 @@ import AgRoomCore
 @MainActor
 @Observable
 final class MailViewModel {
-    private let hub: Hub
-    /// 本模型所属空间：在 init 时固定，之后**不再**读 `hub.spaceStore.current`。
+    private let spaceScope: SpaceScope
+    /// 本模型所属空间：在 init 时固定，之后**不再**读 `spaceScope.selectedSpace`。
     ///
     /// 空间切换后仍会有旧空间的异步任务在途（正文拉取、同步）。若这些任务跨 `await`
     /// 再用「当前空间」重建服务，迟到回调就会读写另一个空间的数据。把 space 固定在
@@ -88,6 +88,7 @@ final class MailViewModel {
     /// 快速切换邮件时先发的慢请求可能后返回，若不核对就会把 A 的正文写到 B 的标题下
     /// （内容错配，可能涉及隐私）。
     private var bodyRequestToken = 0
+    private var suspendedBodyID: UUID?
     /// 列表/文件夹刷新的世代号：级联刷新的旧结果不得覆盖新选择。
     private var refreshGeneration = 0
     /// 正文加载任务：再次选择前取消上一个，避免无谓等待与竞态窗口。
@@ -108,12 +109,17 @@ final class MailViewModel {
     /// 列表每页条数（与 `MailService` 默认页大小一致）。
     private static let messagePageSize = 200
 
-    init(hub: Hub, space: AppSpace) {
-        attachmentQueue = MailAttachmentQueue(hub: hub, space: space)
-        autoSync = MailAutoSyncController(hub: hub, space: space)
-        self.hub = hub
+    convenience init(hub: Hub, space: AppSpace) {
+        self.init(spaceScope: hub.scope(for: space))
+    }
+
+    init(spaceScope: SpaceScope) {
+        let space = spaceScope.space
+        attachmentQueue = MailAttachmentQueue(spaceScope: spaceScope, space: space)
+        autoSync = MailAutoSyncController(spaceScope: spaceScope, space: space)
+        self.spaceScope = spaceScope
         self.space = space
-        self.makeSyncService = { hub.makeMailSyncService(for: space) }
+        self.makeSyncService = { spaceScope.makeMailSyncService() }
     }
 
     var sourceSpace: AppSpace { space }
@@ -121,7 +127,7 @@ final class MailViewModel {
     func exportIDs(folderID: UUID, includingDescendants: Bool = false) async -> [UUID]? {
         let navigation = sourceNavigationID
         do {
-            guard let mail = hub.makeMailService(for: space) else { return nil }
+            guard let mail = spaceScope.makeMailService() else { return nil }
             let ids = try await mail.messageIDs(folderId: folderID, includingDescendants: includingDescendants)
             guard navigation == sourceNavigationID, !Task.isCancelled else { return nil }
             if ids.isEmpty { errorText = L.string("mail.export.empty"); return nil }
@@ -133,7 +139,7 @@ final class MailViewModel {
         let navigation = sourceNavigationID, filter = listFilter
         guard let location = queryLocation else { return nil }
         do {
-            guard let mail = hub.makeMailService(for: space) else { return nil }
+            guard let mail = spaceScope.makeMailService() else { return nil }
             let ids = try await mail.messageIDs(in: location, matching: filter)
             guard navigation == sourceNavigationID, filter == listFilter, location == queryLocation, !Task.isCancelled else { return nil }
             if ids.isEmpty { errorText = L.string("mail.export.empty"); return nil }
@@ -152,6 +158,10 @@ final class MailViewModel {
         autoSync.stop()
         batchTask?.cancel()
         batchOperationID = nil; batchTask = nil; operationUndoReview = nil; isPerformingBatch = false
+        if body != nil || isLoadingBody { suspendedBodyID = selectedMessageId }
+        conversationMessages = []
+        attachments = []
+        body = nil
         conversationTask?.cancel(); conversationGeneration = UUID(); isLoadingConversation = false
         syncTask?.cancel()
         syncTask = nil
@@ -231,7 +241,7 @@ final class MailViewModel {
         conversationTask = Task {
             defer { if conversationGeneration == token { isLoadingConversation = false; conversationTask = nil } }
             do {
-                guard let mail = hub.makeMailService(for: space) else { throw MailSearchError.unavailable }
+                guard let mail = spaceScope.makeMailService() else { throw MailSearchError.unavailable }
                 let page = try await mail.conversationMessages(accountID: anchor.accountId, anchorID: anchor.id, limit: limit + 1)
                 guard let latest = try await mail.message(id: anchor.id), latest.accountId == anchor.accountId else { throw MailSearchError.unavailable }
                 guard conversationGeneration == token, selectedMessageId == anchor.id, !Task.isCancelled else { return }
@@ -254,7 +264,7 @@ final class MailViewModel {
         conversationTask = Task {
             defer { if conversationGeneration == token { isLoadingConversation = false; conversationTask = nil } }
             do {
-                guard let mail = hub.makeMailService(for: space) else { throw MailSearchError.unavailable }
+                guard let mail = spaceScope.makeMailService() else { throw MailSearchError.unavailable }
                 let page = try await mail.conversationMessages(accountID: anchor.accountId, anchorID: anchor.id, after: cursor, limit: 51)
                 guard conversationGeneration == token, selectedMessageId == anchor.id, !Task.isCancelled else { return }
                 conversationHasMore = page.count > 50
@@ -298,7 +308,7 @@ final class MailViewModel {
     func setHidden(_ hidden: Bool, folderID: UUID) async {
         let navigation = sourceNavigationID
         do {
-            guard let mail = hub.makeMailService(for: space) else { throw MailSyncError.folderNotFound }
+            guard let mail = spaceScope.makeMailService() else { throw MailSyncError.folderNotFound }
             try await mail.setFolderHidden(hidden, folderID: folderID)
             let preferences = try await mail.folderPreferences()
             guard navigation == sourceNavigationID, !Task.isCancelled else { return }
@@ -321,7 +331,7 @@ final class MailViewModel {
     }
 
     func reloadSavedSearches() async {
-        do { savedSearches = try await hub.makeMailService(for: space)?.savedSearches() ?? [] }
+        do { savedSearches = try await spaceScope.makeMailService()?.savedSearches() ?? [] }
         catch { report(error) }
     }
 
@@ -340,7 +350,7 @@ final class MailViewModel {
             }
         }
         do {
-            guard let location, let mail = hub.makeMailService(for: space) else { throw MailSearchError.unavailable }
+            guard let location, let mail = spaceScope.makeMailService() else { throw MailSearchError.unavailable }
             let criteria = updateConditions ? filter : (previous?.filter ?? filter)
             try await mail.saveSearch(.init(id: previous?.id ?? UUID(), name: name, filter: criteria, location: location), replacing: previous)
             await reloadSavedSearches(); return true
@@ -350,14 +360,14 @@ final class MailViewModel {
     func clearSearchSaveError() { searchSaveError = nil }
 
     func deleteSearch(_ saved: MailSavedSearch) async {
-        do { try await hub.makeMailService(for: space)?.deleteSearch(id: saved.id); await reloadSavedSearches() }
+        do { try await spaceScope.makeMailService()?.deleteSearch(id: saved.id); await reloadSavedSearches() }
         catch { report(error) }
     }
 
     func applySearch(_ saved: MailSavedSearch) async -> Bool {
         let ticket = UUID(); sourceNavigationID = ticket
         do {
-            guard let mail = hub.makeMailService(for: space) else { throw MailSearchError.unavailable }
+            guard let mail = spaceScope.makeMailService() else { throw MailSearchError.unavailable }
             let context = try await mail.searchContext(for: saved.location)
             let batch: MailImportBatchContext?
             if case .importBatch(let archiveID, let batchID) = saved.location { batch = try await mail.importBatchContext(batchID: batchID, archiveID: archiveID) } else { batch = nil }
@@ -456,7 +466,7 @@ final class MailViewModel {
 
     func setFavorite(_ favorite: Bool, folderID: UUID) async {
         do {
-            guard let mail = hub.makeMailService(for: space) else { throw MailSyncError.folderNotFound }
+            guard let mail = spaceScope.makeMailService() else { throw MailSyncError.folderNotFound }
             try await mail.setFolderFavorite(favorite, folderID: folderID)
             folderPreferences = try await mail.folderPreferences()
         } catch { report(error) }
@@ -464,7 +474,7 @@ final class MailViewModel {
 
     private func rememberMoveDestination(_ folderID: UUID) async {
         do {
-            guard let mail = hub.makeMailService(for: space) else { throw MailSyncError.folderNotFound }
+            guard let mail = spaceScope.makeMailService() else { throw MailSyncError.folderNotFound }
             try await mail.recordMoveDestination(folderID)
             folderPreferences = try await mail.folderPreferences()
         } catch {
@@ -534,13 +544,19 @@ final class MailViewModel {
             presentationLoaded = true
             let revision = presentationRevision
             do {
-                if let stored = try await hub.makeProductPreferencesService(for: space)?.load(MailListPresentation.self, key: "mail.list.presentation") {
+                if let stored = try await spaceScope.makeProductPreferencesService()?.load(MailListPresentation.self, key: "mail.list.presentation") {
                     try stored.validate()
                     if presentationRevision == revision { listPresentation = stored }
                 }
             } catch { report(error) }
         }
         if hasLoaded {
+            if let id = suspendedBodyID {
+                suspendedBodyID = nil
+                if id == selectedMessageId, body == nil, spaceScope.isCurrent && spaceScope.space == space {
+                    await loadBody(messageId: id, token: bodyRequestToken)
+                }
+            }
             if let id = selectedMessageId, body != nil, inlineImages == nil { inlineImages = makeInlineImages(messageID: id) }
             return
         }
@@ -559,7 +575,7 @@ final class MailViewModel {
                 refreshGeneration += 1; messagePageCursor = nil; hasMoreMessages = false
                 messagePageLimit = Self.messagePageSize
             }
-            guard let preferences = hub.makeProductPreferencesService(for: space) else { throw MailSearchError.unavailable }
+            guard let preferences = spaceScope.makeProductPreferencesService() else { throw MailSearchError.unavailable }
             try await preferences.save(value, key: "mail.list.presentation")
             guard presentationRevision == token else { return }
             if previous.order != value.order { await reloadMessages() }
@@ -571,7 +587,7 @@ final class MailViewModel {
     }
 
     func reloadAccounts() async {
-        guard let accountService = hub.makeMailAccountService(for: space) else { return }
+        guard let accountService = spaceScope.makeMailAccountService() else { return }
         let generation = refreshGeneration
         do {
             let loaded = try await accountService.getAll()
@@ -654,7 +670,7 @@ final class MailViewModel {
     }
 
     func markOpened(_ message: MailMessage) async {
-        guard !message.isRead, let mail = hub.makeMailService(for: space) else { return }
+        guard !message.isRead, let mail = spaceScope.makeMailService() else { return }
         let generation = readGeneration
         do {
             guard try await mail.markOpened(message), generation == readGeneration, !Task.isCancelled else { return }
@@ -703,7 +719,7 @@ final class MailViewModel {
 
     @discardableResult
     func performBatch(ids: Set<UUID>, action: MailBatchAction, moveReview: MailMoveReview? = nil) -> Bool {
-        guard !isPerformingBatch, !ids.isEmpty, let service = hub.makeMailSyncService(for: space) else { return false }
+        guard !isPerformingBatch, !ids.isEmpty, let service = spaceScope.makeMailSyncService() else { return false }
         let operation = UUID()
         batchOperationID = operation; isPerformingBatch = true
         batchAction = action; batchResult = nil; operationUndoReview = nil; batchProgress = (0, ids.count)
@@ -738,7 +754,7 @@ final class MailViewModel {
 
     func prepareOperationUndo() {
         guard !isPerformingBatch, let receipt = batchResult?.undoReceipt,
-              let mail = hub.makeMailService(for: space) else { return }
+              let mail = spaceScope.makeMailService() else { return }
         let operation = UUID(); batchOperationID = operation
         isPerformingBatch = true; batchProgress = (0, receipt.count)
         batchTask = Task { [weak self] in
@@ -756,7 +772,7 @@ final class MailViewModel {
 
     func confirmOperationUndo(_ review: MailOperationUndoReview) {
         guard !isPerformingBatch, batchResult?.undoReceipt?.id == review.receiptID,
-              let service = hub.makeMailSyncService(for: space) else { return }
+              let service = spaceScope.makeMailSyncService() else { return }
         operationUndoReview = nil
         let operation = UUID(); batchOperationID = operation
         isPerformingBatch = true; batchProgress = (0, review.count); batchAction = nil
@@ -774,7 +790,7 @@ final class MailViewModel {
 
     func revealBatchSuccess() async {
         guard !isPerformingBatch, let id = batchResult?.succeeded.first else { return }
-        _ = await openSearchSource(id, isCurrent: { self.hub.spaceStore.current == self.space })
+        _ = await openSearchSource(id, isCurrent: { self.spaceScope.selectedSpace == self.space })
     }
     func showMissingFolderError() { errorText = L.string("mail.folder.missingTarget") }
 
@@ -784,7 +800,7 @@ final class MailViewModel {
     }
 
     func markFolderRead(_ folderID: UUID) async {
-        guard !isPerformingBatch, let mail = hub.makeMailService(for: space) else { return }
+        guard !isPerformingBatch, let mail = spaceScope.makeMailService() else { return }
         let navigation = sourceNavigationID
         do {
             let ids = try await mail.messageIDs(folderId: folderID, matching: .init(unreadOnly: true))
@@ -795,7 +811,7 @@ final class MailViewModel {
 
     func syncFolder(_ folderID: UUID) {
         guard !isSyncing, let folder = folders.first(where: { $0.id == folderID }),
-              let service = hub.makeMailSyncService(for: space) else { return }
+              let service = spaceScope.makeMailSyncService() else { return }
         runSyncOperation { _ = try await service.syncFolder(accountId: folder.accountId, folderId: folderID) }
     }
 
@@ -819,7 +835,7 @@ final class MailViewModel {
         refreshGeneration += 1
         let generation = refreshGeneration
         do {
-            guard let mail = hub.makeMailService(for: space), let owners = hub.makeMailAccountService(for: space) else { throw MailImportError.changed }
+            guard let mail = spaceScope.makeMailService(), let owners = spaceScope.makeMailAccountService() else { throw MailImportError.changed }
             let context = try await mail.importBatchContext(batchID: batchID, archiveID: archiveID)
             let loadedAccounts = try await owners.getAll(), loadedFolders = try await mail.allFolders()
             let preferences = try await mail.folderPreferences(), searches = try await mail.savedSearches()
@@ -852,8 +868,8 @@ final class MailViewModel {
         let generation = refreshGeneration
         hasLoaded = true
         do {
-            guard let mail = hub.makeMailService(for: space),
-                  let accountService = hub.makeMailAccountService(for: space) else { throw SpaceSearchError.unavailable }
+            guard let mail = spaceScope.makeMailService(),
+                  let accountService = spaceScope.makeMailAccountService() else { throw SpaceSearchError.unavailable }
             let target: MailMessage
             if let reference {
                 guard reference.messageID == id else { throw MailSourceReferenceError.invalid }
@@ -889,7 +905,7 @@ final class MailViewModel {
     func reloadFolders() async {
         refreshGeneration += 1
         let generation = refreshGeneration
-        guard let mail = hub.makeMailService(for: space), let accountId = selectedAccountId else {
+        guard let mail = spaceScope.makeMailService(), let accountId = selectedAccountId else {
             folders = []
             folderPreferences = []
             messages = []
@@ -919,7 +935,7 @@ final class MailViewModel {
     func reloadMessages() async {
         refreshGeneration += 1
         let generation = refreshGeneration
-        guard let mail = hub.makeMailService(for: space), let location = queryLocation else {
+        guard let mail = spaceScope.makeMailService(), let location = queryLocation else {
             messages = []
             coverage = nil
             hasMoreMessages = false
@@ -976,7 +992,7 @@ final class MailViewModel {
         // 与首屏用同一世代：翻页途中切了文件夹，旧页不得追加到新列表
         let generation = refreshGeneration
         guard hasMoreMessages, !isLoadingMore,
-              let mail = hub.makeMailService(for: space),
+              let mail = spaceScope.makeMailService(),
               let location = queryLocation,
               let cursor = messagePageCursor else { return }
         isLoadingMore = true
@@ -1008,7 +1024,7 @@ final class MailViewModel {
 
     /// 刷新已投递但未归档的草稿（进入邮箱页与发送失败后调用）。
     func reloadDeliveredDrafts() async {
-        guard let mail = hub.makeMailService(for: space), let accountId = selectedAccountId else {
+        guard let mail = spaceScope.makeMailService(), let accountId = selectedAccountId else {
             deliveredDrafts = []
             return
         }
@@ -1017,7 +1033,7 @@ final class MailViewModel {
 
     /// 丢弃一封已投递草稿的本地残留（投递凭证只用于提示，确认后即可清理）。
     func discardDeliveredDraft(id: UUID) async {
-        guard let mail = hub.makeMailService(for: space) else { return }
+        guard let mail = spaceScope.makeMailService() else { return }
         do {
             try await mail.deleteDraft(id: id)
             await reloadDeliveredDrafts()
@@ -1074,7 +1090,7 @@ final class MailViewModel {
 
     private func startCoverageAction(rebuild: Bool) {
         guard syncTask == nil, !isSyncing, let accountID = selectedAccountId, let folderID = selectedFolderId,
-              let service = hub.makeMailSyncService(for: space) else { return }
+              let service = spaceScope.makeMailSyncService() else { return }
         let operation = UUID()
         syncOperationID = operation
         isSyncing = true
@@ -1095,7 +1111,7 @@ final class MailViewModel {
     }
 
     private func syncCurrentAccount(operation: UUID) async {
-        guard let syncService = hub.makeMailSyncService(for: space), let accountId = selectedAccountId else { return }
+        guard let syncService = spaceScope.makeMailSyncService(), let accountId = selectedAccountId else { return }
         isSyncing = true
         syncProgress = (0, 0)
         defer {
@@ -1140,7 +1156,7 @@ final class MailViewModel {
     /// 结果写回前必须核对「令牌未过期且当前选中的仍是本次请求的邮件」，否则慢请求
     /// 会把 A 的正文写到 B 的标题下（内容错配）。
     func loadBody(messageId: UUID, token: Int) async {
-        guard let mail = hub.makeMailService(for: space) else { return }
+        guard let mail = spaceScope.makeMailService() else { return }
         let cached = try? await mail.message(id: messageId)
         guard token == bodyRequestToken, selectedMessageId == messageId else { return }
         if cached?.bodyState == .ready {
@@ -1177,7 +1193,7 @@ final class MailViewModel {
     }
 
     private func makeInlineImages(messageID: UUID) -> MailInlineImageSource {
-        let source = MailInlineImageSource(hub: hub, space: space, messageID: messageID)
+        let source = MailInlineImageSource(spaceScope: spaceScope, space: space, messageID: messageID)
         let sourceID = source.id
         source.onAttachmentsRefreshed = { [weak self] parts in
             guard let self, self.selectedMessageId == messageID, self.inlineImages?.id == sourceID else { return }
@@ -1187,7 +1203,7 @@ final class MailViewModel {
     }
 
     func retryBody() async {
-        guard let id = selectedMessageId, let service = hub.makeMailService(for: space) else { return }
+        guard let id = selectedMessageId, let service = spaceScope.makeMailService() else { return }
         try? await service.setBodyState(messageId: id, state: .failed)
         bodyRequestToken += 1
         await loadBody(messageId: id, token: bodyRequestToken)
@@ -1198,14 +1214,14 @@ final class MailViewModel {
         let url = await attachmentQueue.request(attachment, source: expected)
         guard !Task.isCancelled else { return nil }
         if url != nil, selectedMessageId == attachment.messageId {
-            do { attachments = try await hub.makeMailService(for: space)?.attachments(messageId: attachment.messageId) ?? [] }
+            do { attachments = try await spaceScope.makeMailService()?.attachments(messageId: attachment.messageId) ?? [] }
             catch { report(error) }
         }
         return url
     }
 
     func reloadEditableDrafts() async {
-        guard let accountID = selectedAccountId, let service = hub.makeMailService(for: space) else { editableDrafts = []; lockedDrafts = []; return }
+        guard let accountID = selectedAccountId, let service = spaceScope.makeMailService() else { editableDrafts = []; lockedDrafts = []; return }
         do {
             let drafts = try await service.drafts(accountId: accountID)
             guard accountID == selectedAccountId else { return }
@@ -1297,7 +1313,7 @@ final class MailViewModel {
 
     /// 删除邮件：远端删除成功后才删本地（失败保留，可重试）。
     func deleteMessage(_ message: MailMessage) async {
-        guard let syncService = hub.makeMailSyncService(for: space) else { return }
+        guard let syncService = spaceScope.makeMailSyncService() else { return }
         do {
             try await syncService.deleteMessage(messageId: message.id)
             deselectIfCurrent(message.id)
@@ -1320,7 +1336,7 @@ final class MailViewModel {
     // MARK: - Account Management
 
     func saveAccount(_ account: MailAccount, password: String?) async -> Bool {
-        guard let accountService = hub.makeMailAccountService(for: space) else { return false }
+        guard let accountService = spaceScope.makeMailAccountService() else { return false }
         do {
             try await accountService.save(account, password: password)
             selectedAccountId = account.id
@@ -1333,7 +1349,7 @@ final class MailViewModel {
     }
 
     func deleteAccount(_ id: UUID) async {
-        guard let accountService = hub.makeMailAccountService(for: space) else { return }
+        guard let accountService = spaceScope.makeMailAccountService() else { return }
         do {
             try await accountService.delete(id: id)
             await reloadAccounts()
@@ -1344,7 +1360,7 @@ final class MailViewModel {
 
     /// 连接测试：IMAP 登录 + SMTP 连通性（供账号配置 Sheet 使用）。
     func testConnection(account: MailAccount, password: String) async -> Result<MailConnectionProbe, Error> {
-        guard let accountService = hub.makeMailAccountService(for: space) else {
+        guard let accountService = spaceScope.makeMailAccountService() else {
             return .failure(MailSyncError.accountNotFound)
         }
         // 编辑账号时密码框留空表示「沿用已保存的密码」，此处同样回落到 Keychain，

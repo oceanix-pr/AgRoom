@@ -47,18 +47,19 @@ final class FirstTaskSetupModel {
     private var mailLoadID = UUID()
     private var visible = false
 
-    init(hub: Hub, space: AppSpace) {
+    init(scope: SpaceScope) {
+        let space = scope.space
         self.space = space
-        preferences = hub.makeProductPreferencesService(for: space)
-        fetchProviders = { try await hub.providerService?.getAll() ?? [] }
+        preferences = scope.makeProductPreferencesService()
+        fetchProviders = { try await scope.providerService?.getAll() ?? [] }
         probe = { config in
-            guard let service = hub.providerService else { return .failure(SpaceServiceError.encodingFailed) }
+            guard let service = scope.providerService else { return .failure(SpaceServiceError.encodingFailed) }
             return await service.testConnection(config: config, apiKey: KeychainService.loadAPIKey(for: config.id) ?? "",
-                usageRecorder: hub.makeUsageRecorder(for: space, source: "connection-test"))
+                usageRecorder: scope.makeUsageRecorder(source: "connection-test"))
         }
-        isCurrentSpace = { hub.spaceStore.current == space }
+        isCurrentSpace = { scope.isCurrent }
         fetchMailSources = {
-            guard let service = hub.makeMailService(for: space) else { throw SpaceServiceError.encodingFailed }
+            guard let service = scope.makeMailService() else { throw SpaceServiceError.encodingFailed }
             return try await service.localSourceSummary()
         }
     }

@@ -1,3 +1,4 @@
+import Synchronization
 import SwiftUI
 import Observation
 import AgRoomCore
@@ -111,6 +112,28 @@ public enum L {
         var result = isVerdict ? String(message.dropFirst(prefix.count)) : message
         if result == DispatcherTeamVerifier.fileVersionIssue { result = string("team.verification.fileVersion") }
         if result == DispatcherTeamVerifier.hostFailureSummary { result = string("team.verification.hostCheck") }
+        let messages = [
+            "Structured acceptance checks failed.": "team.checks.failed",
+            "Skipped because this workflow branch was not selected.": "team.branch.skipped",
+            "The branch decision artifact could not be evaluated.": "team.branch.invalid",
+            "Only the coordinator may skip a workflow branch.": "team.branch.worker_skip",
+            "Automatic revision could not be prepared.": "team.auto.prepare_failed",
+            "Automatic revision did not complete.": "team.auto.incomplete",
+            "Automatic revision exceeded the task deadline or was cancelled.": "team.auto.deadline"
+        ]
+        if let key = messages[result] { result = string(key) }
+        if result.hasPrefix("Automatic revision "), let round = Int(result.dropFirst("Automatic revision ".count)) {
+            result = format("team.auto.round", round)
+        }
+        let parts = result.components(separatedBy: " ")
+        if parts.count == 6, parts[0] == "Check", parts[3...5].joined(separator: " ") == "did not pass.",
+           let number = Int(parts[1]), parts[2].hasPrefix("("), parts[2].hasSuffix(")") {
+            let kind = String(parts[2].dropFirst().dropLast())
+            if TeamAcceptanceCheck.Kind(rawValue: kind) != nil { result = format("team.check.failed", number, string("team.check.\(kind)")) }
+        }
+        for code in [TeamAssignmentError.unavailable, .ambiguous, .unsupportedTools, .modelMismatch] {
+            if let text = code.errorDescription { result = result.replacingOccurrences(of: text, with: string("team.error.assignment.\(code.rawValue)")) }
+        }
         let keys: [(BudgetError, String)] = [
             (.tokensExhausted, "team.budget.reservation_failed"),
             (.toolCallsExhausted, "product.budget.exhausted.tools"),
@@ -128,6 +151,9 @@ public enum L {
     /// error description, which may contain a path, server response, or secret.
     @MainActor
     public static func actionableError(_ error: Error, fallbackKey: String) -> String {
+        if let discussion = error as? TeamDiscussionError { return string("team.discussion.error.\(discussion.rawValue)") }
+        if let assignment = error as? TeamAssignmentError { return string("team.error.assignment.\(assignment.rawValue)") }
+        if error is TeamReverificationError { return string("team.verify.unavailable") }
         if error is FileAreaService.AreaError || error is TeamWriteRevertError
             || error is TeamWriteBatchRevertError || error is TeamError
             || error is KnowledgeOrganizationError || error is KnowledgeImportError
@@ -231,6 +257,19 @@ public enum L {
 
     @MainActor
     public static func errorDescription(_ error: Error) -> String {
+        if let contract = error as? SkillContractError {
+            switch contract {
+            case .invalidSchema(let field): return format("skills.error.contract.schema", field)
+            case .invalidInput(let field): return format("skills.error.contract.input", field)
+            }
+        }
+        if let document = error as? SkillDocument.DocumentError {
+            switch document {
+            case .missingFrontmatter: return string("skills.error.frontmatter.missing")
+            case .missingName: return format("skills.error.frontmatter.invalid", "name")
+            case .invalidField(let field): return format("skills.error.frontmatter.invalid", field)
+            }
+        }
         if let policyError = error as? TaskDataPolicyError {
             return string(policyError == .localModelRequired ? "permissions.data.localModelRequired" : "permissions.data.outsideOrigin")
         }
@@ -425,33 +464,32 @@ public enum L {
         #endif
     }()
 
-    private static let cacheLock = NSLock()
-    private static nonisolated(unsafe) var stringsCache: [String: [String: String]] = [:]
+    @MainActor private static var stringsCache: [String: [String: String]] = [:]
 
     /// 获取本地化字符串，自动跟随 LanguageManager 当前语言
     @MainActor
     public static func string(_ key: String) -> String {
         let langCode = LanguageManager.shared.activeLanguageCode
 
-        let cached: [String: String]? = cacheLock.withLock { stringsCache[langCode] }
+        let cached: [String: String]? = stringsCache[langCode]
         if let dict = cached {
             return dict[key] ?? englishString(key)
         }
         if let dict = loadStringsDict(for: langCode) {
-            cacheLock.withLock { stringsCache[langCode] = dict }
+            stringsCache[langCode] = dict
             return dict[key] ?? englishString(key)
         }
         if langCode != "en", let dict = loadStringsDict(for: "en") {
-            cacheLock.withLock { stringsCache[langCode] = dict }
+            stringsCache[langCode] = dict
             return dict[key] ?? key
         }
         return key
     }
 
-    private static func englishString(_ key: String) -> String {
-        if let cached = cacheLock.withLock({ stringsCache["en"] }) { return cached[key] ?? key }
+    @MainActor private static func englishString(_ key: String) -> String {
+        if let cached = stringsCache["en"] { return cached[key] ?? key }
         guard let english = loadStringsDict(for: "en") else { return key }
-        cacheLock.withLock { stringsCache["en"] = english }
+        stringsCache["en"] = english
         return english[key] ?? key
     }
 
@@ -533,11 +571,10 @@ public enum AppDateFormat: String, CaseIterable, Sendable {
 /// 全局日期格式化：所有日期展示统一走此入口
 public enum AppDate {
     /// DateFormatter 缓存（键 = 完整模式串）
-    private static nonisolated(unsafe) var formatters: [String: DateFormatter] = [:]
-    private static let lock = NSLock()
+    private static let formatters = Mutex<[String: DateFormatter]>([:])
 
     private static func formatter(pattern: String) -> DateFormatter {
-        lock.withLock {
+        formatters.withLock { formatters in
             if let cached = formatters[pattern] { return cached }
             let df = DateFormatter()
             df.locale = Locale.current

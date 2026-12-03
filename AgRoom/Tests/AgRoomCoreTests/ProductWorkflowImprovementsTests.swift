@@ -129,7 +129,14 @@ struct ProductWorkflowImprovementsTests {
         let provider = CloudProvider(config: .init(name: "Fixture", endpoint: "https://skill-resources.invalid/v1", model: "fixture"),
                                      apiKey: "synthetic", session: session)
         let package = try await SkillGenerator(provider: provider).rewrite(skillName: "rewrite-fixture",
-            currentSKILLMD: "Run the bundled script.", fileList: ["scripts/run.py", "references/rates.md"],
+            currentSKILLMD: """
+            ---
+            name: rewrite-fixture
+            description: Calculate the total using the bundled rate.
+            allowed_tools: skill_run_script
+            ---
+            Run the bundled script.
+            """, fileList: ["scripts/run.py", "references/rates.md"],
             resourceContent: "File: scripts/run.py\noriginal_total = 41\n\nFile: references/rates.md\nOriginal rate: 7.5%",
             instruction: "Add one to the total and preserve the rate.", knowledgeContext: nil)
         #expect(SkillRewriteResourceProtocol.capture.body.contains("original_total = 41"))
@@ -172,7 +179,7 @@ struct ProductWorkflowImprovementsTests {
                     fetchProviders: { [config] }, probe: { _ in .success("fixture") }, isCurrentSpace: { true })
                 await setup.load()
                 setup.template = template
-                let host = NSHostingView(rootView: OnboardingView(hub: hub, setup: setup, onFinish: { _ in })
+                let host = NSHostingView(rootView: OnboardingView(scope: hub.scope(for: setup.space), setup: setup, onFinish: { _ in })
                     .background(Color(nsColor: .windowBackgroundColor))
                     .environment(\.layoutDirection, LanguageManager.shared.layoutDirection)
                     .environment(\.locale, Locale(identifier: language.rawValue))

@@ -81,6 +81,9 @@ struct ModelParameterSettingsView: View {
             }
             LabeledContent(L.string("model.parameters.context"), value: limit(capabilities?.contextTokens))
             LabeledContent(L.string("model.parameters.output_limit"), value: limit(capabilities?.outputTokens))
+            if capabilities?.contextTokens == nil || capabilities?.outputTokens == nil {
+                Text(L.string("model.parameters.unknown_limits")).font(.caption).foregroundStyle(.secondary)
+            }
             if let modalities = reasoning.inputModalities {
                 let labels = modalities.map { $0 == "text" ? L.string("notes.text") : ($0 == "image" ? L.string("md.image") : $0) }
                 LabeledContent(L.string("model.parameters.inputs"), value: labels.joined(separator: ", "))
@@ -124,7 +127,7 @@ struct ModelParameterSettingsView: View {
                 update { $0.maxTokens = value }
             })).disabled(preferences.maxTokens == nil)
             Text(L.format("model.parameters.effective_output", resolved.config.maxTokens)).font(.caption).foregroundStyle(.secondary)
-            if capabilities?.supportsTemperature == false || reasoning.usesProviderTemperature(at: preferences.reasoningEffort) {
+            if capabilities?.supportsTemperature == false || reasoning.usesProviderTemperature(at: resolved.config.reasoningEffort) {
                 Text(L.string("model.parameters.temperature_unsupported")).foregroundStyle(.secondary)
             } else {
                 Toggle(L.string("model.parameters.auto_temperature"), isOn: Binding(get: { preferences.temperature == nil }, set: { automatic in
@@ -158,11 +161,12 @@ struct ModelParameterSettingsView: View {
                     Text(L.string("model.qwen.compatible")).tag(Bool?.some(false))
                 }
             }
-            Picker(L.string("model.parameters.reasoning"), selection: Binding(get: { reasoning.selection(preferences.reasoningEffort) }, set: { value in
-                update { $0.reasoningEffort = value == .standard ? nil : value }
+            Picker(L.string("model.parameters.reasoning"), selection: Binding(get: { reasoning.selection(resolved.config.reasoningEffort) }, set: { value in
+                update { $0.reasoningEffort = value }
             })) {
                 ForEach(reasoning.choices, id: \.self) { value in Text(reasoning.label(for: value)).tag(value) }
             }.disabled(capabilities?.supportsReasoning == false)
+            Text(L.string("model.parameters.reasoning_help")).font(.caption).foregroundStyle(.secondary)
             if let efforts = capabilities?.reasoningEfforts, !efforts.isEmpty {
                 LabeledContent(L.string("model.parameters.reasoning_levels"), value: efforts.joined(separator: ", "))
                     .font(.caption).foregroundStyle(.secondary)
@@ -185,6 +189,7 @@ struct ModelParameterSettingsView: View {
             Text(L.string("model.parameters.execution_help")).font(.caption).foregroundStyle(.secondary)
             Button(L.string("model.parameters.reset")) { update { $0 = .init() } }
                 .buttonStyle(.link)
+                .accessibilityIdentifier("model.parameters.reset")
         }
     }
 

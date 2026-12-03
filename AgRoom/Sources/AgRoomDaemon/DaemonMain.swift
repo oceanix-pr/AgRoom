@@ -83,6 +83,7 @@ struct AgRoomDaemonMain {
         // 处理期间 App 可能再次退出并写入新任务。持续领取本进程尚未尝试的任务；
         // 写回失败而保留的任务本轮不反复重试，交给下次启动恢复。
         // 终态记录（completed / recoveryRequired）不参与领取，避免无谓重启循环。
+        let hub = Hub()
         var attempted = Set<RunKey>()
         while true {
             let records = store.actionableLocatedRecords.filter {
@@ -92,14 +93,13 @@ struct AgRoomDaemonMain {
             HubLogger.shared.info("AgRoomDaemon: processing \(records.count) run record(s)")
             for located in records {
                 attempted.insert(RunKey(space: located.record.space, id: located.record.id))
-                await process(located, store: store)
+                await process(located, store: store, hub: hub)
             }
         }
 
         // Note jobs have their own fixed-space queue and expiring database leases.
         // They only resume requests explicitly published by the App exit handoff.
         if NoteBackgroundHandoff.hasRequests {
-            let hub = Hub()
             for space in AppSpace.allCases { await NoteBackgroundHandoff.drain(hub: hub, space: space) }
         }
         if assertionHeld { IOPMAssertionRelease(assertionID) }
@@ -111,12 +111,12 @@ struct AgRoomDaemonMain {
     /// 执行单个托管任务：状态机推进（pending → running → committing → completed）→
     /// 挂载能力集与副作用日志 → 快照续跑 → 结果写回会话库 → 删除记录
     @MainActor
-    private static func process(_ located: LocatedDaemonRecord, store: DaemonHandoffStore) async {
+    private static func process(_ located: LocatedDaemonRecord, store: DaemonHandoffStore, hub: Hub) async {
         var recovered = located.record
         let origin = located.origin
         let record: DaemonRunRecord
         // 空间库挂载：SpaceStore.current 与本任务无关，queue(for:) 显式取任务归属空间
-        let spaceStore = SpaceStore()
+        let spaceStore = hub.spaceStore
         guard let queue = await spaceStore.prepare(recovered.space) else {
             HubLogger.shared.error("AgRoomDaemon: space database unavailable; record retained")
             return
@@ -198,6 +198,7 @@ struct AgRoomDaemonMain {
                     throw DaemonStateWriteFailure(detail: "terminal state could not be persisted")
                 }
                 store.removeRecord(id: record.id, origin: origin)
+                ConversationAttachmentStore(space: record.space).discard(runID: stableRunID)
                 HubLogger.shared.info("AgRoomDaemon: committed from checkpoint (\(describe(terminal)))")
             } catch {
                 // 提交失败：保留记录，下次启动继续提交
@@ -223,8 +224,7 @@ struct AgRoomDaemonMain {
 
         do {
             let engine = try await EngineAssembly.build(
-                spaceStore: spaceStore,
-                space: record.space,
+                scope: hub.scope(for: record.space),
                 settings: record.settings,
                 hostCapabilities: .headless,
                 // 后台不复用 Shell 授权池；仅范围内的静态只读沙箱命令可免确认。
@@ -241,6 +241,7 @@ struct AgRoomDaemonMain {
                 taskRequest: record.snapshot.messages.last(where: { $0.role == .user && $0.text.contains("<<<内容开始>>>") })?.text,
                 restoredIntentToolNames: record.snapshot.contextReport?.toolDisclosure == "intentDeferred"
                     ? record.snapshot.deferredToolFace.map { Set($0.map(\.name)) } : nil,
+                restoredDisclosureOrder: record.snapshot.disclosedToolNames ?? record.snapshot.deferredToolFace?.map(\.name),
                 restoredCodingTaskActive: record.snapshot.codingTaskActive == true
             )
             // 副作用执行日志：非幂等写工具执行前后落 intent/receipt，崩溃后凭回执去重
@@ -357,6 +358,7 @@ struct AgRoomDaemonMain {
             // 终态与挂起态都已完整写入会话库后，才确认并删除记录
             // （挂起态由 App 从会话库恢复，不依赖该记录）
             store.removeRecord(id: record.id, origin: origin)
+            if case .completed = terminal { ConversationAttachmentStore(space: record.space).discard(runID: stableRunID) }
             HubLogger.shared.info("AgRoomDaemon: run completed (\(describe(terminal)))")
         } catch is DaemonStateWriteFailure {
             // 状态落盘失败：不写错误回执也不删记录——唯一凭证必须保留给下次恢复
@@ -382,6 +384,7 @@ struct AgRoomDaemonMain {
                 try await errorWriteBack(sessionService, record: record, error: error,
                                          snapshot: executingEngine?.takeSnapshot())
                 store.removeRecord(id: record.id, origin: origin)
+                ConversationAttachmentStore(space: record.space).discard(runID: stableRunID)
                 HubLogger.shared.error(
                     "AgRoomDaemon: execution failed and error was persisted: "
                         + HubLogger.safeErrorSummary(error))

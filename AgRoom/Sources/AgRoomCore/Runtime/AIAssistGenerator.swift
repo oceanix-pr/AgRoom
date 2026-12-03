@@ -17,7 +17,7 @@ public struct AIAssistGenerator: Sendable {
     let provider: CloudProvider
 
     /// 辅助场景默认配置：输出小，4096 够用（思考型模型留推理裕量）
-    public static let defaultConfig = LLMConfig(maxTokens: 4096, temperature: 0.5)
+    public static let defaultConfig = LLMConfig.auxiliary(maxTokens: 4096, temperature: 0.5)
 
     public init(provider: CloudProvider) {
         self.provider = provider
@@ -37,14 +37,7 @@ public struct AIAssistGenerator: Sendable {
             tools: [],
             config: config
         )
-        var text = SkillGenerator.stripReasoningBlocks(reply.text).trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("```") {
-            text = text
-                .replacingOccurrences(of: "```json", with: "")
-                .replacingOccurrences(of: "```JSON", with: "")
-                .replacingOccurrences(of: "```", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        let text = StructuredModelOutput.cleaned(reply.text)
         guard !text.isEmpty else { throw AssistError.emptyOutput }
         return text
     }

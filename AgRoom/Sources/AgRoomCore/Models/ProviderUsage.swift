@@ -26,16 +26,18 @@ public struct RequestTokenEstimate: Codable, Sendable, Equatable {
 /// Request identity and sizes only: never retain a prompt, path, tool arguments or source text.
 public struct ProviderRequestMetadata: Codable, Sendable, Equatable {
     public var space: AppSpace?
+    public var sessionID: UUID?
     public var runID: UUID?
     public var parentRunID: UUID?
     public var rootRunID: UUID?
     public var purpose: BudgetPurpose?
     public var estimate: RequestTokenEstimate?
 
-    public init(runID: UUID? = nil, parentRunID: UUID? = nil, purpose: BudgetPurpose? = nil,
+    public init(sessionID: UUID? = nil, runID: UUID? = nil, parentRunID: UUID? = nil, purpose: BudgetPurpose? = nil,
                 estimate: RequestTokenEstimate? = nil, space: AppSpace? = nil, rootRunID: UUID? = nil) {
         self.runID = runID; self.parentRunID = parentRunID; self.purpose = purpose; self.estimate = estimate
         self.space = space
+        self.sessionID = sessionID
         self.rootRunID = rootRunID
     }
 }

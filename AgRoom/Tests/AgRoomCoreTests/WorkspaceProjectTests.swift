@@ -165,6 +165,46 @@ struct WorkspaceProjectTests {
         #expect(try await service.get(id: denied.id)?.content == denied.content)
     }
 
+    @MainActor @Test("An empty project selection explains the scope until the user selects the new base for a later run")
+    func selectNewKnowledgeBase() async throws {
+        let q = try queue(), knowledge = KnowledgeService(databaseQueue: q)
+        let projects = WorkspaceProjectStore(databaseQueue: q, space: .work)
+        let workspace = UUID(), obsidian = KnowledgeBase(name: "Obsidian")
+        let outside = KnowledgeBase(name: "Unselected library")
+        let saved = try await projects.save(.init(knowledgeBaseIDs: []), workspaceID: workspace, expectedRevision: nil)
+        try await knowledge.saveBase(obsidian)
+        try await knowledge.saveBase(outside)
+
+        let provider = FirstTaskFixtureProvider.make()
+        func tools(for context: RunResourceContext) -> [String: any DispatcherTool] {
+            let tools = DispatcherToolFactory.buildTools(provider: provider, agents: [], memoryService: MemoryService(databaseQueue: q),
+                knowledgeService: knowledge, resourceContext: context)
+            return Dictionary(uniqueKeysWithValues: tools.map { ($0.definition.name, $0) })
+        }
+        let frozen = try await projects.context(workspaceID: workspace)
+        let disabled = tools(for: frozen)
+        #expect(disabled.keys.filter { $0.hasPrefix("knowledge_") } == ["knowledge_list"])
+        let list = try #require(disabled["knowledge_list"])
+        let message = try await list.execute(argumentsJSON: "{}")
+        #expect(message.contains("No knowledge bases are selected") && message.contains("Project context"))
+        #expect(!message.contains(obsidian.name) && !message.contains(outside.name))
+        #expect(try frozen.systemPrompt(availableSkillNames: []).contains(message))
+        let modules = DispatcherToolFactory.buildToolPromptModules(managementToolsAvailable: true, availableToolNames: Set(disabled.keys))
+        let management = try #require(modules.first { $0.id == "management" })
+        #expect(management.text.contains("memory_update") && !management.text.contains("knowledge_save"))
+
+        try await projects.save(.init(knowledgeBaseIDs: [obsidian.id]), workspaceID: workspace, expectedRevision: saved.revision)
+        let enabled = tools(for: try await projects.context(workspaceID: workspace))
+        let catalog = try #require(enabled["knowledge_list"])
+        let listing = try await catalog.execute(argumentsJSON: "{}")
+        #expect(listing.contains(obsidian.name) && !listing.contains(outside.name))
+        let save = try #require(enabled["knowledge_save"])
+        #expect(save.requiresConfirmation)
+        _ = try await save.execute(argumentsJSON: #"{"base":"Obsidian","title":"First entry","content":"Example"}"#)
+        #expect(try await knowledge.getAll().map(\.baseId) == [obsidian.id])
+        #expect(try await list.execute(argumentsJSON: "{}") == message)
+    }
+
     @Test("Excluding memory removes every memory entry point and persists the exact resource choice through engine and daemon snapshots")
     @MainActor
     func memoryToolFaceAndSnapshot() throws {

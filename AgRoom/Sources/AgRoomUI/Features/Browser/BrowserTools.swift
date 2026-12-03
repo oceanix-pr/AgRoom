@@ -141,7 +141,7 @@ public struct BrowserReadTool: DispatcherTool {
     public let space: AppSpace
     public init(space: AppSpace, skillsDirectory: URL? = nil) {
         self.space = space
-        self.documentationStore = skillsDirectory.map { DocumentationStore(skillsDirectory: $0) }
+        self.documentationStore = skillsDirectory.map { DocumentationStore(skillsDirectory: $0, space: space) }
     }
 
     public func execute(argumentsJSON: String) async throws -> String {

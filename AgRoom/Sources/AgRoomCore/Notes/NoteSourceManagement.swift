@@ -35,13 +35,15 @@ extension NoteStore {
             for item in plan.items {
                 try Task.checkCancellation()
                 guard let data = try Data.fetchOne(db,sql: "SELECT contents FROM notes WHERE id = ?",arguments: [item.note.id.uuidString]), try cipher.decode(WorkNote.self,from: data,table: "notes") == item.note else { throw NoteStoreError.conflict }
+                var note = item.note
+                note.preserveAudioSources(in: try Self.media(noteID: note.id, in: db))
                 for file in item.media {
                     guard let row = try Row.fetchOne(db,sql: "SELECT name,coalesce(byteCount,length(contents)) AS size FROM note_media WHERE id = ? AND noteID = ? AND isReady = 1 AND sourceRemoved = 0",arguments: [file.id.uuidString,item.note.id.uuidString]), row["name"] as String == file.name, row["size"] as Int == file.byteCount else { throw NoteStoreError.conflict }
                     try db.execute(sql: "DELETE FROM note_media_chunks WHERE mediaID = ?",arguments: [file.id.uuidString])
                     // Retain identity and frame cache; only the source bytes are removed.
                     try db.execute(sql: "UPDATE note_media SET contents = X'', byteCount = 0, sourceRemoved = 1 WHERE id = ?",arguments: [file.id.uuidString])
                 }
-                var note = item.note; note.revision += 1; note.versionToken = UUID(); note.updatedAt = Date()
+                note.revision += 1; note.versionToken = UUID(); note.updatedAt = Date()
                 try db.execute(sql: "UPDATE notes SET revision = ?,updatedAt = ?,contents = ? WHERE id = ?",arguments: [note.revision,note.updatedAt,try cipher.encode(note,table: "notes"),note.id.uuidString])
             }
         }
@@ -58,7 +60,10 @@ extension NoteStore {
             let audio = media.filter { ["m4a","mp3","wav","aiff","aif","aac","caf","flac"].contains(URL(fileURLWithPath: $0.name).pathExtension.lowercased()) }
             guard !media.contains(where: { ["mp4","mov","m4v"].contains(URL(fileURLWithPath: $0.name).pathExtension.lowercased()) }),
                   media.allSatisfy({ audio.contains($0) || $0.name.hasSuffix(".json") }),
-                  let source = audio.first(where: { $0.name == "meeting.m4a" }) ?? (audio.count == 1 ? audio.first : nil) else { throw NoteStoreError.invalidContent }
+                  let source = note.transcriptMediaID.flatMap({ id in audio.first { $0.id == id } }) ??
+                    (note.transcriptMediaID == nil ? audio.first(where: { $0.name == "meeting.m4a" }) ?? (audio.count == 1 ? audio.first : nil) : nil),
+                  (note.segments.isEmpty || NoteMedia.playbackSource(note.transcriptMediaID, in: audio)?.id == source.id),
+                  note.todos.allSatisfy({ $0.sourceTimestamp == nil || NoteMedia.playbackSource($0.sourceMediaID, in: audio)?.id == source.id }) else { throw NoteStoreError.invalidContent }
             let file = root.appendingPathComponent(source.id.uuidString + "." + URL(fileURLWithPath: source.name).pathExtension)
             try await writeMedia(noteID: id,id: source.id,to: file)
             let duration = try await AVURLAsset(url: file).load(.duration).seconds
@@ -75,11 +80,17 @@ extension NoteStore {
         try FileManager.default.createDirectory(at: root,withIntermediateDirectories: true,attributes: [.posixPermissions:0o700])
         defer { try? FileManager.default.removeItem(at: root) }
         var parts: [NoteAudioPart] = [], offset = 0.0, note = newest.note
+        let mediaID = UUID()
+        note.transcriptMediaID = mediaID
         note.segments = []; note.text = ""; note.transcript = ""; note.summaries = []; note.todos = []
         var todoIDs = Set<UUID>()
         for item in plan.items {
             try Task.checkCancellation()
-            guard try await get(id: item.note.id) == item.note, try await media(noteID: item.note.id) == item.media else { throw NoteStoreError.conflict }
+            let current = try await media(noteID: item.note.id)
+            // Reading an old recording can fill its duration without changing the reviewed source.
+            guard try await get(id: item.note.id) == item.note, current.elementsEqual(item.media, by: {
+                $0.id == $1.id && $0.name == $1.name && $0.byteCount == $1.byteCount
+            }) else { throw NoteStoreError.conflict }
             let file = root.appendingPathComponent(item.source.id.uuidString + "." + URL(fileURLWithPath: item.source.name).pathExtension)
             try await writeMedia(noteID: item.note.id,id: item.source.id,to: file)
             parts.append(.init(url: file,offset: offset,source: "merged"))
@@ -87,13 +98,17 @@ extension NoteStore {
             note.transcript += (note.transcript.isEmpty || item.note.transcript.isEmpty ? "" : "\n") + item.note.transcript
             note.segments += item.note.segments.map { .init(timestamp: $0.timestamp + offset,endTimestamp: $0.endTimestamp.map { $0 + offset },speaker: $0.speaker,text: $0.text) }
             note.summaries += item.note.summaries
-            note.todos += item.note.todos.map { todo in var value = todo; if !todoIDs.insert(value.id).inserted { value.id = UUID() }; value.sourceTimestamp = value.sourceTimestamp.map { $0 + offset }; return value }
+            note.todos += item.note.todos.map { todo in
+                var value = todo
+                if !todoIDs.insert(value.id).inserted { value.id = UUID() }
+                if let time = value.sourceTimestamp { value.sourceTimestamp = time + offset; value.sourceMediaID = mediaID }
+                return value
+            }
             offset += item.duration
         }
         guard try JSONEncoder().encode(note).count <= Self.maximumContentBytes, note.todos.count <= 1000, note.summaries.count <= 100 else { throw NoteStoreError.tooLarge }
         let merged = root.appendingPathComponent("meeting.m4a")
         try await NoteAudioAssembler.assemble(parts,to: merged)
-        let mediaID = UUID()
         try await addMediaFile(id: mediaID,noteID: note.id,name: "meeting.m4a",file: merged,publish: false)
         note.revision += 1; note.versionToken = UUID(); note.updatedAt = Date()
         let saved = note

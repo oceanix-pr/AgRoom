@@ -20,7 +20,7 @@
 ### 空间隔离
 
 - `personal` 与 `work` 使用独立数据库和独立技能目录。
-- 空间内服务绑定单一 `DatabaseQueue`，不存在跨空间查询或写入 API。
+- 空间内服务只接收所属空间的 `any DatabaseWriter`。磁盘数据库使用 GRDB 的 `DatabasePool`，内存测试可以注入 `DatabaseQueue`。
 - `Hub` 不缓存空间内服务；切换空间后 UI 重建相关页面和依赖。
 - 新增数据类型时，必须先明确它属于全局还是某一空间。隐私内容默认属于空间。
 

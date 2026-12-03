@@ -1,6 +1,11 @@
 name: macOS tests
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    # Branch validation covers the release commit; its tag must not duplicate the full suite.
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,6 +36,8 @@ jobs:
           swift --version
           cmp Package.resolved AgRoom.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
           cmp ../LICENSE Sources/AgRoom/Notices/AgRoom-MIT.txt
+          python3 scripts/version.py check
+          python3 scripts/test-release-tools.py
       - name: Resolve locked packages for system SQLite
         env:
           GIT_CONFIG_COUNT: "1"

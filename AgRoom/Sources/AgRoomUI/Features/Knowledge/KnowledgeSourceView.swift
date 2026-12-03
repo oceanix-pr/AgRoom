@@ -11,11 +11,14 @@ struct KnowledgeImportContext: Identifiable {
 struct KnowledgeSourceMaintenanceView: View {
     let item: KnowledgeItem
     let service: KnowledgeImportService
+    var isCurrentSpace: @MainActor () -> Bool = { true }
+    var onChanged: @MainActor () -> Void = {}
     let onUpdate: (UUID) -> Void
     @State private var sources: [KnowledgeSource] = []
-    @State private var revisions: [KnowledgeRevision] = []
+    @State private var history: KnowledgeHistoryModel?
+    @State private var hasRevisions = false
     @State private var statuses: [UUID: KnowledgeSourceStatus] = [:]
-    @State private var selected: KnowledgeRevision?
+    @State private var selected: KnowledgeRevisionSummary?
     @State private var busy = false
     @State private var errorText: String?
     @State private var visible = false
@@ -25,7 +28,7 @@ struct KnowledgeSourceMaintenanceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if !sources.isEmpty {
+            if !sources.isEmpty || hasRevisions {
                 DisclosureGroup(isExpanded: $expanded) {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(sources) { source in
@@ -48,19 +51,22 @@ struct KnowledgeSourceMaintenanceView: View {
                             }
                         }
                         Text(L.string("knowledge.import.retention")).font(.caption).foregroundStyle(.secondary)
-                        if !revisions.isEmpty {
+                        if let history, !history.items.isEmpty {
                             Text(L.string("knowledge.source.versions")).font(.caption.bold())
-                            ForEach(revisions) { revision in
+                            ForEach(history.items) { revision in
                                 Button {
                                     selected = revision
                                 } label: {
                                     HStack {
                                         Text(revision.createdAt, format: .dateTime.year().month().day().hour().minute().second())
-                                        Text(L.string("knowledge.source.origin.\(revision.origin == "manual" ? "manual" : "import")"))
-                                        if revision.id == revisions.first?.id { Text(L.string("knowledge.source.version.latest")).foregroundStyle(.secondary) }
+                                        Text(KnowledgeHistoryLabels.origin(revision.origin))
                                     }
                                 }.buttonStyle(.link).font(.caption)
                             }
+                            if history.next != nil {
+                                Button(L.string("knowledge.history.more")) { Task { await history.load(reset: false) } }.disabled(history.loading)
+                            }
+                            if let error = history.errorText { Text(error).font(.caption).foregroundStyle(.red) }
                         }
                         if busy { ProgressView().controlSize(.small) }
                         if let errorText { Text(errorText).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
@@ -73,18 +79,10 @@ struct KnowledgeSourceMaintenanceView: View {
             } else if let errorText { Text(errorText).font(.caption).foregroundStyle(.red) }
         }
         .onAppear { visible = true }
-        .onDisappear { visible = false; generation = UUID(); checkTask?.cancel(); checkTask = nil }
+        .onDisappear { visible = false; generation = UUID(); checkTask?.cancel(); checkTask = nil; history?.close() }
         .task(id: "\(item.updatedAt.timeIntervalSinceReferenceDate):\(expanded)") { await load() }
         .sheet(item: $selected) { revision in
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text(revision.item.title).font(.title2)
-                    Spacer()
-                    Button(L.string("common.close")) { selected = nil }.keyboardShortcut(.cancelAction)
-                }
-                Text(L.string("knowledge.source.version.help")).font(.caption).foregroundStyle(.secondary)
-                KnowledgeImportText(text: revision.item.content, identity: revision.id.uuidString)
-            }.padding(20).frame(width: 740, height: 560)
+            KnowledgeRevisionSheet(model: KnowledgeHistoryModel(service: service.historyService(), itemID: item.id, isCurrent: isCurrentSpace), summary: revision, onRestored: onChanged)
         }
     }
 
@@ -94,10 +92,12 @@ struct KnowledgeSourceMaintenanceView: View {
         busy = false
         do {
             let values = try await service.sources(itemID: item.id)
-            let history = expanded ? try await service.revisions(itemID: item.id) : []
-            guard visible, generation == ticket, !Task.isCancelled else { return }
-            sources = values; revisions = history; statuses = [:]
-        } catch { if visible, generation == ticket { errorText = L.actionableError(error, fallbackKey: "knowledge.error.operation") } }
+            let hasHistory = try await service.hasRevisions(itemID: item.id)
+            guard visible, isCurrentSpace(), generation == ticket, !Task.isCancelled else { return }
+            sources = values; hasRevisions = hasHistory; statuses = [:]
+            if history == nil { history = KnowledgeHistoryModel(service: service.historyService(), itemID: item.id, isCurrent: isCurrentSpace) }
+            if expanded { history?.activate(); await history?.load(reset: true) }
+        } catch { if visible, isCurrentSpace(), generation == ticket { errorText = L.actionableError(error, fallbackKey: "knowledge.error.operation") } }
     }
     private func check(_ sourceID: UUID) {
         guard !busy else { return }
@@ -107,9 +107,9 @@ struct KnowledgeSourceMaintenanceView: View {
             defer { if generation == ticket { busy = false; checkTask = nil } }
             do {
                 let status = try await service.checkSource(sourceID)
-                guard visible, generation == ticket, !Task.isCancelled else { return }
+                guard visible, isCurrentSpace(), generation == ticket, !Task.isCancelled else { return }
                 statuses[sourceID] = status
-            } catch { if visible, generation == ticket { errorText = L.actionableError(error, fallbackKey: "knowledge.error.operation") } }
+            } catch { if visible, isCurrentSpace(), generation == ticket { errorText = L.actionableError(error, fallbackKey: "knowledge.error.operation") } }
         }
     }
 }

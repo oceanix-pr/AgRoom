@@ -6,10 +6,10 @@ import GRDB
 /// foreign key to a message: retry/edit may replace that message's current value.
 public final class ProductTaskRunStore: Sendable {
     public static let didChange = Notification.Name("agroom.product.taskRunsChanged")
-    private let queue: DatabaseQueue
+    private let queue: any DatabaseWriter
     static let maximumRecordBytes = 16 * 1024 * 1024
     static let backupColumns = ["id", "sessionID", "messageID", "workspaceID", "mode", "title", "preview", "status", "startedAt", "finishedAt", "payload"]
-    public init(databaseQueue: DatabaseQueue) { queue = databaseQueue }
+    public init(databaseQueue: any DatabaseWriter) { queue = databaseQueue }
 
     static func createSchema(_ db: Database) throws {
         try db.create(table: "product_task_runs", ifNotExists: true) { table in

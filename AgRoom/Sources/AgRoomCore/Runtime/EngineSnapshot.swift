@@ -41,6 +41,7 @@ public struct EngineMessageSnapshot: Codable, Sendable, Equatable {
     public let images: [ImageSnapshot]
     public let continuation: EngineContinuation?
     public var hostToolDiscovery: Bool?
+    var discoveryRetry: DiscoveryRetry?
 
     public init(role: Role, text: String, toolCalls: [ToolCallSnapshot] = [], toolCallId: String? = nil, images: [ImageSnapshot] = [], continuation: EngineContinuation? = nil) {
         self.role = role
@@ -64,6 +65,7 @@ public struct EngineMessageSnapshot: Codable, Sendable, Equatable {
         self.text = message.text
         self.continuation = message.continuation
         self.hostToolDiscovery = message.hostToolDiscovery
+        self.discoveryRetry = message.discoveryRetry
         self.toolCalls = message.toolCalls.map {
             ToolCallSnapshot(id: $0.id, name: $0.name, argumentsJSON: $0.argumentsJSON)
         }
@@ -95,6 +97,7 @@ public struct EngineMessageSnapshot: Codable, Sendable, Equatable {
             continuation: continuation
         )
         message.hostToolDiscovery = hostToolDiscovery
+        message.discoveryRetry = discoveryRetry
         return message
     }
 }
@@ -172,6 +175,7 @@ public struct EngineRunSnapshot: Codable, Sendable {
     /// Execution always uses the current registry and permission policy.
     public var signedToolFace: [ToolDefinition]?
     /// Stable schemas selected by per-run intent routing; contains no execution authority.
+    public var disclosedToolNames: [String]?
     public var deferredToolFace: [ToolDefinition]?
     /// Retains lazily activated engineering checks across an automatic-workflow handoff.
     public var codingTaskActive: Bool?
@@ -206,6 +210,7 @@ public struct EngineRunSnapshot: Codable, Sendable {
         codingRepairAttempts: Int? = nil,
         signedToolFace: [ToolDefinition]? = nil,
         deferredToolFace: [ToolDefinition]? = nil,
+        disclosedToolNames: [String]? = nil,
         codingTaskActive: Bool? = nil,
         pinnedUserDigest: String? = nil
     ) {
@@ -220,6 +225,7 @@ public struct EngineRunSnapshot: Codable, Sendable {
         self.codingRepairAttempts = codingRepairAttempts
         self.signedToolFace = signedToolFace
         self.deferredToolFace = deferredToolFace
+        self.disclosedToolNames = disclosedToolNames
         self.codingTaskActive = codingTaskActive
         self.pinnedUserDigest = pinnedUserDigest
         self.callFingerprintCounts = callFingerprintCounts
@@ -280,6 +286,7 @@ public struct EngineRunSnapshot: Codable, Sendable {
         childCheckpoints = try c.decodeIfPresent([ChildRunCheckpoint].self, forKey: .childCheckpoints)
         inputArtifactVersionIDs = try c.decodeIfPresent([UUID].self, forKey: .inputArtifactVersionIDs)
         signedToolFace = try c.decodeIfPresent([ToolDefinition].self, forKey: .signedToolFace)
+        disclosedToolNames = try c.decodeIfPresent([String].self, forKey: .disclosedToolNames)
         deferredToolFace = try c.decodeIfPresent([ToolDefinition].self, forKey: .deferredToolFace)
         codingTaskActive = try c.decodeIfPresent(Bool.self, forKey: .codingTaskActive)
         pinnedUserDigest = try c.decodeIfPresent(String.self, forKey: .pinnedUserDigest)

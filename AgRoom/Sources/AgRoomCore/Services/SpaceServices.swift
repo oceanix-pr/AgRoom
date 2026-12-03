@@ -5,11 +5,14 @@ import GRDB
 
 public enum SpaceServiceError: LocalizedError {
     case encodingFailed
+    case recordNotFound
 
     public var errorDescription: String? {
         switch self {
         case .encodingFailed:
             return "Failed to encode data for storage."
+        case .recordNotFound:
+            return "The item no longer exists. Reload the list before editing it."
         }
     }
 }
@@ -18,9 +21,9 @@ public enum SpaceServiceError: LocalizedError {
 
 /// 智体服务：绑定单一空间库（空间隔离红线）
 public final class AgentService: @unchecked Sendable {
-    private let databaseQueue: DatabaseQueue
+    private let databaseQueue: any DatabaseWriter
 
-    public init(databaseQueue: DatabaseQueue) {
+    public init(databaseQueue: any DatabaseWriter) {
         self.databaseQueue = databaseQueue
     }
 
@@ -40,11 +43,15 @@ public final class AgentService: @unchecked Sendable {
                 t.column("knowledgeEnabled", .boolean).notNull().defaults(to: true)
                 t.column("isEnabled", .boolean).notNull().defaults(to: true)
                 t.column("skillsJSON", .text).notNull().defaults(to: "[]")
+                t.column("skillAccessMode", .text)
                 t.column("createdAt", .datetime).notNull()
                 t.column("updatedAt", .datetime).notNull()
             }
             // 升级旧表：补 nickname / skillsJSON 列
             let columns = try database.columns(in: "agents").map { $0.name }
+            if !columns.contains("skillAccessMode") {
+                try database.alter(table: "agents") { t in t.add(column: "skillAccessMode", .text) }
+            }
             if !columns.contains("providerID") {
                 try database.alter(table: "agents") { t in t.add(column: "providerID", .text) }
             }
@@ -83,6 +90,31 @@ public final class AgentService: @unchecked Sendable {
         }
     }
 
+    /// 基本信息与技能范围分别保存；迟到的表单快照不能覆盖刚修改的挂载配置。
+    public func updateInfo(_ agent: Agent) async throws {
+        try await databaseQueue.maintenanceWrite { db in
+            guard let current = try AgentRow.fetchOne(db, key: agent.id.uuidString) else {
+                throw SpaceServiceError.recordNotFound
+            }
+            var row = AgentRow(from: agent)
+            row.skillsJSON = current.skillsJSON
+            row.skillAccessMode = current.skillAccessMode
+            try row.update(db)
+        }
+    }
+
+    public func updateSkillAccess(id: UUID, mode: Agent.SkillAccessMode, names: [String]) async throws {
+        try await databaseQueue.maintenanceWrite { db in
+            guard var row = try AgentRow.fetchOne(db, key: id.uuidString) else {
+                throw SpaceServiceError.recordNotFound
+            }
+            row.skillAccessMode = mode.rawValue
+            row.skillsJSON = String(decoding: try JSONEncoder().encode(names), as: UTF8.self)
+            row.updatedAt = Date()
+            try row.update(db)
+        }
+    }
+
     public func getAll() async throws -> [Agent] {
         try await databaseQueue.read { db in
             try AgentRow
@@ -115,6 +147,7 @@ private struct AgentRow: Codable, FetchableRecord, MutablePersistableRecord {
     var knowledgeEnabled: Bool
     var isEnabled: Bool
     var skillsJSON: String
+    var skillAccessMode: String?
     var createdAt: Date
     var updatedAt: Date
 
@@ -133,6 +166,7 @@ private struct AgentRow: Codable, FetchableRecord, MutablePersistableRecord {
         self.isEnabled = agent.isEnabled
         self.skillsJSON = (try? JSONEncoder().encode(agent.skillNames))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        self.skillAccessMode = agent.skillAccessMode.rawValue
         self.createdAt = agent.createdAt
         self.updatedAt = agent.updatedAt
     }
@@ -154,7 +188,8 @@ private struct AgentRow: Codable, FetchableRecord, MutablePersistableRecord {
             providerID: providerID.flatMap(UUID.init(uuidString:)),
             knowledgeEnabled: knowledgeEnabled,
             isEnabled: isEnabled,
-            skillNames: skillNames
+            skillNames: skillNames,
+            skillAccessMode: skillAccessMode.map { Agent.SkillAccessMode(rawValue: $0) ?? .noSkills }
         )
         agent.createdAt = createdAt
         agent.updatedAt = updatedAt
@@ -166,9 +201,9 @@ private struct AgentRow: Codable, FetchableRecord, MutablePersistableRecord {
 
 /// 技能服务：绑定单一空间库
 public final class SkillService: @unchecked Sendable {
-    private let databaseQueue: DatabaseQueue
+    private let databaseQueue: any DatabaseWriter
 
-    public init(databaseQueue: DatabaseQueue) {
+    public init(databaseQueue: any DatabaseWriter) {
         self.databaseQueue = databaseQueue
     }
 
@@ -210,12 +245,14 @@ public final class SkillService: @unchecked Sendable {
     }
 
     public func getAll() async throws -> [Skill] {
-        try await databaseQueue.read { db in
-            try SkillRow
+        try await databaseQueue.read(Self.legacySkills)
+    }
+
+    static func legacySkills(_ db: Database) throws -> [Skill] {
+        try SkillRow
                 .order(Column("createdAt").asc)
                 .fetchAll(db)
                 .compactMap { $0.toSkill() }
-        }
     }
 
     public func delete(id: UUID) async throws {

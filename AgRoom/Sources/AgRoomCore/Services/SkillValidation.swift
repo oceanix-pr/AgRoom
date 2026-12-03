@@ -50,25 +50,34 @@ public struct SkillValidationRecord: Codable, Sendable, Equatable {
     public let executed: Bool
     public let checkedAt: Date
     public let detail: String
+    /// 验证对应的源码和资源版本；旧记录缺此字段时按未验证处理。
+    public let packageDigest: String?
 
     public init(
         outcome: SkillValidationOutcome,
         scripts: [SkillScriptValidation] = [],
         executed: Bool = false,
         checkedAt: Date = Date(),
-        detail: String = ""
+        detail: String = "",
+        packageDigest: String? = nil
     ) {
         self.outcome = outcome
         self.scripts = scripts
         self.executed = executed
         self.checkedAt = checkedAt
         self.detail = detail
+        self.packageDigest = packageDigest
     }
 
     public static let unverified = SkillValidationRecord(outcome: .unverified)
 
     public var isPassing: Bool { outcome.isPassing }
     public var wasExecuted: Bool { executed && outcome.isExecuted }
+
+    func bound(to digest: String) -> SkillValidationRecord {
+        SkillValidationRecord(outcome: outcome, scripts: scripts, executed: executed,
+            checkedAt: checkedAt, detail: detail, packageDigest: digest)
+    }
 }
 
 /// 保存入口与 UI 复用的验证服务。语法检查与运行验证分为两个方法，
@@ -86,6 +95,7 @@ public actor SkillValidationService {
 
     /// 只编译/解析，不执行生成脚本的顶层逻辑。
     public func syntaxCheck(name: String) async -> SkillValidationRecord {
+        let digest = try? store.executionDependencyDigest(name: name)
         let scripts = (try? store.files(for: name))?
             .filter { $0.hasSuffix(".py") } ?? []
         guard !scripts.isEmpty else {
@@ -93,8 +103,7 @@ public actor SkillValidationService {
                 outcome: .unverified,
                 detail: "This skill contains no Python scripts."
             )
-            persist(record, for: name)
-            return record
+            return persist(record, for: name, expectedDigest: digest)
         }
         guard executor.runtimeStatus.pythonPath != nil else {
             let record = SkillValidationRecord(
@@ -104,8 +113,7 @@ public actor SkillValidationService {
                 },
                 detail: "Syntax check could not run because no Python runtime is available."
             )
-            persist(record, for: name)
-            return record
+            return persist(record, for: name, expectedDigest: digest)
         }
 
         var results: [SkillScriptValidation] = []
@@ -138,8 +146,7 @@ public actor SkillValidationService {
             executed: false,
             detail: "Syntax checked only; scripts were not executed."
         )
-        persist(record, for: name)
-        return record
+        return persist(record, for: name, expectedDigest: digest)
     }
 
     /// 独立的冒烟执行步骤。调用方必须先通过 `.codeExecution` 权限判定；
@@ -148,20 +155,30 @@ public actor SkillValidationService {
     /// 运行验证使用**真实技能入口与真实工作目录**（技能根目录），并经过与运行期一致的
     /// 统一启动器——这样多文件技能（`from processor import run`）与相对资源才能被真实覆盖，
     /// 把脚本复制到临时目录执行会丢失目录结构、给出错误的通过结论。
-    public func smokeTest(name: String, relativePath: String, timeout: TimeInterval = 15) async -> SkillValidationRecord {
+    public func smokeTest(name: String, relativePath: String, timeout: TimeInterval = 15, parametersJSON: String? = nil) async -> SkillValidationRecord {
+        let digest = try? store.executionDependencyDigest(name: name)
         let entryURL: URL
         let skillRoot: URL
+        let arguments: [String]
+        let metadata: Skill
         do {
             entryURL = try store.scriptURL(name: name, relativePath: relativePath)
             skillRoot = try store.folderURL(for: name)
+            guard let current = store.skill(named: name) else { throw SkillContractError.invalidSchema("SKILL.md") }
+            metadata = current
+            var args: [String: Any] = [:]
+            if let parametersJSON { args["parameters"] = try JSONSerialization.jsonObject(with: Data(parametersJSON.utf8)) }
+            arguments = try SkillRunScriptTool.scriptArguments(args, metadata: current)
+        } catch let error as SkillContractError {
+            return persist(SkillValidationRecord(outcome: .unverified, detail: error.errorDescription ?? "Skill input needs verification."),
+                for: name, expectedDigest: digest)
         } catch {
             let record = SkillValidationRecord(
                 outcome: .failed,
                 scripts: [SkillScriptValidation(path: relativePath, outcome: .failed, message: "Script could not be resolved.")],
                 detail: "Smoke test did not run."
             )
-            persist(record, for: name)
-            return record
+            return persist(record, for: name, expectedDigest: digest)
         }
         guard executor.runtimeStatus.pythonPath != nil else {
             let record = SkillValidationRecord(
@@ -169,26 +186,26 @@ public actor SkillValidationService {
                 scripts: [SkillScriptValidation(path: relativePath, outcome: .runtimeUnavailable, message: "Python runtime is unavailable")],
                 detail: "Smoke test did not run because no Python runtime is available."
             )
-            persist(record, for: name)
-            return record
+            return persist(record, for: name, expectedDigest: digest)
         }
         do {
             let result = try await executor.executeSkillScript(
-                entryURL: entryURL, skillRoot: skillRoot, timeout: timeout
+                entryURL: entryURL, skillRoot: skillRoot, arguments: arguments, timeout: timeout
             )
             let (outcome, executed, detail) = Self.classify(result)
+            let assessment = result.succeeded ? SkillRunScriptTool.artifactReceipt(metadata: metadata, result: result, output: result.displayOutput) : nil
+            let failedContract = assessment?.status == .incomplete
             let record = SkillValidationRecord(
-                outcome: outcome,
+                outcome: failedContract ? .failed : outcome,
                 scripts: [SkillScriptValidation(
                     path: relativePath,
-                    outcome: outcome,
+                    outcome: failedContract ? .failed : outcome,
                     message: result.displayOutput
                 )],
                 executed: executed,
-                detail: detail
+                detail: failedContract ? "The script exited successfully, but its output contract failed." : detail
             )
-            persist(record, for: name)
-            return record
+            return persist(record, for: name, expectedDigest: digest)
         } catch is CancellationError {
             let record = SkillValidationRecord(
                 outcome: .unverified,
@@ -196,8 +213,7 @@ public actor SkillValidationService {
                 executed: false,
                 detail: "Smoke test was cancelled before completing."
             )
-            persist(record, for: name)
-            return record
+            return persist(record, for: name, expectedDigest: digest)
         } catch {
             let record = SkillValidationRecord(
                 outcome: .failed,
@@ -205,8 +221,7 @@ public actor SkillValidationService {
                 executed: true,
                 detail: "Smoke test failed to execute."
             )
-            persist(record, for: name)
-            return record
+            return persist(record, for: name, expectedDigest: digest)
         }
     }
 
@@ -247,8 +262,13 @@ public actor SkillValidationService {
         store.saveValidationRecord(record, name: name)
     }
 
-    private func persist(_ record: SkillValidationRecord, for name: String) {
-        store.saveValidationRecord(record, name: name)
+    private func persist(_ record: SkillValidationRecord, for name: String, expectedDigest: String?) -> SkillValidationRecord {
+        guard let expectedDigest else {
+            store.saveValidationRecord(.unverified, name: name)
+            return .unverified
+        }
+        store.saveValidationRecord(record.bound(to: expectedDigest), name: name)
+        return store.validationRecord(name: name)
     }
 
     private static func combine(

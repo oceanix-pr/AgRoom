@@ -3,7 +3,7 @@ import AgRoomCore
 
 /// The indicator always opens the same task center, including conversations waiting for input.
 struct JobIndicatorView: View {
-    let hub: Hub
+    private var spaceScope: SpaceScope { model.spaceScope }
     @Bindable var model: ChatViewModel
     @State private var jobs: [BackgroundJob] = []
     @State private var showingTasks = false
@@ -42,11 +42,11 @@ struct JobIndicatorView: View {
             .foregroundStyle(needsAttention ? .orange : .primary)
         }
         .help(L.string("product.tasks"))
-        .sheet(isPresented: $showingTasks) { TaskCenterPanel(hub: hub, model: model).id(model.space) }
+        .sheet(isPresented: $showingTasks) { TaskCenterPanel(model: model).id(model.space) }
         .task { for await snapshot in JobCenter.shared.stream(space: model.space) { jobs = snapshot } }
         .onReceive(NotificationCenter.default.publisher(for: ProductTaskCenterStore.didChange)) { _ in historyRevision &+= 1 }
         .task(id: FailureLookup(ids: failures, revision: historyRevision)) {
-            guard !failures.isEmpty, let store = hub.makeTaskCenterStore(for: model.space) else {
+            guard !failures.isEmpty, let store = spaceScope.makeTaskCenterStore() else {
                 clearedFailureIDs = []
                 return
             }

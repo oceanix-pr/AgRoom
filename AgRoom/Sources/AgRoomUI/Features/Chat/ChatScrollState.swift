@@ -106,7 +106,12 @@ final class ChatScrollState {
         let fraction: CGFloat
         let viewportFraction: CGFloat
         var height: CGFloat
-        var appliedLayout: [CGFloat] = []
+        var viewportHeight: CGFloat
+        var contentHeight: CGFloat
+    }
+    enum ReadingReflowTarget: Equatable {
+        case message(UUID, anchor: CGFloat)
+        case offset(CGFloat)
     }
     private var readingAnchor: ReadingAnchor?
     var hasReadingAnchor: Bool { readingAnchor != nil }
@@ -125,7 +130,8 @@ final class ChatScrollState {
 
     func beginReadingReflow() {
         readingAnchor = nil
-        guard !isFollowingBottom, !isUserInteracting, let viewport = lastGeometry?.viewportHeight else { return }
+        guard !isFollowingBottom, !isUserInteracting, let geometry = lastGeometry else { return }
+        let viewport = geometry.viewportHeight
         let center = viewport / 2
         let frames = messageFrames.filter { $0.value.maxY > 0 && $0.value.minY < viewport }
         guard let target = frames.min(by: {
@@ -133,30 +139,44 @@ final class ChatScrollState {
         }) else { return }
         let point = min(target.value.maxY, max(target.value.minY, center))
         readingAnchor = ReadingAnchor(id: target.key, fraction: (point - target.value.minY) / target.value.height,
-                                      viewportFraction: point / viewport, height: target.value.height)
+                                      viewportFraction: point / viewport, height: target.value.height,
+                                      viewportHeight: viewport, contentHeight: geometry.contentHeight)
     }
 
-    func readingReflowTarget() -> (id: UUID, anchor: CGFloat)? {
+    func readingReflowTarget() -> ReadingReflowTarget? {
         guard !isFollowingBottom, !isUserInteracting, var target = readingAnchor,
               let geometry = lastGeometry else { return nil }
         let frame = messageFrames[target.id]
-        if let frame { target.height = frame.height }
-        let travel = geometry.viewportHeight - target.height
-        let desired = geometry.viewportHeight * target.viewportFraction - target.fraction * target.height
-        let anchor = abs(travel) > 0.5 ? min(1, max(0, desired / travel)) : 0.5
-        if let frame, abs(frame.minY - anchor * travel) <= Self.scrollEpsilon {
-            target.appliedLayout = []
-            readingAnchor = target
+        let height = frame?.height ?? target.height
+        let desired = geometry.viewportHeight * target.viewportFraction - target.fraction * height
+        // 松手只记录位置。惯性和回弹的最后一次偏移可能晚于 idle 到达，
+        // 尺寸未变时以最新的阅读位置为准，不反向滚动。
+        guard abs(height - target.height) > 0.5
+                || abs(geometry.viewportHeight - target.viewportHeight) > 0.5
+                || abs(geometry.contentHeight - target.contentHeight) > 0.5 else {
+            if let frame, abs(frame.minY - desired) > Self.scrollEpsilon { beginReadingReflow() }
             return nil
         }
-        // A lazy row may disappear during remeasurement. Its ID and last known
-        // height still let the scroll view restore it at the same visible point.
-        let layout = [target.height, geometry.viewportHeight, geometry.contentHeight, frame?.minY ?? -.infinity]
-            .map { ($0 * 2).rounded() }
-        guard layout != target.appliedLayout else { return nil }
-        target.appliedLayout = layout
+        target.height = height
+        target.viewportHeight = geometry.viewportHeight
+        target.contentHeight = geometry.contentHeight
         readingAnchor = target
-        return (target.id, anchor)
+
+        // 先比较实际阅读点。部分可见的消息无法用 0...1 的对齐锚点表达，
+        // 直接截断锚点会把整条回答吸附到视口边缘。
+        let travel = geometry.viewportHeight - height
+        let anchor = abs(travel) > 0.5 ? min(1, max(0, desired / travel)) : 0.5
+        if let frame {
+            let delta = frame.minY - desired
+            guard abs(delta) > Self.scrollEpsilon else { return nil }
+            if abs(desired - anchor * travel) > Self.scrollEpsilon {
+                let bottom = geometry.contentHeight + geometry.insetBottom - geometry.viewportHeight
+                let offset = max(0, min(bottom, geometry.offsetY + delta))
+                return abs(offset - geometry.offsetY) > Self.scrollEpsilon ? .offset(offset) : nil
+            }
+        }
+        // 惰性列表重排时可能暂时卸载阅读行，仍可通过消息 ID 找回。
+        return .message(target.id, anchor: anchor)
     }
 
     // MARK: 会话身份与请求世代

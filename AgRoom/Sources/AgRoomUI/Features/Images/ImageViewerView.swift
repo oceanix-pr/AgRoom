@@ -27,7 +27,7 @@ enum ImageKnowledgeSaveOperation {
 
 /// 图片浏览器：缩放/平移/旋转、同目录翻页、EXIF 信息、一键 OCR
 public struct ImageViewerView: View {
-    let hub: Hub
+    private let spaceScope: SpaceScope
 
     @State private var imageURLs: [URL] = []
     @State private var currentIndex: Int?
@@ -48,7 +48,11 @@ public struct ImageViewerView: View {
     @State private var showErrorAlert = false
 
     public init(hub: Hub) {
-        self.hub = hub
+        self.init(scope: hub.scope(for: hub.spaceStore.current))
+    }
+
+    public init(scope spaceScope: SpaceScope) {
+        self.spaceScope = spaceScope
     }
 
     private var currentURL: URL? {
@@ -345,8 +349,8 @@ public struct ImageViewerView: View {
 
     private func saveOCRToKnowledge() {
         guard ocrSaveTask == nil else { return }
-        let originSpace = hub.spaceStore.current
-        let knowledge = hub.makeKnowledgeService(for: originSpace)
+        let originSpace = spaceScope.space
+        let knowledge = spaceScope.makeKnowledgeService()
         let item = KnowledgeItem(
             title: (currentURL?.deletingPathExtension().lastPathComponent ?? "OCR") + " (OCR)",
             content: ocrText,
@@ -359,14 +363,14 @@ public struct ImageViewerView: View {
                 let result = try await ImageKnowledgeSaveOperation.run(
                     item: item,
                     originSpace: originSpace,
-                    isCurrent: { hub.spaceStore.current == originSpace && showOCRSheet },
+                    isCurrent: { spaceScope.isCurrent && showOCRSheet },
                     service: knowledge
                 )
                 if case .saved = result { showOCRSheet = false }
             } catch is CancellationError {
                 // Dismissing the sheet or switching space cancels the pending save.
             } catch {
-                if hub.spaceStore.current == originSpace && showOCRSheet {
+                if spaceScope.isCurrent && showOCRSheet {
                     ocrError = L.actionableError(error, fallbackKey: "error.actionable.ocr_save")
                 }
             }

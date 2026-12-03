@@ -22,6 +22,7 @@ struct NativeAppScriptInputs: Sendable {
         let records: [String: [NativeAppRecord]]
         let files: [String: FileInfo]
         let data: [String: HostDataTable]?
+        var fileGroups: [String: [String]]? = nil
     }
     let payload: Data
     let files: [String: Data]
@@ -30,14 +31,29 @@ struct NativeAppScriptInputs: Sendable {
 
 extension NativeAppWorkspace {
     func scriptInputs(values: [String: NativeAppValue], records: [String: NativeAppScriptRecordQuery],
-                      files: [String: UUID]) async throws -> NativeAppScriptInputs {
-        try await nativeAppStorageOperation {
-            try await NativeAppDisk.shared.scriptInputs(self, values: values, queries: records, fileIDs: files)
+                      files: [String: UUID], fileGroups: [String: [UUID]] = [:]) async throws -> NativeAppScriptInputs {
+        guard files.count + fileGroups.count <= 8, Set(files.keys).isDisjoint(with: fileGroups.keys),
+              fileGroups.keys.allSatisfy(NativeAppDefinition.validID),
+              fileGroups.values.allSatisfy({ $0.count <= 32 && Set($0).count == $0.count }) else { throw NativeAppError(.invalidDefinition) }
+        var flattened = files
+        var groups: [String: [String]] = [:]
+        for (key, ids) in fileGroups {
+            let prefix = "g-" + NativeAppDisk.digest(Data(key.utf8)).prefix(32) + "-"
+            groups[key] = try ids.enumerated().map { index, id in
+                let name = prefix + String(index)
+                guard flattened[name] == nil else { throw NativeAppError(.invalidDefinition) }
+                flattened[name] = id
+                return name
+            }
+        }
+        let frozenIDs = flattened, frozenGroups = groups
+        return try await nativeAppStorageOperation {
+            try await disk.scriptInputs(self, values: values, queries: records, fileIDs: frozenIDs, fileGroups: frozenGroups)
         }
     }
 
     public func validateScriptInstallation(_ definition: NativeAppDefinition) async throws {
-        try await nativeAppStorageOperation { try await NativeAppDisk.shared.validateScriptInstallation(self, definition: definition) }
+        try await nativeAppStorageOperation { try await disk.validateScriptInstallation(self, definition: definition) }
     }
 }
 
@@ -50,9 +66,9 @@ extension NativeAppDisk {
 
     /// One read transaction, independent of the UI's pagination. Oversized queries fail explicitly.
     func scriptInputs(_ workspace: NativeAppWorkspace, values: [String: NativeAppValue],
-                      queries: [String: NativeAppScriptRecordQuery], fileIDs: [String: UUID]) throws -> NativeAppScriptInputs {
+                      queries: [String: NativeAppScriptRecordQuery], fileIDs: [String: UUID], fileGroups: [String: [String]]) throws -> NativeAppScriptInputs {
         guard values.count <= 32, values.allSatisfy({ NativeAppDefinition.validID($0.key) && $0.value.isBounded }),
-              queries.count <= 8, fileIDs.count <= 8,
+              queries.count <= 8, fileIDs.count <= 32,
               queries.keys.allSatisfy(NativeAppDefinition.validID), fileIDs.keys.allSatisfy(NativeAppDefinition.validID) else {
             throw NativeAppError(.tooLarge)
         }
@@ -100,7 +116,8 @@ extension NativeAppDisk {
             }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
-            let payload = try encoder.encode(NativeAppScriptInputs.Payload(inputs: values, records: records, files: metadata, data: nil))
+            let payload = try encoder.encode(NativeAppScriptInputs.Payload(inputs: values, records: records, files: metadata, data: nil,
+                                                                          fileGroups: fileGroups.isEmpty ? nil : fileGroups))
             guard payload.count <= 5 * 1024 * 1024 else { throw NativeAppError(.tooLarge) }
             return NativeAppScriptInputs(payload: payload, files: files)
         }

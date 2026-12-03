@@ -50,7 +50,7 @@ struct MailComposeView: View {
         .sheet(item: $viewModel.presetPreview) { preview in
             VStack(alignment: .leading, spacing: 16) {
                 Text(preview.preset.name).font(.headline)
-                ScrollView { Text(preview.preset.body).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                MailPresetContentPreview(preset: preview.preset)
                 Text(L.string("mail.presets.previewHint")).font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button(L.string("common.cancel")) { viewModel.presetPreview = nil }
@@ -202,6 +202,7 @@ struct MailComposeView: View {
             styleButton(.bold, icon: "bold", key: "bold", shortcut: "b")
             styleButton(.italic, icon: "italic", key: "italic", shortcut: "i")
             styleButton(.underline, icon: "underline", key: "underline", shortcut: "u")
+            MailRichFormattingButtons(controls: formatting) { chooseAttachments(imagesOnly: true, inline: true) }
             Divider().frame(height: 16)
             presetMenu(.signature, icon: "signature")
             presetMenu(.reply, icon: "text.quote")
@@ -432,7 +433,7 @@ struct MailComposeView: View {
         return language == .system ? .current : Locale(identifier: language.rawValue)
     }
 
-    private func chooseAttachments(imagesOnly: Bool = false) {
+    private func chooseAttachments(imagesOnly: Bool = false, inline: Bool = false) {
         let ticket = UUID(); attachmentSelectionID = ticket
         let panel = NSOpenPanel()
         panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = true
@@ -442,7 +443,7 @@ struct MailComposeView: View {
             let choice = await ArtifactExportChoice.choose(panel)
             guard ticket == attachmentSelectionID else { return }
             attachmentPanel = nil
-            if case .selected = choice { viewModel.addAttachmentFiles(panel.urls) }
+            if case .selected = choice { viewModel.addAttachmentFiles(panel.urls, inline: inline) { formatting.insertImages($0) } }
         }
     }
 

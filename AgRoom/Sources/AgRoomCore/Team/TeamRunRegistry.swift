@@ -13,6 +13,8 @@ public actor TeamRunRegistry {
     }
 
     private var coordinators: [Key: TeamCoordinator] = [:]
+    private struct VerificationRun { let id: UUID; let task: Task<TeamVerification, Error> }
+    private var verifications: [Key: VerificationRun] = [:]
 
     public init() {}
 
@@ -24,22 +26,34 @@ public actor TeamRunRegistry {
         coordinators.removeValue(forKey: Key(space: space.rawValue, taskID: taskID))
     }
 
+    func registerVerification(_ task: Task<TeamVerification, Error>, id: UUID, taskID: UUID, space: AppSpace) {
+        verifications[Key(space: space.rawValue, taskID: taskID)] = VerificationRun(id: id, task: task)
+    }
+    func unregisterVerification(id: UUID, taskID: UUID, space: AppSpace) {
+        let key = Key(space: space.rawValue, taskID: taskID)
+        if verifications[key]?.id == id { verifications[key] = nil }
+    }
+
     /// 请求取消；返回是否找到本空间的运行。
     @discardableResult
     public func cancel(taskID: UUID, space: AppSpace) async -> Bool {
-        guard let coordinator = coordinators[Key(space: space.rawValue, taskID: taskID)] else {
-            return false
-        }
-        await coordinator.cancel()
-        await coordinator.waitForCompletion()
-        return true
+        let key = Key(space: space.rawValue, taskID: taskID)
+        let coordinator = coordinators[key]
+        let verification = verifications[key]
+        verification?.task.cancel()
+        await coordinator?.cancel()
+        await coordinator?.waitForCompletion()
+        if let verification { _ = await verification.task.result }
+        return coordinator != nil || verification != nil
     }
 
     public func isRunning(taskID: UUID, space: AppSpace) -> Bool {
-        coordinators[Key(space: space.rawValue, taskID: taskID)] != nil
+        let key = Key(space: space.rawValue, taskID: taskID)
+        return coordinators[key] != nil || verifications[key] != nil
     }
 
     public func activeTaskIDs(in space: AppSpace) -> Set<UUID> {
         Set(coordinators.keys.filter { $0.space == space.rawValue }.map(\.taskID))
+            .union(verifications.keys.filter { $0.space == space.rawValue }.map(\.taskID))
     }
 }

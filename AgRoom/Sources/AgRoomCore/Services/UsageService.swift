@@ -5,8 +5,10 @@ import GRDB
 public struct ProviderUsageRecorder: Sendable {
     let service: UsageService
     let source: String
+    let space: AppSpace?
     let sessionID: UUID?
-    public init(service: UsageService, source: String, sessionID: UUID? = nil) {
+    public init(service: UsageService, source: String, sessionID: UUID? = nil, space: AppSpace? = nil) {
+        self.space = space
         self.service = service; self.source = source; self.sessionID = sessionID
     }
     func begin(providerID: UUID, model: String, providerName: String? = nil) async -> UUID {
@@ -48,8 +50,8 @@ final class ProviderUsageProgress: @unchecked Sendable {
 /// Bound to one space database. Receipts outlive display edits and conversation deletion.
 public final class UsageService: Sendable {
     public static let didChange = Notification.Name("agroom.usage.didChange")
-    private let databaseQueue: DatabaseQueue
-    public init(databaseQueue: DatabaseQueue) { self.databaseQueue = databaseQueue }
+    private let databaseQueue: any DatabaseWriter
+    public init(databaseQueue: any DatabaseWriter) { self.databaseQueue = databaseQueue }
 
     static func createSchema(_ db: Database) throws {
         try db.create(table: "provider_usage", ifNotExists: true) { t in
@@ -100,72 +102,94 @@ public final class UsageService: Sendable {
     public func getStats(in interval: DateInterval? = nil, calendar: Calendar = .current) async throws -> UsageStats {
         try await databaseQueue.read { db in
             let predicate = Self.predicate(interval: interval, filter: .all)
-            let cursor = try Row.fetchCursor(db, sql: """
-                SELECT u.*, s.title AS sessionTitle FROM provider_usage u
-                LEFT JOIN chat_sessions s ON s.id = u.sessionId
-                \(predicate.sql) ORDER BY u.startedAt DESC, u.id DESC
-                """, arguments: predicate.arguments)
+            let from = "FROM provider_usage u " + predicate.sql
+            let counts = """
+                COUNT(*) AS turns, COALESCE(SUM(inputTokens),0) AS input, COALESCE(SUM(outputTokens),0) AS output,
+                COUNT(inputTokens) AS reportedInput, COUNT(outputTokens) AS reportedOutput,
+                COALESCE(SUM(cacheReadTokens),0) AS cacheRead, COALESCE(SUM(cacheWriteTokens),0) AS cacheWrite,
+                COUNT(cacheReadTokens) AS reportedRead, COUNT(cacheWriteTokens) AS reportedWrite,
+                COUNT(*) FILTER(WHERE cacheReadTokens IS NULL OR cacheWriteTokens IS NULL) AS unknownCache
+                """
             var stats = UsageStats()
-            var sessions: [String: UsageStats.SessionUsage] = [:]
-            var models: [String: UsageModelSummary] = [:]
-            let formatter = DateFormatter()
-            formatter.calendar = calendar; formatter.timeZone = calendar.timeZone
-            formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyy-MM-dd"
-            while let row = try cursor.next() {
-                let input: Int? = row["inputTokens"], output: Int? = row["outputTokens"]
-                let date: Date = row["startedAt"], source: String = row["source"], status: String = row["status"]
-                let i = input ?? 0, o = output ?? 0
-                stats.totalInputTokens += i; stats.totalOutputTokens += o; stats.totalTurns += 1
-                if input != nil { stats.reportedInputRecords += 1 }
-                if output != nil { stats.reportedOutputRecords += 1 }
-                if source == "legacy" { stats.legacyTurns += 1 }
-                else {
-                    stats.totalRequests += 1
-                    if input == nil || output == nil { stats.unreportedRequests += 1 }
-                    if status == "failed" || status == "cancelled" { stats.failedRequests += 1 }
-                    if status == "started" { stats.unfinishedRequests += 1 }
-                }
-                let record = Self.record(row)
-                let model = record.usage.reportedModel ?? record.requestedModel
-                let groupID = "\(record.providerID ?? "legacy"):\(record.usage.reportedModel != nil):\(model)"
-                var group = models[groupID] ?? UsageModelSummary(id: groupID, model: model, providerName: record.providerName,
-                    isReportedModel: record.usage.reportedModel != nil, providerID: record.providerID)
-                if record.usage.hasCompleteImageTokenCounts {
-                    group.completeImageRecords += 1
-                    group.imageInputText += record.usage.inputText ?? 0
-                    group.imageInputImage += record.usage.inputImage ?? 0
-                    group.imageOutputImage += record.usage.outputImage ?? 0
-                }
-                group.input += i; group.output += o; group.requests += 1
-                group.cacheRead += record.usage.cacheRead ?? 0; group.cacheWrite += record.usage.cacheWrite ?? 0
-                if input != nil { group.reportedInputRecords += 1 }
-                if output != nil { group.reportedOutputRecords += 1 }
-                if record.usage.cacheRead != nil { group.reportedCacheReadRecords += 1; stats.reportedCacheReadRecords += 1 }
-                if record.usage.cacheWrite != nil { group.reportedCacheWriteRecords += 1; stats.reportedCacheWriteRecords += 1 }
-                if record.usage.cacheRead == nil || record.usage.cacheWrite == nil { group.unknownCacheRequests += 1 }
-                models[groupID] = group
-                stats.totalCacheReadTokens += record.usage.cacheRead ?? 0
-                stats.totalCacheWriteTokens += record.usage.cacheWrite ?? 0
-                if record.usage.cacheRead == nil || record.usage.cacheWrite == nil { stats.unknownCacheRequests += 1 }
-                let key = formatter.string(from: date)
-                var day = stats.byDay[key] ?? (input: 0, output: 0, turns: 0)
-                day.input += i; day.output += o; day.turns += 1; stats.byDay[key] = day
-                // Auxiliary requests without a chat remain visible in the same-space totals.
-                let sessionID: String? = row["sessionId"]
-                let id = sessionID ?? "auxiliary"
-                let title: String? = row["sessionTitle"]
-                let previous = sessions[id]
-                let inputTokens = (previous?.inputTokens ?? 0) + i
-                let outputTokens = (previous?.outputTokens ?? 0) + o
-                let turns = (previous?.turns ?? 0) + 1
-                let updatedAt = max(previous?.updatedAt ?? date, date)
-                sessions[id] = UsageStats.SessionUsage(
-                    id: id, title: title ?? "", inputTokens: inputTokens, outputTokens: outputTokens,
-                    turns: turns, updatedAt: updatedAt, isDeleted: sessionID != nil && title == nil
-                )
+            let completeImage = "inputTextTokens>=0 AND inputImageTokens>=0 AND outputImageTokens>=0 AND inputTokens-inputTextTokens=inputImageTokens AND outputImageTokens=outputTokens"
+            let models = try Row.fetchAll(db, sql: """
+                SELECT \(counts), providerId, providerName, COALESCE(reportedModel,model) AS label,
+                    COUNT(*) FILTER(WHERE source='legacy') AS legacy,
+                    COUNT(*) FILTER(WHERE source!='legacy' AND (inputTokens IS NULL OR outputTokens IS NULL)) AS unreported,
+                    COUNT(*) FILTER(WHERE source!='legacy' AND status IN ('failed','cancelled')) AS failed,
+                    COUNT(*) FILTER(WHERE source!='legacy' AND status='started') AS unfinished,
+                    reportedModel IS NOT NULL AS reported, MAX(startedAt || id) AS latest,
+                    COUNT(*) FILTER(WHERE \(completeImage)) AS images,
+                    COALESCE(SUM(inputTextTokens) FILTER(WHERE \(completeImage)),0) AS imageText,
+                    COALESCE(SUM(inputImageTokens) FILTER(WHERE \(completeImage)),0) AS imageInput,
+                    COALESCE(SUM(outputImageTokens) FILTER(WHERE \(completeImage)),0) AS imageOutput
+                \(from) GROUP BY providerId, reported, label ORDER BY input+output DESC, providerId, label
+                """, arguments: predicate.arguments)
+            // Model groups partition all receipts, so their sums also give the overall totals.
+            for row in models {
+                let provider: String? = row["providerId"], model: String = row["label"], reported: Bool = row["reported"]
+                var group = UsageModelSummary(id: "\(provider ?? "legacy"):\(reported):\(model)", model: model,
+                    providerName: row["providerName"], isReportedModel: reported, providerID: provider)
+                group.input = row["input"]; group.output = row["output"]; group.requests = row["turns"]
+                group.cacheRead = row["cacheRead"]; group.cacheWrite = row["cacheWrite"]
+                group.reportedInputRecords = row["reportedInput"]; group.reportedOutputRecords = row["reportedOutput"]
+                group.reportedCacheReadRecords = row["reportedRead"]; group.reportedCacheWriteRecords = row["reportedWrite"]
+                group.unknownCacheRequests = row["unknownCache"]; group.completeImageRecords = row["images"]
+                group.imageInputText = row["imageText"]; group.imageInputImage = row["imageInput"]; group.imageOutputImage = row["imageOutput"]
+                stats.byModel.append(group)
+                stats.totalTurns += group.requests
+                stats.totalInputTokens += group.input
+                stats.totalOutputTokens += group.output
+                stats.reportedInputRecords += group.reportedInputRecords
+                stats.reportedOutputRecords += group.reportedOutputRecords
+                stats.totalCacheReadTokens += group.cacheRead
+                stats.totalCacheWriteTokens += group.cacheWrite
+                stats.reportedCacheReadRecords += group.reportedCacheReadRecords
+                stats.reportedCacheWriteRecords += group.reportedCacheWriteRecords
+                stats.unknownCacheRequests += group.unknownCacheRequests
+                stats.legacyTurns += row["legacy"] as Int
+                stats.failedRequests += row["failed"] as Int
+                stats.unfinishedRequests += row["unfinished"] as Int
+                stats.unreportedRequests += row["unreported"] as Int
             }
-            stats.byModel = models.values.sorted { $0.input + $0.output > $1.input + $1.output }
-            stats.bySession = sessions.values.sorted { $0.updatedAt > $1.updatedAt }
+            guard stats.totalTurns > 0 else { return stats }
+            stats.totalRequests = stats.totalTurns - stats.legacyTurns
+            stats.bySession = try Row.fetchAll(db, sql: """
+                SELECT u.sessionId,s.title,COALESCE(SUM(inputTokens),0) AS input,COALESCE(SUM(outputTokens),0) AS output,
+                    COUNT(*) AS turns,MAX(startedAt) AS updated FROM provider_usage u LEFT JOIN chat_sessions s ON s.id=u.sessionId
+                \(predicate.sql) GROUP BY u.sessionId ORDER BY updated DESC, u.sessionId
+                """, arguments: predicate.arguments).map { row in
+                    let session: String? = row["sessionId"], title: String? = row["title"]
+                    return .init(id: session ?? "auxiliary", title: title ?? "", inputTokens: row["input"], outputTokens: row["output"],
+                                 turns: row["turns"], updatedAt: row["updated"], isDeleted: session != nil && title == nil)
+                }
+
+            let zone = calendar.timeZone
+            let day = DatabaseFunction("agroom_stats_day", argumentCount: 1, pure: true) { values -> Int? in
+                guard let epoch = Double.fromDatabaseValue(values[0]) else { return nil }
+                let offset = zone.secondsFromGMT(for: Date(timeIntervalSince1970: epoch))
+                return Int(floor((epoch + Double(offset)) / 86_400))
+            }
+            let local = zone == TimeZone.current
+            if !local { db.add(function: day) }
+            defer { if !local { db.remove(function: day) } }
+            let key = local ? "date(startedAt,'localtime')" : "agroom_stats_day(unixepoch(startedAt))"
+            // SQLite already returns the local Gregorian key. Other calendars are formatted
+            // once per occupied day, using dates from this same read transaction.
+            let localGregorian = local && (calendar.identifier == .gregorian || calendar.identifier == .iso8601)
+            let formatter: DateFormatter? = localGregorian ? nil : {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.calendar = calendar; formatter.timeZone = zone; formatter.dateFormat = "yyyy-MM-dd"
+                return formatter
+            }()
+            for row in try Row.fetchAll(db, sql: """
+                SELECT \(localGregorian ? key : "MAX(startedAt)") AS bucket,COALESCE(SUM(inputTokens),0) AS input,
+                    COALESCE(SUM(outputTokens),0) AS output,COUNT(*) AS turns \(from) GROUP BY \(key)
+                """, arguments: predicate.arguments) {
+                let label: String = formatter.map { $0.string(from: row["bucket"]) } ?? row["bucket"]
+                stats.byDay[label] = (row["input"], row["output"], row["turns"])
+            }
             return stats
         }
     }

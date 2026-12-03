@@ -104,6 +104,8 @@ struct BrowserInteractionTests {
         #expect(restored.readSnapshotVersion == nil && restored.urlText == url.absoluteString)
         #expect(throws: (any Error).self) { try restored.validateSnapshot(authorizationKey: "browser-page#\(id.uuidString)#\(oldRead.uuidString)") }
         service.closeTab(restored)
+        #expect(restored.webView.navigationDelegate == nil && restored.webView.uiDelegate == nil)
+        #expect(restored.webView.configuration.userContentController.userScripts.isEmpty)
     }
 
     @Test("A concurrent observation cannot mint new execution authority after a reused grant was checked")

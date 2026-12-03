@@ -99,7 +99,7 @@ extension MailService {
 
     /// Apply one authoritative remote UID/flag snapshot in a transaction. New messages
     /// arriving after that snapshot are retained; unacknowledged local flag edits win.
-    func reconcile(folderID: UUID, previouslyCached: Set<UInt32>, remote: Set<UInt32>, seen: Set<UInt32>, starred: Set<UInt32>, expectedFolder: MailFolder? = nil) async throws {
+    func reconcile(folderID: UUID, previouslyCached: Set<UInt32>, remote: Set<UInt32>, seen: Set<UInt32>, starred: Set<UInt32>, expectedFolder: MailFolder? = nil, fullInventory: Bool = true) async throws {
         try await databaseQueue.maintenanceWrite { db in
             if let expectedFolder {
                 guard expectedFolder.id == folderID else { throw MailFolderMutationError.changed }
@@ -119,7 +119,7 @@ extension MailService {
                 }
             }
             let cached = Set(try Int64.fetchAll(db, sql: "SELECT uid FROM mail_messages WHERE folderId = ? AND uid < ?", arguments: [folderID.uuidString, Int64(Self.localUIDFloor)]).compactMap(UInt32.init(exactly:)))
-            try db.execute(sql: "INSERT INTO mail_sync_coverage (folderID, remoteCount, complete, checkedAt) VALUES (?, ?, ?, ?) ON CONFLICT(folderID) DO UPDATE SET remoteCount = excluded.remoteCount, complete = excluded.complete, checkedAt = excluded.checkedAt", arguments: [folderID.uuidString, remote.count, remote.isSubset(of: cached), Date()])
+            try db.execute(sql: "INSERT INTO mail_sync_coverage (folderID, remoteCount, complete, checkedAt) VALUES (?, ?, ?, ?) ON CONFLICT(folderID) DO UPDATE SET remoteCount = excluded.remoteCount, complete = excluded.complete, checkedAt = CASE WHEN ? THEN excluded.checkedAt ELSE mail_sync_coverage.checkedAt END", arguments: [folderID.uuidString, remote.count, remote.isSubset(of: cached), Date(), fullInventory])
         }
     }
 }

@@ -318,7 +318,7 @@ struct NoteMigrationParityTests {
             note.text = "Part \(index)"; note.segments = [.init(timestamp: 0,endTimestamp: 0.15,text: "Part \(index)")]
             var todo = NoteTodo(title: "Task \(index)"); todo.sourceTimestamp = 0.1; note.todos = [todo]
             note = try await store.save(note)
-            try await store.addMediaFile(noteID: note.id,name: "source.caf",file: audio)
+            try await store.addMedia(noteID: note.id, name: "source.caf", data: Data(contentsOf: audio))
             notes.append(note)
         }
         let stale = try await store.planRecordingMerge(ids: notes.map(\.id))
@@ -326,6 +326,9 @@ struct NoteMigrationParityTests {
         await #expect(throws: NoteStoreError.conflict) { try await store.applyRecordingMerge(stale) }
         #expect(try await store.list().count == 2)
         let plan = try await store.planRecordingMerge(ids: notes.map(\.id))
+        let first = try #require(plan.items.first)
+        #expect(first.source.duration == nil)
+        try await store.cacheDuration(first.duration, noteID: first.note.id, mediaID: first.source.id)
         let merged = try await store.applyRecordingMerge(plan)
         #expect(merged.id == notes[1].id && merged.title == notes[1].title)
         #expect(abs(merged.segments[1].timestamp - plan.items[0].duration) < 0.001)
@@ -336,7 +339,9 @@ struct NoteMigrationParityTests {
     }
     @Test @MainActor func workflowLeasesAndExitHandoffRequireExplicitAuthorization() async throws {
         let root = try self.root(); defer { try? FileManager.default.removeItem(at: root) }
-        let (queue,store) = try self.store(), note = try await store.save(WorkNote(title: "Private"))
+        let (queue,store) = try self.store()
+        var source = WorkNote(title: "Private"); source.text = "Private meeting text"
+        let note = try await store.save(source)
         let job = try await store.enqueueWorkflow(note: note,mediaID: nil,settings: .init(),summaryPrompt: "Summary",steps: [.summary])
         let claim = try await store.claimWorkflow(job.id,leased: true)
         await #expect(throws: NoteStoreError.conflict) { try await store.claimWorkflow(job.id,leased: true) }
@@ -384,11 +389,11 @@ struct NoteMigrationParityTests {
     @Test @MainActor func newNoteClearsPreviousVisualsAndStoppedPlaybackCannotStartLate() async throws {
         let (queue,store) = try self.store()
         let model = NotesModel(hub: Hub(spaceStore: SpaceStore(space: .work,databaseQueue: queue)),space: .work)
-        await model.create()
+        await model.create(.init(text: "Fixture note"))
         model.frames = [.init(seconds: 2,jpeg: Data([1,2,3]))]
         model.transcriptionEngine = "whisper"; model.locale = "auto"; model.transcriptionEngine = "system"
         #expect(model.locale != "auto")
-        await model.create()
+        await model.create(.init(text: "Fixture note"))
         #expect(model.frames.isEmpty)
         let note = try #require(model.draft)
         try await store.addMedia(noteID: note.id,name: "audio.wav",data: Data([1,2,3]))
@@ -403,7 +408,7 @@ struct NoteMigrationParityTests {
         let preferences = try #require(hub.makeProductPreferencesService(for: .work))
         var consent = NoteProcessingPreferences(); consent.voiceprintConsent = true
         try await preferences.save(consent,key: "notes.processing")
-        let note = try await store.save(WorkNote(title: "Revoked consent")), mediaID = UUID()
+        let note = try await store.save(WorkNote(title: "Revoked consent", entryType: .audio)), mediaID = UUID()
         try await store.addMedia(id: mediaID,noteID: note.id,name: "audio.wav",data: Data([1,2,3]))
         var settings = NoteTranscriptionSettings(); settings.diarizationEnabled = true
         let job = try await store.enqueueWorkflow(note: note,mediaID: mediaID,settings: settings,summaryPrompt: "Summary",steps: [.transcription])
@@ -419,7 +424,7 @@ struct NoteMigrationParityTests {
         let (queue,_) = try self.store()
         let hub = Hub(spaceStore: SpaceStore(space: .work,databaseQueue: queue))
         var model: NotesModel? = NotesModel(hub: hub,space: .work)
-        await model?.create()
+        await model?.create(.init(text: "Fixture note"))
         model?.draft?.text = "unsaved source"
         let retained = try #require(model)
         retained.run { try await Task.sleep(for: .milliseconds(30)); retained.draft?.text = "completed"; _ = await retained.save() }

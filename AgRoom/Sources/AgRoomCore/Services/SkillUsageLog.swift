@@ -27,11 +27,13 @@ public struct SkillUsageSummary: Sendable, Equatable {
     public let runs: Int
     /// 失败事件数（加载失败 + 脚本失败）
     public let failures: Int
+    /// 加载失败单列：脚本失败已经包含在 runs 中，不能重复计入分母。
+    public let loadFailures: Int
     /// 最近一次使用（任意事件）
     public let lastUsed: Date
 
     /// 全部事件数（失败率的分母）
-    public var total: Int { loads + runs + failures }
+    public var total: Int { loads + loadFailures + runs }
     /// 失败率（0...1；无事件时 nil）
     public var failureRate: Double? {
         guard total > 0 else { return nil }
@@ -42,10 +44,11 @@ public struct SkillUsageSummary: Sendable, Equatable {
         var loads = 0
         var runs = 0
         var failures = 0
+        var loadFailures = 0
         var lastUsed = Date.distantPast
 
         func summary() -> SkillUsageSummary {
-            SkillUsageSummary(loads: loads, runs: runs, failures: failures, lastUsed: lastUsed)
+            SkillUsageSummary(loads: loads, runs: runs, failures: failures, loadFailures: loadFailures, lastUsed: lastUsed)
         }
     }
 }
@@ -102,13 +105,26 @@ public final class SkillUsageLog: @unchecked Sendable {
     }
 
     /// 全库使用统计（技能页排序/展示用）：技能名 → 使用摘要（次数/失败率/最近使用）
+    @available(*, deprecated, message: "Use loadUsageStats() from UI code")
     public func usageStats() -> [String: SkillUsageSummary] {
-        let all = snapshot()
+        Self.summaries(snapshot())
+    }
+
+    public func loadUsageStats() async -> [String: SkillUsageSummary] {
+        await withCheckedContinuation { continuation in
+            Self.ioQueue.async { [fileURL] in
+                continuation.resume(returning: Self.summaries(Self.readEntries(from: fileURL)))
+            }
+        }
+    }
+
+    private static func summaries(_ all: [SkillUsageEntry]) -> [String: SkillUsageSummary] {
         var summaries: [String: SkillUsageSummary.Accumulator] = [:]
         for entry in all {
             var acc = summaries[entry.skill] ?? .init()
             if entry.tool == "skill_load" {
                 if entry.success { acc.loads += 1 }
+                else { acc.loadFailures += 1 }
             } else if entry.tool == "skill_run_script" {
                 acc.runs += 1
             }
@@ -121,7 +137,19 @@ public final class SkillUsageLog: @unchecked Sendable {
 
     /// 生成"使用反馈摘要"（注入 AI 重写上下文）：统计 + 最近失败详情
     public func feedbackSummary(for skill: String, recent: Int = 10) -> String? {
-        let all = entries(for: skill)
+        Self.feedback(entries(for: skill), recent: recent)
+    }
+
+    public func loadFeedback(for skill: String) async -> (count: Int, text: String?) {
+        await withCheckedContinuation { continuation in
+            Self.ioQueue.async { [fileURL] in
+                let entries = Self.readEntries(from: fileURL).filter { $0.skill == skill }.sorted { $0.time > $1.time }
+                continuation.resume(returning: (entries.count, Self.feedback(entries, recent: 10)))
+            }
+        }
+    }
+
+    private static func feedback(_ all: [SkillUsageEntry], recent: Int) -> String? {
         guard !all.isEmpty else { return nil }
         let loads = all.filter { $0.tool == "skill_load" }
         let runs = all.filter { $0.tool == "skill_run_script" }

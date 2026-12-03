@@ -4,7 +4,6 @@ import AgRoomCore
 /// 脚本与权限完整页面：会话权限、执行确认、授权规则、执行记录四区。
 /// 只绑定当前空间；会话上下文可选，设置页打开时只展示新会话默认值与本空间管理项。
 struct ScriptPermissionsView: View {
-    let hub: Hub
     let space: AppSpace
     let viewModel: ChatViewModel?
     let sessionId: UUID?
@@ -17,12 +16,11 @@ struct ScriptPermissionsView: View {
     @AppStorage(DispatcherSettings.defaultPermissionModeKey)
     private var defaultPermissionModeRaw = PermissionMode.workspaceWrite.rawValue
 
-    init(hub: Hub, space: AppSpace, viewModel: ChatViewModel? = nil, sessionId: UUID? = nil) {
-        self.hub = hub
-        self.space = space
+    init(spaceScope: SpaceScope, viewModel: ChatViewModel? = nil, sessionId: UUID? = nil) {
+        self.space = spaceScope.space
         self.viewModel = viewModel
         self.sessionId = sessionId
-        _model = StateObject(wrappedValue: ScriptPermissionsViewModel(hub: hub, space: space))
+        _model = StateObject(wrappedValue: ScriptPermissionsViewModel(spaceScope: spaceScope))
     }
 
     var body: some View {

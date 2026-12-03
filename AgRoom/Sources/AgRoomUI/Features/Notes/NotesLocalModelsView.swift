@@ -47,7 +47,7 @@ struct NotesLocalModelsView: View {
             if !sectionsOnly { await model.loadTranscriptionSettings() }
             if page == nil || page == .speakers { await model.loadVoiceprints() }
             if page == nil || page == .privacy {
-                do { privacyProviders = try await model.hub.providerService?.getAll().filter { ["localhost","127.0.0.1","::1","[::1]"].contains(URLComponents(string: $0.endpoint)?.host?.lowercased() ?? "") } ?? [] } catch { model.report(error) }
+                do { privacyProviders = try await model.spaceScope.providerService?.getAll().filter { ["localhost","127.0.0.1","::1","[::1]"].contains(URLComponents(string: $0.endpoint)?.host?.lowercased() ?? "") } ?? [] } catch { model.report(error) }
             }
         }
         .onChange(of: model.speechVoiceID) {
@@ -175,7 +175,7 @@ struct NotesLocalModelsView: View {
                     Button(L.string("notes.voiceprints.import")) { model.importVoiceprints() }.disabled(!model.processingPreferences.voiceprintConsent)
                     Button(L.string("notes.voiceprints.merge")) { model.mergeVoiceprints() }
                 }
-                if model.speakerResult == nil, let item = model.primaryMedia(model.media), model.draft?.segments.isEmpty == false {
+                if model.speakerResult == nil, let item = NoteMedia.playbackSource(model.draft?.transcriptMediaID, in: model.media), model.draft?.segments.isEmpty == false {
                     Button(L.string("notes.speakers")) { model.analyzeSpeakers(item) }.disabled(!model.processingPreferences.voiceprintConsent)
                 }
                 if model.voiceprints.isEmpty {
@@ -188,7 +188,9 @@ struct NotesLocalModelsView: View {
                         }
                     }
                     Button(L.string("notes.voiceprint.listen")) {
-                        if let turn = result.turns.first(where: { $0.speaker == selectedSpeaker }) { model.playSegment(turn.start,until: turn.end) }
+                        if let turn = result.turns.first(where: { $0.speaker == selectedSpeaker }) {
+                            model.playSegment(turn.start, until: turn.end, mediaID: model.draft?.transcriptMediaID)
+                        }
                     }
                     TextField(L.string("notes.voiceprint.name"), text: $speakerName)
                     Button(L.string("notes.voiceprint.register")) {

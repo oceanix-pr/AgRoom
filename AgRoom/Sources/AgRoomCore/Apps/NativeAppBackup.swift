@@ -114,22 +114,26 @@ public struct NativeAppDataRestorePlan: Sendable {
 extension NativeAppStore {
     public func backup(id: String, space: AppSpace) async throws -> NativeAppBackup {
         guard space == self.space else { throw NativeAppError(.spaceMismatch) }
-        return try await nativeAppStorageOperation(maintenanceKey: directoryURL.path) { try await NativeAppDisk.shared.backup(root: directoryURL, id: id, space: space) }
+        return try await disk(for: id).maintain(root: directoryURL, id: id) { disk in
+            try disk.backup(root: directoryURL, id: id, space: space)
+        }
     }
     public func inspectRestore(_ backup: NativeAppBackup, space: AppSpace) async throws -> NativeAppDataRestorePlan {
         guard backup.space == space, space == self.space else { throw NativeAppError(.spaceMismatch) }
-        return try await nativeAppStorageOperation(maintenanceKey: directoryURL.path) { try await NativeAppDisk.shared.inspectRestore(root: directoryURL, backup: backup) }
+        return try await nativeAppStorageOperation(maintenanceKey: directoryURL.path) { try await disk(for: backup.definition.id).inspectRestore(root: directoryURL, backup: backup) }
     }
     public func restore(_ backup: NativeAppBackup, space: AppSpace, replacing fingerprint: String?) async throws {
         guard backup.space == space, space == self.space else { throw NativeAppError(.spaceMismatch) }
-        try await nativeAppStorageOperation(maintenanceKey: directoryURL.path) { try await NativeAppDisk.shared.restoreBackup(root: directoryURL, backup: backup, expected: fingerprint) }
+        try await disk(for: backup.definition.id).maintain(root: directoryURL, id: backup.definition.id) { disk in
+            try disk.restoreBackup(root: directoryURL, backup: backup, expected: fingerprint)
+        }
     }
     public func recoveryBackup(id: String, space: AppSpace) async throws -> NativeAppBackup {
         guard space == self.space else { throw NativeAppError(.spaceMismatch) }
-        return try await NativeAppDisk.shared.recoveryBackup(root: directoryURL, id: id, space: space)
+        return try await disk(for: id).recoveryBackup(root: directoryURL, id: id, space: space)
     }
     public func rawRecoveryDirectory(id: String) async throws -> URL {
-        try await NativeAppDisk.shared.rawRecoveryDirectory(root: directoryURL, id: id)
+        try await disk(for: id).rawRecoveryDirectory(root: directoryURL, id: id)
     }
 }
 

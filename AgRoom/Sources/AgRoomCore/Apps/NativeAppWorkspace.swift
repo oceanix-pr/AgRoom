@@ -49,21 +49,34 @@ public struct NativeAppDraftState: Codable, Sendable {
     public init(values: [String: NativeAppValue], editors: [String: NativeAppEditingContext] = [:], boards: [String: NativeAppBoardProgress] = [:]) {
         self.values = values; self.editors = editors; self.boards = boards
     }
-    private enum CodingKeys: String, CodingKey { case values, editors, boards }
+    private enum CodingKeys: String, CodingKey { case values, editors, boards, format = "$format" }
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let format = try container.decodeIfPresent(String.self, forKey: .format), format != "native-app-draft-2" {
+            throw NativeAppError(.incompatibleState)
+        }
         values = try container.decode([String: NativeAppValue].self, forKey: .values)
         editors = try container.decodeIfPresent([String: NativeAppEditingContext].self, forKey: .editors) ?? [:]
         boards = try container.decodeIfPresent([String: NativeAppBoardProgress].self, forKey: .boards) ?? [:]
     }
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode("native-app-draft-2", forKey: .format)
+        try container.encode(values, forKey: .values)
+        try container.encode(editors, forKey: .editors)
+        try container.encode(boards, forKey: .boards)
+    }
     public func encoded() throws -> Data {
-        // Keep old scalar-only state byte-compatible; structured progress uses an envelope.
-        try editors.isEmpty && boards.isEmpty ? JSONEncoder().encode(values) : JSONEncoder().encode(self)
+        // Primitive flat drafts retain their original encoding. A reserved marker disambiguates structured values and editor envelopes.
+        try editors.isEmpty && boards.isEmpty && values.values.allSatisfy({ $0.valueType.isScalar })
+            ? JSONEncoder().encode(values) : JSONEncoder().encode(self)
     }
     public static func decode(_ data: Data) throws -> NativeAppDraftState {
         guard data.count <= NativeAppDefinition.maximumStateBytes else { throw NativeAppError(.tooLarge) }
         let decoder = JSONDecoder()
-        if let legacy = try? decoder.decode([String: NativeAppValue].self, from: data) { return .init(values: legacy) }
+        if let legacy = try? decoder.decode([String: NativeAppValue].self, from: data), legacy.values.allSatisfy({ $0.valueType.isScalar }) {
+            return .init(values: legacy)
+        }
         let state = try decoder.decode(Self.self, from: data)
         guard state.boards.count <= 4, state.boards.keys.allSatisfy(NativeAppDefinition.validID),
               state.editors.count <= 8, state.editors.allSatisfy({
@@ -81,50 +94,56 @@ public struct NativeAppWorkspace: Sendable {
     public let appID: String
     public let space: AppSpace
     let identity: UUID
+    let disk: NativeAppDisk
     public static let maximumFileBytes = 16 * 1024 * 1024
     public static let maximumTotalFileBytes = 128 * 1024 * 1024
     public static let maximumRecords = 10_000
     public static let maximumFiles = 256
 
     public func loadDraft(for definition: NativeAppDefinition) async throws -> NativeAppDraftState {
-        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await NativeAppDisk.shared.loadDraft(self, definition: definition) }
+        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await disk.loadDraft(self, definition: definition) }
     }
     public func saveDraft(_ state: NativeAppDraftState, for definition: NativeAppDefinition) async throws {
-        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await NativeAppDisk.shared.saveDraft(self, definition: definition, state: state) }
+        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await disk.saveDraft(self, definition: definition, state: state) }
     }
 
     public func records(collection: String, search: String = "", offset: Int = 0, limit: Int = 20) async throws -> [NativeAppRecord] {
-        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await NativeAppDisk.shared.records(self, collection: collection, search: search, offset: offset, limit: limit) }
+        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await disk.records(self, collection: collection, search: search, offset: offset, limit: limit) }
     }
     public func recordSummaries(collection: String, search: String = "", offset: Int = 0, limit: Int = 20) async throws -> NativeAppKnowledgePage {
-        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await NativeAppDisk.shared.recordSummaries(self, collection: collection, search: search, offset: offset, limit: limit) }
+        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await disk.recordSummaries(self, collection: collection, search: search, offset: offset, limit: limit) }
     }
     public func record(id: UUID) async throws -> NativeAppRecord {
-        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await NativeAppDisk.shared.record(self, id: id) }
+        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await disk.record(self, id: id) }
     }
     public func saveRecord(id: UUID, collection: String, title: String, content: String,
                            fields: [String: NativeAppValue] = [:], replacing revision: Int?) async throws {
-        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await NativeAppDisk.shared.saveRecord(self, id: id, collection: collection, title: title,
+        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await disk.saveRecord(self, id: id, collection: collection, title: title,
             content: content, fields: fields, revision: revision) }
     }
     public func deleteRecord(id: UUID, revision: Int) async throws {
-        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await NativeAppDisk.shared.deleteRecord(self, id: id, revision: revision) }
+        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await disk.deleteRecord(self, id: id, revision: revision) }
     }
     public func files() async throws -> [NativeAppFile] {
-        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await NativeAppDisk.shared.files(self) }
+        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await disk.files(self) }
     }
     public func fileData(id: UUID) async throws -> Data {
-        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await NativeAppDisk.shared.fileData(self, id: id) }
+        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await disk.fileData(self, id: id) }
     }
     public func saveFile(id: UUID, name: String, data: Data, recordID: UUID? = nil) async throws {
-        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await NativeAppDisk.shared.saveFile(self, id: id, name: name, data: data, recordID: recordID) }
+        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await disk.saveFile(self, id: id, name: name, data: data, recordID: recordID) }
     }
     public func deleteFile(_ file: NativeAppFile) async throws {
-        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await NativeAppDisk.shared.deleteFile(self, file: file) }
+        try await nativeAppStorageOperation(maintenanceKey: root.path) { try await disk.deleteFile(self, file: file) }
     }
-    public static func readSelectedFile(_ url: URL) async throws -> Data {
+    public static func readSelectedFile(_ url: URL, space: AppSpace? = nil) async throws -> Data {
         guard url.isFileURL else { throw NativeAppError(.unsafePath) }
+        if let space, ScriptSandbox.privateRoots(space: space).contains(where: { FileAreaService.isInside(url, root: $0) }) {
+            throw NativeAppError(.spaceMismatch)
+        }
         return try await Task.detached {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
             guard fd >= 0 else { throw NativeAppError(.unsafePath) }
             defer { Darwin.close(fd) }
@@ -135,17 +154,17 @@ public struct NativeAppWorkspace: Sendable {
 
 extension NativeAppStore {
     public func workspace(for definition: NativeAppDefinition) async throws -> NativeAppWorkspace {
-        try await nativeAppStorageOperation(maintenanceKey: directoryURL.path) { try await NativeAppDisk.shared.workspace(root: directoryURL, space: space, definition: definition) }
+        try await nativeAppStorageOperation(maintenanceKey: directoryURL.path) { try await disk(for: definition.id).workspace(root: directoryURL, space: space, definition: definition) }
     }
     public func loadIncludingRetained(id: String) async throws -> NativeAppSnapshot {
-        try await NativeAppDisk.shared.loadRetained(root: directoryURL, id: id)
+        try await disk(for: id).loadRetained(root: directoryURL, id: id)
     }
 }
 
 extension NativeAppDisk {
     func recordSummaries(_ workspace: NativeAppWorkspace, collection: String, search: String, offset: Int, limit: Int) throws -> NativeAppKnowledgePage {
         guard NativeAppDefinition.validID(collection) else { throw NativeAppError(.invalidDefinition) }
-        let database = try NativeAppDatabase(app: appDirectory(workspace))
+        let database = try database(for: workspace)
         let count = min(50, max(1, limit))
         let term = String(search.prefix(256)).replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_")
@@ -209,7 +228,7 @@ extension NativeAppDisk {
         guard current.definition.dataVersion == definition.dataVersion else { throw NativeAppError(.incompatibleState) }
         let app = try directory.child(definition.id, create: false)
         let identity = try workspaceIdentity(app: app, create: true)
-        return NativeAppWorkspace(root: root, appID: definition.id, space: space, identity: identity.id)
+        return NativeAppWorkspace(root: root, appID: definition.id, space: space, identity: identity.id, disk: self)
     }
 
     func appDirectory(_ workspace: NativeAppWorkspace) throws -> AppDirectory {
@@ -223,8 +242,7 @@ extension NativeAppDisk {
 
     func records(_ workspace: NativeAppWorkspace, collection: String, search: String, offset: Int, limit: Int) throws -> [NativeAppRecord] {
         guard NativeAppDefinition.validID(collection) else { throw NativeAppError(.invalidDefinition) }
-        let app = try appDirectory(workspace)
-        let database = try NativeAppDatabase(app: app)
+        let database = try database(for: workspace)
         let term = String(search.prefix(256)).replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_")
         return try database.queue.read { db in
@@ -237,7 +255,7 @@ extension NativeAppDisk {
     }
 
     func record(_ workspace: NativeAppWorkspace, id: UUID) throws -> NativeAppRecord {
-        let database = try NativeAppDatabase(app: appDirectory(workspace))
+        let database = try database(for: workspace)
         return try database.queue.read { db in
             guard let row = try Row.fetchOne(db, sql: "SELECT * FROM records WHERE id = ?", arguments: [id.uuidString]) else {
                 throw NativeAppError(.missing)
@@ -257,7 +275,7 @@ extension NativeAppDisk {
                     content: String, fields: [String: NativeAppValue], revision: Int?) throws {
         try Self.validateRecord(collection: collection, title: title, content: content, fields: fields)
         guard revision == nil || (revision! > 0 && revision! < NativeAppRecord.maximumRevision) else { throw NativeAppError(.capacity) }
-        let database = try NativeAppDatabase(app: appDirectory(workspace))
+        let database = try database(for: workspace)
         try database.queue.write { db in
             let old = try Row.fetchOne(db, sql: "SELECT revision, collection FROM records WHERE id = ?", arguments: [id.uuidString])
             let oldRevision: Int? = old?["revision"]
@@ -276,7 +294,7 @@ extension NativeAppDisk {
     }
 
     func deleteRecord(_ workspace: NativeAppWorkspace, id: UUID, revision: Int) throws {
-        let database = try NativeAppDatabase(app: appDirectory(workspace))
+        let database = try database(for: workspace)
         try database.queue.write { db in
             try Task.checkCancellation()
             try db.execute(sql: "DELETE FROM records WHERE id = ? AND revision = ?", arguments: [id.uuidString, revision])
@@ -285,15 +303,15 @@ extension NativeAppDisk {
     }
 
     func files(_ workspace: NativeAppWorkspace) throws -> [NativeAppFile] {
-        let app = try appDirectory(workspace)
-        let database = try NativeAppDatabase(app: app)
+        let database = try database(for: workspace)
+        let app = database.app
         try reconcileFiles(app: app, database: database)
         return try database.queue.read { try Row.fetchAll($0, sql: "SELECT * FROM files ORDER BY createdAt DESC, id ASC").map(Self.decodeFile) }
     }
 
     func fileData(_ workspace: NativeAppWorkspace, id: UUID) throws -> Data {
-        let app = try appDirectory(workspace)
-        let database = try NativeAppDatabase(app: app)
+        let database = try database(for: workspace)
+        let app = database.app
         let file = try database.queue.read { db in
             guard let row = try Row.fetchOne(db, sql: "SELECT * FROM files WHERE id = ?", arguments: [id.uuidString]) else { throw NativeAppError(.missing) }
             return try Self.decodeFile(row)
@@ -305,8 +323,8 @@ extension NativeAppDisk {
 
     func saveFile(_ workspace: NativeAppWorkspace, id: UUID, name: String, data: Data, recordID: UUID?) throws {
         guard Self.validFileName(name), data.count <= NativeAppWorkspace.maximumFileBytes else { throw NativeAppError(.tooLarge) }
-        let app = try appDirectory(workspace)
-        let database = try NativeAppDatabase(app: app)
+        let database = try database(for: workspace)
+        let app = database.app
         try reconcileFiles(app: app, database: database)
         let files = try app.child("files", create: true)
         let path = id.uuidString.lowercased()
@@ -326,8 +344,8 @@ extension NativeAppDisk {
     }
 
     func deleteFile(_ workspace: NativeAppWorkspace, file: NativeAppFile) throws {
-        let app = try appDirectory(workspace)
-        let database = try NativeAppDatabase(app: app)
+        let database = try database(for: workspace)
+        let app = database.app
         try database.queue.write { db in
             try Task.checkCancellation()
             try db.execute(sql: "DELETE FROM files WHERE id = ? AND sha256 = ?", arguments: [file.id.uuidString, file.sha256])
@@ -396,7 +414,7 @@ final class NativeAppDatabase {
             guard version <= 1 else { throw NativeAppError(.incompatibleState) }
             let pageSize = try Int.fetchOne(db, sql: "PRAGMA page_size") ?? 4096
             guard pageSize > 0 else { throw NativeAppError(.corruptData) }
-            try db.execute(sql: "PRAGMA journal_mode = DELETE; PRAGMA max_page_count = \(64 * 1024 * 1024 / pageSize)")
+            try db.execute(sql: "PRAGMA journal_mode = WAL; PRAGMA max_page_count = \(64 * 1024 * 1024 / pageSize)")
         }
         var migrator = DatabaseMigrator()
         migrator.registerMigration("v1_native_app_data") { db in

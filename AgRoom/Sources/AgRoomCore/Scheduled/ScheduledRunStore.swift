@@ -6,9 +6,9 @@ import GRDB
 /// 定时运行记录：绑定单一空间 `DatabaseQueue`。
 /// `(taskID, scheduledFor)` 唯一索引防止重复 tick、时钟回拨或并发扫描产生重复运行。
 public final class ScheduledRunStore: @unchecked Sendable {
-    private let databaseQueue: DatabaseQueue
+    private let databaseQueue: any DatabaseWriter
 
-    public init(databaseQueue: DatabaseQueue) {
+    public init(databaseQueue: any DatabaseWriter) {
         self.databaseQueue = databaseQueue
     }
 

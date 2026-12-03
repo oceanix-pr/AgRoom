@@ -32,18 +32,20 @@ extension KnowledgeService {
 
     /// Resolve scope using only hierarchy metadata and item identities. Keep legacy orphan/cycle handling
     /// consistent with the browser's tree when the requested folder includes descendants.
-    func scopedItemIDs(_ scope: KnowledgeSearchScope, limitedTo allowed: Set<UUID>?) async throws -> Set<UUID>? {
-        guard scope != .all else { return allowed }
+    func scopedItemIDs(_ scope: KnowledgeSearchScope, limitedTo allowed: Set<UUID>?, allowedBaseIDs: Set<UUID>? = nil) async throws -> Set<UUID>? {
+        guard scope != .all || allowedBaseIDs != nil else { return allowed }
         return try await databaseQueue.read { db in
-            try Self.scopedItemIDs(scope, limitedTo: allowed, in: db)
+            try Self.scopedItemIDs(scope, limitedTo: allowed, allowedBaseIDs: allowedBaseIDs, in: db)
         }
     }
 
-    static func scopedItemIDs(_ scope: KnowledgeSearchScope, limitedTo allowed: Set<UUID>?, in db: Database) throws -> Set<UUID>? {
+    static func scopedItemIDs(_ scope: KnowledgeSearchScope, limitedTo allowed: Set<UUID>?, allowedBaseIDs: Set<UUID>? = nil, in db: Database) throws -> Set<UUID>? {
         var predicate: String
         var args: StatementArguments = []
         switch scope {
-        case .all: return allowed
+        case .all:
+            guard allowedBaseIDs != nil else { return allowed }
+            predicate = "1"
         case .unfiled:
             predicate = "NOT EXISTS (SELECT 1 FROM knowledge_bases b WHERE b.id = knowledge_items.baseId)"
         case .base(let id):
@@ -63,6 +65,11 @@ extension KnowledgeService {
             predicate = "baseId = ? AND folderId IN (SELECT value FROM json_each(?))"
             args += [folder.baseId.uuidString, String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)]
         }
+        if let allowedBaseIDs {
+            guard !allowedBaseIDs.isEmpty else { return [] }
+            predicate += " AND baseId IN (SELECT value FROM json_each(?))"
+            args += [String(decoding: try JSONEncoder().encode(allowedBaseIDs), as: UTF8.self)]
+        }
         if let allowed {
             predicate += " AND id IN (SELECT value FROM json_each(?))"
             args += [String(decoding: try JSONEncoder().encode(allowed), as: UTF8.self)]
@@ -81,6 +88,7 @@ extension KnowledgeService {
             try db.execute(sql: """
                 UPDATE knowledge_items SET title = ?, content = ?, kind = ?, tagsJSON = ?, updatedAt = ? WHERE id = ?
                 """, arguments: [item.title, item.content, item.kind.rawValue, tags, Date(), item.id.uuidString])
+            try Self.syncTerms(item, in: db)
         }
     }
 

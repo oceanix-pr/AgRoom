@@ -51,7 +51,7 @@ struct MailSourceDocument: Sendable {
 @MainActor @Observable
 final class MailSourceModel {
     let request: MailSourceRequest
-    let hub: Hub
+    let spaceScope: SpaceScope
     let space: AppSpace
     var headersOnly: Bool
     var page = 0
@@ -62,9 +62,13 @@ final class MailSourceModel {
     private var task: Task<Void, Never>?
     var makeSyncService: @MainActor () -> MailSyncService?
 
-    init(request: MailSourceRequest, hub: Hub, space: AppSpace) {
-        self.request = request; self.hub = hub; self.space = space; self.headersOnly = request.headersOnly
-        self.makeSyncService = { hub.makeMailSyncService(for: space) }
+    convenience init(request: MailSourceRequest, hub: Hub, space: AppSpace) {
+        self.init(request: request, spaceScope: hub.scope(for: space), space: space)
+    }
+
+    init(request: MailSourceRequest, spaceScope: SpaceScope, space: AppSpace) {
+        self.request = request; self.spaceScope = spaceScope; self.space = space; self.headersOnly = request.headersOnly
+        self.makeSyncService = { spaceScope.makeMailSyncService() }
     }
 
     var pageCount: Int { document?.pageCount(headersOnly: headersOnly) ?? 1 }
@@ -76,7 +80,7 @@ final class MailSourceModel {
         task = Task {
             defer { if operation == token { busy = false; task = nil } }
             do {
-                guard let mail = hub.makeMailService(for: space), try await mail.message(id: request.messageID) != nil else { throw MailSyncError.messageNotFound }
+                guard let mail = spaceScope.makeMailService(), try await mail.message(id: request.messageID) != nil else { throw MailSyncError.messageNotFound }
                 var raw = try await mail.rawMessage(id: request.messageID)
                 if raw == nil, download {
                     guard let sync = makeSyncService() else { throw MailSyncError.accountNotFound }
@@ -145,7 +149,7 @@ struct MailSourceView: View {
         .onChange(of: model.headersOnly) { _, _ in model.page = 0 }
         .onDisappear { model.cancel() }
         .sheet(item: $export) { request in
-            MailTransferView(model: MailTransferModel(request: request, hub: model.hub, space: model.space))
+            MailTransferView(model: MailTransferModel(request: request, spaceScope: model.spaceScope, space: model.space))
         }
     }
 }

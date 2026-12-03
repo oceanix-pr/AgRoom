@@ -65,7 +65,8 @@ struct NoteCompletionTests {
             return "Committed summary"
         }
         await #expect(throws: CancellationError.self) { try await first.run(id: job.id, progress: { _ in }) }
-        #expect(try await store.workflows().first?.stage == 2)
+        let interrupted = try #require(try await store.workflows().first)
+        #expect(interrupted.effectiveSteps == [.summary, .todos] && interrupted.stage == 1)
         #expect(try await store.get(id: saved.id)?.summaries.count == 1)
         let resume = NoteWorkflowRunner(store: store) { _, prompt in await calls.add(prompt); return "[\"Action\"]" }
         try await resume.run(id: job.id, progress: { _ in })
@@ -75,7 +76,7 @@ struct NoteCompletionTests {
         #expect(try await store.workflows().first?.finished == true)
 
         let current = try #require(try await store.get(id: saved.id))
-        let queued = try await store.enqueueWorkflow(note: current, mediaID: nil, settings: .init(), summaryPrompt: "New")
+        let queued = try await store.enqueueWorkflow(note: current, mediaID: nil, settings: .init(), summaryPrompt: "New", steps: [.summary])
         let old = try await store.claimWorkflow(queued.id)
         _ = try await store.claimWorkflow(queued.id)
         var attempted = current; attempted.text = "Must roll back"

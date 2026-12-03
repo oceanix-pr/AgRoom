@@ -10,6 +10,12 @@ import ScreenCaptureKit
 public enum OCRService {
     public static let maximumImagePixels = 40_000_000
     public static let recognitionDimension = 4096
+    public struct TextLine: Sendable {
+        public let text: String
+        /// Vision coordinates: normalized, with the origin at the bottom left.
+        public let rectangle: [Double]
+        public let confidence: Float
+    }
 
     public enum OCRError: LocalizedError {
         case cannotLoadImage
@@ -41,6 +47,10 @@ public enum OCRService {
     }
 
     private static func perform(_ image: CGImage, request: VNRecognizeTextRequest) throws -> String {
+        try performLines(image, request: request).map(\.text).joined(separator: "\n")
+    }
+
+    private static func performLines(_ image: CGImage, request: VNRecognizeTextRequest) throws -> [TextLine] {
         try Task.checkCancellation()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["zh-Hans", "en-US"]
@@ -51,19 +61,27 @@ public enum OCRService {
         try Task.checkCancellation()
 
         let lines = (request.results ?? [])
-            .compactMap { $0.topCandidates(1).first?.string }
+            .compactMap { observation -> TextLine? in
+                guard let candidate = observation.topCandidates(1).first else { return nil }
+                let bounds = observation.boundingBox
+                return TextLine(text: candidate.string, rectangle: [bounds.minX, bounds.minY, bounds.width, bounds.height], confidence: candidate.confidence)
+            }
         guard !lines.isEmpty else {
             throw OCRError.noTextFound
         }
-        return lines.joined(separator: "\n")
+        return lines
     }
 
     /// Vision cancellation is forwarded to the actual request; decoding and recognition stay off the main actor.
     public static func recognizeCancellable(cgImage: CGImage) async throws -> String {
+        try await recognizeLinesCancellable(cgImage: cgImage).map(\.text).joined(separator: "\n")
+    }
+
+    public static func recognizeLinesCancellable(cgImage: CGImage) async throws -> [TextLine] {
         try validateDimensions(width: cgImage.width, height: cgImage.height)
         let input = RecognitionInput(image: cgImage)
         return try await TaskDeadline.run(until: Date().addingTimeInterval(60)) {
-            let job = Task.detached { try perform(input.image, request: input.request) }
+            let job = Task.detached { try performLines(input.image, request: input.request) }
             return try await withTaskCancellationHandler {
                 try await job.value
             } onCancel: { input.request.cancel(); job.cancel() }
@@ -71,13 +89,17 @@ public enum OCRService {
     }
 
     public static func recognizeCancellable(imageData: Data) async throws -> String {
+        try await recognizeLinesCancellable(imageData: imageData).map(\.text).joined(separator: "\n")
+    }
+
+    public static func recognizeLinesCancellable(imageData: Data) async throws -> [TextLine] {
         let image = try await Task.detached {
             try Task.checkCancellation()
             guard imageData.count <= 32 * 1024 * 1024,
                   let source = CGImageSourceCreateWithData(imageData as CFData, nil) else { throw OCRError.cannotLoadImage }
             return try boundedImage(source)
         }.value
-        return try await recognizeCancellable(cgImage: image)
+        return try await recognizeLinesCancellable(cgImage: image)
     }
 
     public static func recognizeCancellable(imageURL: URL) async throws -> String {

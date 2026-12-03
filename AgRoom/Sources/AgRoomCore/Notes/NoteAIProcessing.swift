@@ -14,7 +14,8 @@ public enum NoteAIProcessing {
         return result
     }
     public static func source(_ note: WorkNote) -> String {
-        let transcript = note.segments.isEmpty ? note.transcript : note.segments.map { "[t=\(String(format: "%.3f", $0.timestamp))] \($0.speaker): \($0.text)" }.joined(separator: "\n\n")
+        let segments = note.segments.filter { $0.text.hasNoteText }
+        let transcript = segments.isEmpty ? note.transcript : segments.map { "[t=\(String(format: "%.3f", $0.timestamp))] \($0.speaker): \($0.text)" }.joined(separator: "\n\n")
         return [note.text, transcript, note.visualNotes ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
     /// Sequential map/reduce retains late decisions rather than truncating a prefix.
@@ -111,7 +112,8 @@ public enum NoteAIProcessing {
             let duplicate = existing.first { saved in
                 guard !matched.contains(saved.id) else { return false }
                 if let quote = todo.evidenceQuote, !quote.isEmpty {
-                    return saved.evidenceQuote == quote && saved.sourceTimestamp == todo.sourceTimestamp
+                    return saved.evidenceQuote == quote && saved.sourceTimestamp == todo.sourceTimestamp &&
+                        saved.sourceMediaID == todo.sourceMediaID
                 }
                 return saved.title.trimmingCharacters(in: .whitespacesAndNewlines).localizedCaseInsensitiveCompare(todo.title.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
             }

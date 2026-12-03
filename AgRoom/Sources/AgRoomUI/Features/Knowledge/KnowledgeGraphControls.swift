@@ -114,7 +114,7 @@ enum KnowledgeGraphJobs {
                        recorder: ProviderUsageRecorder?, space: AppSpace, historyStore: ProductJobRunStore?) async throws -> UUID {
         if let job = JobCenter.shared.snapshot().first(where: { $0.kind == kind(space) && !$0.state.isFinished }) { return job.id }
         guard settings.extractionEnabled, let id = settings.providerID, let providerService else { throw KnowledgeGraphError.configurationChanged }
-        let provider = try await providerService.graphProvider(id: id, model: settings.model, usageRecorder: recorder)
+        let provider = try await providerService.graphProvider(id: id, model: settings.model, usageRecorder: recorder, space: space)
         let extractor = ModelKnowledgeGraphExtractor(provider: provider)
         // Recheck after provider lookup suspends: another caller may have started the same job.
         if let job = JobCenter.shared.snapshot().first(where: { $0.kind == kind(space) && !$0.state.isFinished }) { return job.id }
@@ -127,11 +127,11 @@ enum KnowledgeGraphJobs {
             catch { throw KnowledgeGraphJobFailure(message: await MainActor.run { errorText(error) }) }
         }
     }
-    static func monitor(hub: Hub) async {
-        let space = hub.spaceStore.current
-        guard let service = hub.makeKnowledgeService(for: space) else { return }
+    static func monitor(scope: SpaceScope) async {
+        let space = scope.space
+        guard let service = scope.makeKnowledgeService() else { return }
         let graph = KnowledgeGraphService(service: service)
-        let recorder = hub.makeUsageRecorder(for: space, source: "knowledge-graph")
+        let recorder = scope.makeUsageRecorder(source: "knowledge-graph")
         var active: UUID?
         defer { if let active { JobCenter.shared.cancel(id: active) } }
         var warned = false
@@ -142,7 +142,7 @@ enum KnowledgeGraphJobs {
                     if settings.extractionEnabled, !settings.needsRetry, let id = settings.providerID {
                         let identity = "relations-v1:\(id):\(settings.model)"
                         if try await graph.pendingExtractionCount(identity: identity) > 0 {
-                            let job = try await submit(service: service, settings: settings, providerService: hub.providerService, recorder: recorder, space: space, historyStore: hub.makeJobRunStore(for: space))
+                            let job = try await submit(service: service, settings: settings, providerService: scope.providerService, recorder: recorder, space: space, historyStore: scope.makeJobRunStore())
                             active = job
                             for await jobs in JobCenter.shared.stream() {
                                 try Task.checkCancellation()

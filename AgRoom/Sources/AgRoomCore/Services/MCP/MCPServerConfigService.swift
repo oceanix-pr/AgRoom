@@ -25,16 +25,16 @@ public struct MCPUncertainSubmission: Identifiable, Sendable {
 /// One database, one space. Hub constructs this service on demand; no global catalog/client cache.
 public actor MCPServerConfigService {
     public nonisolated let space: AppSpace
-    private let queue: DatabaseQueue
+    private let queue: any DatabaseWriter
     private let credentials: any MCPCredentialStore
 
-    public init(databaseQueue: DatabaseQueue, space: AppSpace) {
+    public init(databaseQueue: any DatabaseWriter, space: AppSpace) {
         queue = databaseQueue
         self.space = space
         credentials = MCPKeychainStore()
     }
 
-    internal init(databaseQueue: DatabaseQueue, space: AppSpace, credentials: any MCPCredentialStore) {
+    internal init(databaseQueue: any DatabaseWriter, space: AppSpace, credentials: any MCPCredentialStore) {
         queue = databaseQueue
         self.space = space
         self.credentials = credentials
@@ -215,7 +215,7 @@ public actor MCPServerConfigService {
             }
             credential = try savedToken(saved)
         }
-        let client = try MCPHTTPClient(config: config, token: credential)
+        let client = try MCPHTTPClient(config: config, token: credential, transport: MCPHTTPTransport(space: space))
         do {
             let catalog = try await client.discover()
             await client.close()

@@ -80,7 +80,7 @@ public enum ScheduledComparison {
     /// fields and truncated JSON never silently become a changed observation.
     public static func parse(_ text: String) throws -> Observation {
         guard text.utf8.count <= 512 * 1024 else { throw ScheduledExperienceError.invalidComparison }
-        let value = try JSONDecoder().decode(Observation.self, from: Data(text.utf8))
+        let value = try StructuredModelOutput.decode(Observation.self, from: text)
         guard !value.comparison_value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               value.comparison_value.count <= 4_096, !value.result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ScheduledExperienceError.invalidComparison

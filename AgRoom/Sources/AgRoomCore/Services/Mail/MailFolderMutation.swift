@@ -34,7 +34,7 @@ public struct MailFolderMutation: Codable, Sendable, Equatable {
 }
 
 public struct MailFolderMutationPlan: Sendable {
-    fileprivate let originQueue: DatabaseQueue
+    fileprivate let originQueue: any DatabaseWriter
     public let mutation: MailFolderMutation
 }
 

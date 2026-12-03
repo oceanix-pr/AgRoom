@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import AgRoomCore
 
 public struct AppsView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     private let space: AppSpace
     private let sourceID: String?
     @Environment(\.globalSearchText) private var search
@@ -22,7 +22,15 @@ public struct AppsView: View {
     @State private var busy = false
     @State private var draftCenter = NativeAppDraftCenter.shared
 
-    public init(hub: Hub, sourceID: String? = nil) { self.hub = hub; self.space = hub.spaceStore.current; self.sourceID = sourceID }
+    public init(hub: Hub, sourceID: String? = nil) {
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current), sourceID: sourceID)
+    }
+
+    public init(spaceScope: SpaceScope, sourceID: String? = nil) {
+        self.spaceScope = spaceScope
+        self.space = spaceScope.space
+        self.sourceID = sourceID
+    }
 
     private struct CatalogMutation: Identifiable {
         enum Kind { case remove, restore }
@@ -42,31 +50,31 @@ public struct AppsView: View {
         .disabled(busy)
         .task(id: sourceID) {
             await reload()
-            guard !Task.isCancelled, hub.spaceStore.current == space else { return }
+            guard !Task.isCancelled, spaceScope.isCurrent else { return }
             if let sourceID {
                 do {
-                    guard let store = hub.makeNativeAppStore(for: space) else { throw SpaceSearchError.unavailable }
+                    guard let store = spaceScope.makeNativeAppStore() else { throw SpaceSearchError.unavailable }
                     let snapshot = try await store.load(id: sourceID)
-                    guard !Task.isCancelled, hub.spaceStore.current == space else { return }
-                    try NativeAppWindowCoordinator.shared.open(snapshot: snapshot, space: space, hub: hub)
+                    guard !Task.isCancelled, spaceScope.isCurrent else { return }
+                    try NativeAppWindowCoordinator.shared.open(snapshot: snapshot, space: space, spaceScope: spaceScope)
                 } catch { self.error = L.errorDescription(error) }
             } else { consumeDraft() }
         }
         .onChange(of: draftCenter.version) { _, _ in Task { await reload(); consumeDraft() } }
         .sheet(item: $draft, onDismiss: { consumeDraft() }) { draft in
-            NativeAppInstallSheet(definition: draft.definition, space: space, store: hub.makeNativeAppStore(for: space)) { snapshot, open in
+            NativeAppInstallSheet(definition: draft.definition, space: space, store: spaceScope.makeNativeAppStore()) { snapshot, open in
                 Task {
                     var cleanupFailed = false
                     if let id = draft.pendingID {
                         do {
-                            guard let store = hub.makeNativeAppDraftStore(for: space) else { throw NativeAppError(.unavailable) }
+                            guard let store = spaceScope.makeNativeAppDraftStore() else { throw NativeAppError(.unavailable) }
                             try await store.discard(id: id)
                         }
                         catch { cleanupFailed = true }
                     }
                     await reload()
                     if open {
-                        do { try NativeAppWindowCoordinator.shared.open(snapshot: snapshot, space: space, hub: hub) }
+                        do { try NativeAppWindowCoordinator.shared.open(snapshot: snapshot, space: space, spaceScope: spaceScope) }
                         catch { self.error = L.errorDescription(error) }
                     }
                     if cleanupFailed { error = L.string("apps.drafts.cleanupFailed") }
@@ -74,7 +82,7 @@ public struct AppsView: View {
             }
         }
         .sheet(item: $dataRestore) { draft in
-            if let store = hub.makeNativeAppStore(for: space) {
+            if let store = spaceScope.makeNativeAppStore() {
                 NativeAppDataRestoreSheet(backup: draft.backup, store: store, space: space) { Task { await reload() } }
             }
         }
@@ -86,7 +94,7 @@ public struct AppsView: View {
                 discardingDraft = nil
                 Task {
                     do {
-                        guard let store = hub.makeNativeAppDraftStore(for: space) else { throw NativeAppError(.unavailable) }
+                        guard let store = spaceScope.makeNativeAppDraftStore() else { throw NativeAppError(.unavailable) }
                         try await store.discard(id: id); await reload()
                     }
                     catch { self.error = L.errorDescription(error) }
@@ -125,6 +133,8 @@ public struct AppsView: View {
                     Divider()
                     Button(L.string("apps.template.calculator")) { previewCalculatorTemplate() }
                     Button(L.string("apps.template.slidingPuzzle")) { previewSlidingPuzzleTemplate() }
+                    Button(L.string("apps.template.controls")) { previewControlsTemplate() }
+                    Button(L.string("apps.template.workbench")) { previewWorkbenchTemplate() }
                     Button(L.string("apps.template.python")) { previewPythonTemplate() }
                     Button(L.string("apps.template.database")) { previewDatabaseTemplate() }
                 }
@@ -138,7 +148,7 @@ public struct AppsView: View {
                 Text(L.format("apps.catalog.invalid", invalidIDs.joined(separator: ", ")))
                     .font(.caption).foregroundStyle(.orange).textSelection(.enabled).padding(8)
                 Button(L.string("apps.folder")) {
-                    if let store = hub.makeNativeAppStore(for: space) { NSWorkspace.shared.open(store.directoryURL) }
+                    if let store = spaceScope.makeNativeAppStore() { NSWorkspace.shared.open(store.directoryURL) }
                 }.padding(.bottom, 8)
             }
             pendingDraftsSection
@@ -154,6 +164,8 @@ public struct AppsView: View {
                         Button(L.string("apps.template.note")) { previewTemplate(knowledge: false) }
                         Button(L.string("apps.template.calculator")) { previewCalculatorTemplate() }
                         Button(L.string("apps.template.slidingPuzzle")) { previewSlidingPuzzleTemplate() }
+                    Button(L.string("apps.template.controls")) { previewControlsTemplate() }
+                    Button(L.string("apps.template.workbench")) { previewWorkbenchTemplate() }
                         Button(L.string("apps.template.python")) { previewPythonTemplate() }
                     }
                 }.frame(maxHeight: .infinity)
@@ -241,7 +253,7 @@ public struct AppsView: View {
     private func appTile(_ app: NativeAppSummary) -> some View {
         let language = LanguageManager.shared.activeLanguageCode
         let tint = iconTint(app.iconColor)
-        return Button { load(app.id) { snapshot in try NativeAppWindowCoordinator.shared.open(snapshot: snapshot, space: space, hub: hub) } } label: {
+        return Button { load(app.id) { snapshot in try NativeAppWindowCoordinator.shared.open(snapshot: snapshot, space: space, spaceScope: spaceScope) } } label: {
             VStack(spacing: 10) {
                 RoundedRectangle(cornerRadius: 20).fill(tint.gradient).frame(width: 76, height: 76)
                     .overlay(Image(systemName: NSImage(systemSymbolName: app.icon, accessibilityDescription: nil) != nil ? app.icon : "app")
@@ -258,7 +270,7 @@ public struct AppsView: View {
         }.buttonStyle(.plain).help(app.summary(language: language))
             .accessibilityLabel(app.name(language: language))
             .contextMenu {
-                Button(L.string("apps.open")) { load(app.id) { try NativeAppWindowCoordinator.shared.open(snapshot: $0, space: space, hub: hub) } }
+                Button(L.string("apps.open")) { load(app.id) { try NativeAppWindowCoordinator.shared.open(snapshot: $0, space: space, spaceScope: spaceScope) } }
                 Button(L.string("apps.preview")) { load(app.id) { draft = NativeAppDraft(definition: $0.definition) } }
                 Button(L.string("apps.update")) { startDesignConversation(updating: app.id) }
                 Menu(L.string("apps.icon.color"), systemImage: "paintpalette") {
@@ -299,12 +311,12 @@ public struct AppsView: View {
     }
 
     private func setIconColor(_ color: NativeAppIconColor, app: NativeAppSummary) {
-        guard let store = hub.makeNativeAppStore(for: space), !busy else { return }
+        guard let store = spaceScope.makeNativeAppStore(), !busy else { return }
         busy = true
         Task {
             defer { busy = false }
             do { try await store.setIconColor(color, id: app.id); await reload() }
-            catch { if hub.spaceStore.current == space { self.error = L.errorDescription(error) } }
+            catch { if spaceScope.isCurrent { self.error = L.errorDescription(error) } }
         }
     }
 
@@ -314,27 +326,27 @@ public struct AppsView: View {
     }
 
     private func reload() async {
-        guard let store = hub.makeNativeAppStore(for: space) else { error = L.string("apps.error.unavailable"); return }
+        guard let store = spaceScope.makeNativeAppStore() else { error = L.string("apps.error.unavailable"); return }
         loading = true
         defer { loading = false }
         do {
             let catalog = try await store.catalog()
-            guard let drafts = hub.makeNativeAppDraftStore(for: space) else { throw NativeAppError(.unavailable) }
+            guard let drafts = spaceScope.makeNativeAppDraftStore() else { throw NativeAppError(.unavailable) }
             let saved = try await drafts.catalog()
-            guard !Task.isCancelled, hub.spaceStore.current == space else { return }
+            guard !Task.isCancelled, spaceScope.isCurrent else { return }
             apps = catalog.apps; retainedApps = catalog.retainedApps; invalidIDs = catalog.invalidIDs; error = nil
             pendingDrafts = saved.drafts; invalidDraftIDs = saved.invalidIDs
         } catch { if !Task.isCancelled { self.error = L.errorDescription(error) } }
     }
 
     private func load(_ id: String, perform: @escaping @MainActor (NativeAppSnapshot) throws -> Void) {
-        guard let store = hub.makeNativeAppStore(for: space), !busy else { return }
+        guard let store = spaceScope.makeNativeAppStore(), !busy else { return }
         busy = true; error = nil
         Task {
             defer { busy = false }
             do {
                 let snapshot = try await store.loadIncludingRetained(id: id)
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent else { return }
                 try perform(snapshot)
             } catch { self.error = L.errorDescription(error) }
         }
@@ -349,7 +361,7 @@ public struct AppsView: View {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
                 let definition = try await NativeAppStore.importDefinition(from: url)
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent else { return }
                 draft = NativeAppDraft(definition: definition)
             } catch { self.error = L.errorDescription(error) }
         }
@@ -368,7 +380,7 @@ public struct AppsView: View {
     }
 
     private func exportBackup(_ id: String) {
-        guard let store = hub.makeNativeAppStore(for: space), !busy else { return }
+        guard let store = spaceScope.makeNativeAppStore(), !busy else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]; panel.nameFieldStringValue = id + ".zhiapp.backup.json"
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -397,29 +409,39 @@ public struct AppsView: View {
             do {
                 let backup = try await NativeAppBackup.importSelectedFile(url)
                 guard backup.space == space else { throw NativeAppError(.spaceMismatch) }
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent else { return }
                 dataRestore = NativeAppRestoreDraft(backup: backup)
             } catch { self.error = L.errorDescription(error) }
         }
     }
 
     private func recovery(_ id: String) {
-        guard let store = hub.makeNativeAppStore(for: space), !busy else { return }
+        guard let store = spaceScope.makeNativeAppStore(), !busy else { return }
         busy = true; error = nil
         Task {
             defer { busy = false }
             do {
                 let backup = try await store.recoveryBackup(id: id, space: space)
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent else { return }
                 dataRestore = NativeAppRestoreDraft(backup: backup)
             } catch let issue as NativeAppError where issue.code == .missing {
                 do {
                     let url = try await store.rawRecoveryDirectory(id: id)
-                    guard hub.spaceStore.current == space else { return }
+                    guard spaceScope.isCurrent else { return }
                     NSWorkspace.shared.open(url)
                 } catch { self.error = L.errorDescription(error) }
             } catch { self.error = L.errorDescription(error) }
         }
+    }
+
+    private func previewWorkbenchTemplate() {
+        do { draft = NativeAppDraft(definition: try NativeAppTemplates.workbench()) }
+        catch { self.error = L.errorDescription(error) }
+    }
+
+    private func previewControlsTemplate() {
+        do { draft = NativeAppDraft(definition: try NativeAppTemplates.controls()) }
+        catch { self.error = L.errorDescription(error) }
     }
 
     private func previewCalculatorTemplate() {
@@ -453,7 +475,7 @@ public struct AppsView: View {
     }
 
     private func consumeDraft() {
-        guard draft == nil, dataRestore == nil, hub.spaceStore.current == space else { return }
+        guard draft == nil, dataRestore == nil, spaceScope.isCurrent else { return }
         if let id = draftCenter.request(for: space), let saved = pendingDrafts.first(where: { $0.id == id }) {
             draftCenter.consumeRequest(space: space)
             draft = NativeAppDraft(definition: saved.definition, pendingID: saved.id)
@@ -461,7 +483,7 @@ public struct AppsView: View {
     }
 
     private func mutate(_ operation: CatalogMutation, keepData: Bool) {
-        guard let store = hub.makeNativeAppStore(for: space), !busy else { return }
+        guard let store = spaceScope.makeNativeAppStore(), !busy else { return }
         busy = true; mutation = nil
         Task {
             defer { busy = false }

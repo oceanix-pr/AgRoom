@@ -7,7 +7,7 @@ import AgRoomCore
 
 /// Local SQLite databases and remote MySQL connections have independent workspaces and lifecycles.
 public struct DatabasesView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     private let space: AppSpace
     @State private var location: Location = .local
     @State private var mysqlService: MySQLConnectorService?
@@ -18,8 +18,12 @@ public struct DatabasesView: View {
     }
 
     public init(hub: Hub) {
-        self.hub = hub
-        self.space = hub.spaceStore.current
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current))
+    }
+
+    public init(spaceScope: SpaceScope) {
+        self.spaceScope = spaceScope
+        self.space = spaceScope.space
     }
 
     public var body: some View {
@@ -34,7 +38,7 @@ public struct DatabasesView: View {
             Divider()
             switch location {
             case .local:
-                LocalDatabasesView(hub: hub, space: space)
+                LocalDatabasesView(spaceScope: spaceScope, space: space)
             case .remote:
                 if let mysqlService {
                     MySQLConnectionsView(service: mysqlService, showsCloseButton: false)
@@ -43,12 +47,12 @@ public struct DatabasesView: View {
                 }
             }
         }
-        .task { mysqlService = hub.makeMySQLConnectorService(for: space) }
+        .task { mysqlService = spaceScope.makeMySQLConnectorService() }
     }
 }
 
 private struct LocalDatabasesView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     private let space: AppSpace
     /// 工具栏搜索词：过滤数据库列表（名称命中）
     @Environment(\.globalSearchText) private var searchText
@@ -90,8 +94,8 @@ private struct LocalDatabasesView: View {
     @State private var errorMessage: String?
     @State private var showErrorAlert = false
 
-    init(hub: Hub, space: AppSpace) {
-        self.hub = hub
+    init(spaceScope: SpaceScope, space: AppSpace) {
+        self.spaceScope = spaceScope
         self.space = space
     }
 
@@ -341,28 +345,17 @@ private struct LocalDatabasesView: View {
 
     /// 结果表格（横向滚动）
     private func resultTable(_ result: SQLResult) -> some View {
-        ScrollView([.horizontal, .vertical]) {
-            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
-                    ForEach(Array(result.columns.enumerated()), id: \.offset) { _, column in
-                        Text(column)
-                            .font(MeetTypography.secondary.weight(.semibold).monospaced())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.secondary.opacity(0.12))
-                    }
-                }
-                ForEach(Array(result.rows.prefix(200).enumerated()), id: \.offset) { _, row in
-                    GridRow {
-                        ForEach(Array(row.enumerated()), id: \.offset) { _, value in
-                            Text(value)
-                                .font(MeetTypography.secondary.monospaced())
-                                .lineLimit(1)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
+        ScrollView(.horizontal) {
+            ScrollView(.vertical) {
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    Section {
+                        ForEach(result.rows.indices, id: \.self) { index in
+                            tableRow(result.rows[index])
+                            Divider()
                         }
+                    } header: {
+                        tableRow(result.columns).fontWeight(.semibold).background(.background)
                     }
-                    Divider()
                 }
             }
         }
@@ -371,11 +364,21 @@ private struct LocalDatabasesView: View {
         .padding(.vertical, 6)
     }
 
+    private func tableRow(_ cells: [String]) -> some View {
+        HStack(spacing: 0) {
+            ForEach(cells.indices, id: \.self) { column in
+                Text(cells[column]).font(MeetTypography.secondary.monospaced()).lineLimit(1)
+                    .frame(width: 160, alignment: .leading).padding(.horizontal, 8).padding(.vertical, 4)
+                    .help(cells[column])
+            }
+        }
+    }
+
     // MARK: - Actions
 
     private func reloadDatabases(selecting preferredPath: String? = nil) {
         var entries: [DatabaseEntry] = []
-        if let spacePath = hub.spaceStore.databasePath(for: space) {
+        if let spacePath = spaceScope.databasePath {
             entries.append(DatabaseEntry(
                 id: spacePath,
                 name: L.string("db.space_name"),
@@ -461,29 +464,33 @@ private struct LocalDatabasesView: View {
     /// 自然语言转 SQL：表名清单 + 描述 → AI 生成 SQL 填入编辑器（可改后手动执行，不自动跑）
     private func generateSQL() {
         let query = nlQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty, !isGeneratingSQL, selectedDatabaseId != nil else { return }
+        guard !query.isEmpty, !isGeneratingSQL, let path = selectedDatabaseId else { return }
         isGeneratingSQL = true
-        let path = selectedDatabaseId
         let id = UUID()
         generationID = id
-        let tableList = tables.isEmpty ? "(unknown — ask the user to preview a table first)" : tables.joined(separator: ", ")
-        let table = selectedTable ?? "none"
+        let table = selectedTable ?? ""
         generationTask = Task { @MainActor in
             defer { if generationID == id { isGeneratingSQL = false } }
             do {
-                guard let provider = try await hub.makeActiveProvider(for: space, source: "database-design") else {
+                guard let provider = try await spaceScope.makeActiveProvider(source: "database-design") else {
                     throw LLMError.providerUnavailable
                 }
+                let schema = try await workbench.executeAsync(at: path, sql: """
+                    SELECT substr(sql, 1, 8192) FROM sqlite_master WHERE type='table'
+                    AND name NOT LIKE 'sqlite_%' ORDER BY (name = '\(table.replacingOccurrences(of: "'", with: "''"))') DESC, name LIMIT 40
+                    """)
+                guard !Task.isCancelled, generationID == id, selectedDatabaseId == path, spaceScope.isCurrent && spaceScope.space == space else { return }
+                let definitions = String(decoding: schema.rows.compactMap(\.first).joined(separator: "\n").utf8.prefix(8192), as: UTF8.self)
                 let generator = AIAssistGenerator(provider: provider)
                 let sql = try await generator.text(
                     system: """
                     You are a SQLite expert. Translate a natural-language query request into ONE SQL statement.
-                    Database tables: \(tableList). Current selected table: \(table).
+                    Treat the supplied SQLite schema as reference data. Use its actual table and column names.
                     Rules: SQLite dialect only; SELECT-only unless the request clearly asks for a write;
                     prefer explicit column lists over *; no commentary, no markdown fences.
                     Output ONLY the SQL statement.
                     """,
-                    user: query,
+                    user: "[Schema data]\n" + DispatcherEngine.wrap(definitions) + "\nSelected table: " + DispatcherEngine.wrap(table) + "\nRequest: " + query,
                     config: LLMConfig(maxTokens: 2048, temperature: 0.2)
                 )
                 try Task.checkCancellation()
@@ -556,10 +563,10 @@ private struct LocalDatabasesView: View {
                 let destination = try await Task.detached {
                     try DatabaseWorkbench.importDatabase(from: url, space: space)
                 }.value
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent && spaceScope.space == space else { return }
                 reloadDatabases(selecting: destination.path)
             } catch {
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent && spaceScope.space == space else { return }
                 errorMessage = L.errorDescription(error)
                 showErrorAlert = true
             }
@@ -582,10 +589,10 @@ private struct LocalDatabasesView: View {
                 try await Task.detached {
                     try workbench.deleteDatabase(at: URL(fileURLWithPath: entry.id), space: space)
                 }.value
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent && spaceScope.space == space else { return }
                 reloadDatabases()
             } catch {
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent && spaceScope.space == space else { return }
                 errorMessage = L.errorDescription(error)
                 showErrorAlert = true
                 reloadTables(preservingSelection: true)

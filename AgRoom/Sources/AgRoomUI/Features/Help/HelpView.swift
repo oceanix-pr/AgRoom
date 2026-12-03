@@ -8,7 +8,8 @@ import AgRoomCore
 /// 内容只描述已实现的能力（依据各功能页与 Core 的既有实现撰写），
 /// 文案覆盖全部受支持语言；模型提示词不参与本地化。
 public struct HelpView: View {
-    public init(hub: Hub) {}
+    public init() {}
+    public init(hub: Hub) { self.init() }
 
     public var body: some View {
         HelpContentView { AppNavigation.shared.open(page: $0) }

@@ -20,11 +20,18 @@ final class WorkspaceProjectModel {
     private(set) var saving = false
     var errorText: String?
 
-    init(hub: Hub, workspace: ChatWorkspace, isCurrent: @escaping @MainActor () -> Bool, allowsChanges: @escaping @MainActor () -> Bool = { true }) {
-        self.workspace = workspace; store = hub.makeWorkspaceProjectStore(for: workspace.space)
-        knowledge = hub.makeKnowledgeService(for: workspace.space); self.isCurrent = isCurrent
+    convenience init(hub: Hub,
+         workspace: ChatWorkspace,
+         isCurrent: @escaping @MainActor () -> Bool,
+         allowsChanges: @escaping @MainActor () -> Bool = { true }) {
+        self.init(spaceScope: hub.scope(for: workspace.space), workspace: workspace, isCurrent: isCurrent, allowsChanges: allowsChanges)
+    }
+
+    init(spaceScope: SpaceScope, workspace: ChatWorkspace, isCurrent: @escaping @MainActor () -> Bool, allowsChanges: @escaping @MainActor () -> Bool = { true }) {
+        self.workspace = workspace; store = spaceScope.makeWorkspaceProjectStore()
+        knowledge = spaceScope.makeKnowledgeService(); self.isCurrent = isCurrent
         self.allowsChanges = allowsChanges
-        skills = { await hub.makeSkillStore(for: workspace.space)?.listSnapshot() ?? [] }
+        skills = { await spaceScope.makeSkillStore()?.metadataSnapshot() ?? [] }
     }
     var canEdit: Bool { isCurrent() && allowsChanges() }
     var canSave: Bool { ready && visible && canEdit && !saving && configuration.isValid }
@@ -67,11 +74,31 @@ struct WorkspaceProjectView: View {
     private let isRunning: Bool
     let onSaved: () -> Void
 
-    init(hub: Hub, workspace: ChatWorkspace, mcpSessionID: UUID? = nil, mcpReport: RequestContextReport? = nil,
+    init(hub: Hub,
+         workspace: ChatWorkspace,
+         mcpSessionID: UUID? = nil,
+         mcpReport: RequestContextReport? = nil,
+         permissionMode: PermissionMode = .workspaceWrite,
+         isRunning: Bool = false,
+         isCurrent: @escaping @MainActor () -> Bool,
+         allowsChanges: @escaping @MainActor () -> Bool = { true },
+         onSaved: @escaping () -> Void) {
+        self.init(spaceScope: hub.scope(for: workspace.space),
+                  workspace: workspace,
+                  mcpSessionID: mcpSessionID,
+                  mcpReport: mcpReport,
+                  permissionMode: permissionMode,
+                  isRunning: isRunning,
+                  isCurrent: isCurrent,
+                  allowsChanges: allowsChanges,
+                  onSaved: onSaved)
+    }
+
+    init(spaceScope: SpaceScope, workspace: ChatWorkspace, mcpSessionID: UUID? = nil, mcpReport: RequestContextReport? = nil,
          permissionMode: PermissionMode = .workspaceWrite, isRunning: Bool = false,
          isCurrent: @escaping @MainActor () -> Bool, allowsChanges: @escaping @MainActor () -> Bool = { true }, onSaved: @escaping () -> Void) {
-        self.init(model: WorkspaceProjectModel(hub: hub, workspace: workspace, isCurrent: isCurrent, allowsChanges: allowsChanges),
-                  mcpService: hub.makeMCPServerConfigService(for: workspace.space), mcpSessionID: mcpSessionID,
+        self.init(model: WorkspaceProjectModel(spaceScope: spaceScope, workspace: workspace, isCurrent: isCurrent, allowsChanges: allowsChanges),
+                  mcpService: spaceScope.makeMCPServerConfigService(), mcpSessionID: mcpSessionID,
                   mcpReport: mcpReport, permissionMode: permissionMode, isRunning: isRunning, onSaved: onSaved)
     }
 

@@ -16,7 +16,7 @@ internal struct MCPDispatcherTool: DispatcherTool {
         self.remoteTool = remoteTool
         self.service = service
         self.messages = messages
-        self.makeClient = makeClient ?? { try MCPHTTPClient(config: $0, token: $1, messages: messages) }
+        self.makeClient = makeClient ?? { try MCPHTTPClient(config: $0, token: $1, transport: MCPHTTPTransport(space: service.space), messages: messages) }
     }
 
     var definition: ToolDefinition {

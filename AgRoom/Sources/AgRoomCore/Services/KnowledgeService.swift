@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import Synchronization
 
 // MARK: - Knowledge Service
 
@@ -7,9 +8,9 @@ import GRDB
 /// 支持分库管理（knowledge_bases）+ 树形文件夹（knowledge_folders）+ 条目归属。
 public final class KnowledgeService: @unchecked Sendable {
     // 只供同模块的派生检索服务复用此固定空间连接。
-    let databaseQueue: DatabaseQueue
+    let databaseQueue: any DatabaseWriter
 
-    public init(databaseQueue: DatabaseQueue) {
+    public init(databaseQueue: any DatabaseWriter) {
         self.databaseQueue = databaseQueue
     }
 
@@ -183,6 +184,7 @@ public final class KnowledgeService: @unchecked Sendable {
                 row.sortOrder = try Self.nextOrder(in: "knowledge_items", db: db)
             }
             try row.save(db)
+            try Self.syncTerms(item, in: db)
         }
     }
 
@@ -202,41 +204,138 @@ public final class KnowledgeService: @unchecked Sendable {
         }
     }
 
-    /// 候选检索：按 token 做 LIKE 预筛（标题 / 正文 / 标签任一命中），
-    /// 让精排只处理有限候选集，而不是把整库正文读进内存做全表精排。
-    /// token 语义与 `KnowledgeRanker` 的「任一 token 命中即候选」保持一致，
-    /// 这里只按 updatedAt 截断候选规模。LIKE 通配符按字面转义
+    private static let terms = SQLiteTermIndex(tableName: "knowledge_terms", ownerColumn: "itemId")
+
+    static func createTermIndex(_ db: Database) throws {
+        try terms.create(in: db, referencing: "knowledge_items")
+        try db.execute(sql: """
+            CREATE TABLE knowledge_terms_pending (id TEXT PRIMARY KEY NOT NULL REFERENCES knowledge_items(id) ON DELETE CASCADE) WITHOUT ROWID;
+            INSERT INTO knowledge_terms_pending SELECT id FROM knowledge_items;
+            CREATE TRIGGER knowledge_terms_insert AFTER INSERT ON knowledge_items BEGIN
+                INSERT INTO knowledge_terms_pending SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM knowledge_terms_pending WHERE id=NEW.id);
+            END;
+            CREATE TRIGGER knowledge_terms_update AFTER UPDATE OF title,content,tagsJSON ON knowledge_items
+            WHEN OLD.title != NEW.title OR OLD.content != NEW.content OR OLD.tagsJSON != NEW.tagsJSON BEGIN
+                INSERT INTO knowledge_terms_pending SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM knowledge_terms_pending WHERE id=NEW.id);
+            END;
+            """)
+        try rebuildTerms(db)
+    }
+
+    static func syncTerms(_ item: KnowledgeItem, in db: Database) throws {
+        let id = item.id.uuidString
+        guard try String.fetchOne(db, sql: "SELECT id FROM knowledge_terms_pending WHERE id=?", arguments: [id]) != nil else { return }
+        try db.execute(sql: "UPDATE knowledge_items SET contentHash=? WHERE id=?", arguments: [contentHash(item.content), id])
+        try indexTerms(id: id, title: item.title, content: item.content, tags: item.tags, in: db)
+    }
+
+    private static func indexTerms(id: String, title: String, content: String, tags: [String], in db: Database) throws {
+        try terms.synchronize(owner: id, text: ([title, content] + tags).joined(separator: "\n"), indexSingleCJK: true, in: db)
+        try db.execute(sql: "DELETE FROM knowledge_terms_pending WHERE id=?", arguments: [id])
+    }
+
+    static func rebuildTerms(_ db: Database) throws {
+        try terms.rebuild(in: db, pending: """
+            SELECT k.id,k.title,k.content,k.tagsJSON FROM knowledge_terms_pending p JOIN knowledge_items k ON k.id=p.id
+            """) { row in
+            let id: String = row["id"], title: String = row["title"], content: String = row["content"], tags: String = row["tagsJSON"]
+            let tagList = (try? JSONDecoder().decode([String].self, from: Data(tags.utf8))) ?? []
+            try indexTerms(id: id, title: title, content: content, tags: tagList, in: db)
+        }
+    }
+
+    static func contentHash(_ text: String) -> String { KnowledgeSourceFile.digest(Data(text.utf8)) }
+
+    static func upgradeSearchIndex(_ db: Database) throws {
+        try db.execute(sql: """
+            ALTER TABLE knowledge_items ADD COLUMN contentHash TEXT;
+            CREATE INDEX idx_knowledge_items_content_hash ON knowledge_items(contentHash);
+            INSERT OR IGNORE INTO knowledge_terms_pending SELECT id FROM knowledge_items;
+            CREATE TRIGGER knowledge_hash_changed AFTER UPDATE OF content ON knowledge_items
+            WHEN OLD.content IS NOT NEW.content AND OLD.contentHash IS NEW.contentHash BEGIN
+                UPDATE knowledge_items SET contentHash=NULL WHERE id=NEW.id;
+            END;
+            """)
+        let cursor = try Row.fetchCursor(db, sql: "SELECT id,content FROM knowledge_items ORDER BY id")
+        while let row = try cursor.next() {
+            try db.execute(sql: "UPDATE knowledge_items SET contentHash=? WHERE id=?",
+                           arguments: [contentHash(row["content"]), row["id"] as String])
+        }
+    }
+
+    // Coalesce requests from short-lived services on the same mounted writer. No database is cached.
+    private static let rebuilding = Mutex<Set<ObjectIdentifier>>([])
+    private func scheduleIndexMaintenance() {
+        let writer = databaseQueue, id = ObjectIdentifier(databaseQueue)
+        guard Self.rebuilding.withLock({ $0.insert(id).inserted }) else { return }
+        Task.detached(priority: .background) {
+            defer { _ = Self.rebuilding.withLock { $0.remove(id) } }
+            do {
+                while try await writer.maintenanceWrite({ db in
+                    let rows = try Row.fetchAll(db, sql: """
+                        SELECT k.id,k.title,k.content,k.tagsJSON,k.contentHash
+                        FROM knowledge_terms_pending p JOIN knowledge_items k ON k.id=p.id LIMIT 4
+                        """)
+                    for row in rows {
+                        let id: String = row["id"], content: String = row["content"], json: String = row["tagsJSON"]
+                        let tags = try JSONDecoder().decode([String].self, from: Data(json.utf8))
+                        if row["contentHash"] as String? == nil {
+                            try db.execute(sql: "UPDATE knowledge_items SET contentHash=? WHERE id=?", arguments: [Self.contentHash(content), id])
+                        }
+                        try Self.indexTerms(id: id, title: row["title"], content: content, tags: tags, in: db)
+                    }
+                    return rows.count == 4
+                }) { await Task.yield() }
+            } catch MaintenanceError.busy {
+                // A later search can retry after backup/restore releases its lease.
+            } catch { HubLogger.shared.warning("Knowledge term maintenance deferred") }
+        }
+    }
+
+    func readWithTermIndex<T: Sendable>(_ body: @escaping @Sendable (Database) throws -> T) async throws -> T {
+        let (result, pending) = try await databaseQueue.read { db in
+            (try body(db), try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM knowledge_terms_pending)") == true)
+        }
+        if pending { scheduleIndexMaintenance() }
+        return result
+    }
+
+    /// Rank a bounded set of same-space term matches before loading item text.
     public func searchCandidates(tokens: [String], limit: Int, allowedItemIDs: Set<UUID>? = nil) async throws -> [KnowledgeItem] {
-        try await databaseQueue.read { db in
+        try await readWithTermIndex { db in
             try Self.searchCandidates(tokens: tokens, limit: limit, allowedItemIDs: allowedItemIDs, in: db)
         }
     }
 
     static func searchCandidates(tokens: [String], limit: Int, allowedItemIDs: Set<UUID>?, in db: Database) throws -> [KnowledgeItem] {
-        let cleaned = Array(Set(tokens.filter { !$0.isEmpty })).sorted().prefix(Self.maxSearchTokens)
+        let cleaned = Array(Set(tokens.map { $0.lowercased() }.filter { !$0.isEmpty })).sorted().prefix(Self.maxSearchTokens)
         guard !cleaned.isEmpty, limit > 0, allowedItemIDs?.isEmpty != true else { return [] }
         let allowedJSON = try allowedItemIDs.map { ids in
             String(decoding: try JSONEncoder().encode(ids.map(\.uuidString).sorted()), as: UTF8.self)
         }
-        let condition = "(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR tagsJSON LIKE ? ESCAPE '\\')"
-        let whereClause = Array(repeating: condition, count: cleaned.count).joined(separator: " OR ")
-        var arguments: [any DatabaseValueConvertible] = []
-        for token in cleaned {
-            let pattern = "%\(SQLikeEscaping.escape(token))%"
-            arguments.append(pattern)
-            arguments.append(pattern)
-            arguments.append(pattern)
-        }
-        let scope = allowedJSON == nil ? "" : " AND id IN (SELECT value FROM json_each(?))"
-        if let allowedJSON { arguments.append(allowedJSON) }
-        arguments.append(limit)
-        let sql = "SELECT * FROM knowledge_items WHERE (\(whereClause))\(scope) ORDER BY updatedAt DESC LIMIT ?"
-        return try KnowledgeItemRow
-            .fetchAll(db, sql: sql, arguments: StatementArguments(arguments))
-            .compactMap { $0.toItem() }
+        let indexed = terms.prefixHits(Array(cleaned))
+        let queries = String(decoding: try JSONEncoder().encode(Array(cleaned)), as: UTF8.self)
+        var arguments = indexed.arguments
+        arguments += [queries]
+        let scope = allowedJSON == nil ? "" : "WHERE k.id IN (SELECT value FROM json_each(?))"
+        if let allowedJSON { arguments += [allowedJSON] }
+        arguments += [limit]
+        // Ignore stale postings and examine only pending owners in this reader's snapshot.
+        let sql = """
+            WITH indexed AS (\(indexed.sql)), hits AS (
+              SELECT itemId, score FROM indexed WHERE itemId NOT IN (SELECT id FROM knowledge_terms_pending)
+              UNION ALL
+              SELECT p.id, SUM(MIN(12,length(q.value))) FROM knowledge_terms_pending p
+              CROSS JOIN knowledge_items i ON i.id=p.id CROSS JOIN json_each(?) q
+              WHERE instr(swiftLowercaseString(i.title),q.value)>0 OR instr(swiftLowercaseString(i.content),q.value)>0
+                OR instr(swiftLowercaseString(i.tagsJSON),q.value)>0 GROUP BY p.id
+            )
+            SELECT k.* FROM hits JOIN knowledge_items k ON k.id=hits.itemId \(scope)
+            ORDER BY hits.score DESC, k.updatedAt DESC, k.id LIMIT ?
+            """
+        return try KnowledgeItemRow.fetchAll(db, sql: sql, arguments: arguments).compactMap { $0.toItem() }
     }
 
-    /// LIKE 预筛的 token 上限：过长查询不至于拼出天量 OR 条件
     static let maxSearchTokens = 24
 
     /// 指定知识库的全部条目（folderId 为 nil 时取库内全部；非 nil 时取该文件夹直接条目）

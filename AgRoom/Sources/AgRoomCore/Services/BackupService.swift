@@ -393,10 +393,11 @@ public final class BackupService: @unchecked Sendable {
         try Self.write(usageData, to: staging, file: "usage.json")
         sections.append(Self.section(path: "usage.json", data: usageData, count: usage.count))
         let contentRoot = staging.appendingPathComponent("space-blobs")
-        _ = try AppDirectory(url: contentRoot, create: true)
+        _ = try SafeDirectoryHandle(url: contentRoot, create: true)
         let packageContents = SpaceBackupBlobs(root: contentRoot)
         let spaceData = try await databaseStore(blobs: packageContents).export()
         let spaceBytes = try JSONEncoder().encode(spaceData)
+        guard spaceBytes.count <= SpaceDatabaseBackupStore.maximumBytes else { throw BackupError.preflightFailed("Space database section exceeds its size limit") }
         try Self.write(spaceBytes, to: staging, file: "space-data.json")
         sections.append(Self.section(path: "space-data.json", data: spaceBytes, count: spaceData.recordCount))
         try packageContents.validateInventory(spaceData.blobReferences)
@@ -412,7 +413,7 @@ public final class BackupService: @unchecked Sendable {
         if let spaceAssets { assets = try await spaceAssets.export(to: staging, workspaces: workspaces, includeExternal: includeExternalWorkspaces) }
         else { assets = SpaceAssetsArchive(space: spaceName) }
         let assetsData = try JSONEncoder().encode(assets)
-        guard assetsData.count <= SpaceAssetsBackupStore.maximumInventoryBytes else { throw NativeAppError(.tooLarge) }
+        guard assetsData.count <= SpaceAssetsBackupStore.maximumInventoryBytes else { throw SafeFileError.tooLarge }
         try Self.write(assetsData, to: staging, file: "space-assets.json")
         sections.append(Self.section(path: "space-assets.json", data: assetsData, count: assets.recordCount))
         let assetsRoot = staging.appendingPathComponent("space-assets")
@@ -433,8 +434,8 @@ public final class BackupService: @unchecked Sendable {
                     guard fileManager.fileExists(atPath: source.path) else { continue }
                     let fileName = "\(attachmentEntries.count + 1)-\(source.lastPathComponent)"
                     do {
-                        let input = try AppDirectory(url: source.deletingLastPathComponent(), create: false)
-                        let output = try AppDirectory(url: attachmentsRoot, create: true)
+                        let input = try SafeDirectoryHandle(url: source.deletingLastPathComponent(), create: false)
+                        let output = try SafeDirectoryHandle(url: attachmentsRoot, create: true)
                         try BackupFileIO.copy(source.lastPathComponent, from: input, to: output, as: fileName, limit: Self.maxExtractedByteCount)
                     } catch {
                         // 单个附件拷不动不阻断整包，但绝不写进清单（避免恢复端以为包内有内容）
@@ -806,7 +807,7 @@ public final class BackupService: @unchecked Sendable {
         let recordURL = root.appendingPathComponent("recovery.json")
         guard fileManager.fileExists(atPath: recordURL.path) else { return }
         let decoder = Self.recoveryDecoder()
-        guard let data = try? AppDirectory(url: root, create: false).read("recovery.json", limit: Self.maxExtractedByteCount),
+        guard let data = try? SafeDirectoryHandle(url: root, create: false).read("recovery.json", limit: Self.maxExtractedByteCount),
               var record = try? decoder.decode(RestoreRecoveryRecord.self, from: data) else {
             throw BackupError.restoreIncomplete(
                 "interrupted restore record is unreadable",
@@ -928,7 +929,7 @@ public final class BackupService: @unchecked Sendable {
                 }
                 continue
             }
-            guard let data = try? AppDirectory(url: staging, create: false).read(section.path, limit: Self.maximumJSONSectionBytes) else {
+            guard let data = try? SafeDirectoryHandle(url: staging, create: false).read(section.path, limit: Self.maximumJSONSectionBytes) else {
                 corrupt.append("\(section.path) (unreadable)")
                 continue
             }
@@ -1105,7 +1106,7 @@ public final class BackupService: @unchecked Sendable {
     }
 
     private static func readManifest(from staging: URL) throws -> BackupManifest {
-        guard let data = try? AppDirectory(url: staging, create: false).read("manifest.json", limit: 1024 * 1024),
+        guard let data = try? SafeDirectoryHandle(url: staging, create: false).read("manifest.json", limit: 1024 * 1024),
               let manifest = try? decoder().decode(BackupManifest.self, from: data) else {
             throw BackupError.manifestMissing
         }
@@ -1134,14 +1135,14 @@ public final class BackupService: @unchecked Sendable {
     }
 
     private func decodeSpaceData(staging: URL) throws -> SpaceDatabaseBackup? {
-        let root = try AppDirectory(url: staging, create: false)
+        let root = try SafeDirectoryHandle(url: staging, create: false)
         guard root.exists("space-data.json") else { return nil }
         do { return try JSONDecoder().decode(SpaceDatabaseBackup.self, from: root.read("space-data.json", limit: SpaceDatabaseBackupStore.maximumBytes)) }
         catch { throw BackupError.corruptSection("space-data.json", "Invalid space database data") }
     }
 
     private func decodeAssets(staging: URL) throws -> SpaceAssetsArchive? {
-        let root = try AppDirectory(url: staging, create: false)
+        let root = try SafeDirectoryHandle(url: staging, create: false)
         guard root.exists("space-assets.json") else { return nil }
         do { return try JSONDecoder().decode(SpaceAssetsArchive.self, from: root.read("space-assets.json", limit: SpaceAssetsBackupStore.maximumInventoryBytes)) }
         catch { throw BackupError.corruptSection("space-assets.json", "Invalid space asset inventory") }
@@ -1205,15 +1206,15 @@ public final class BackupService: @unchecked Sendable {
         }
         for (path, expected) in record.attachmentReceipts ?? [:] {
             let url = URL(fileURLWithPath: path)
-            let current = try BackupFileIO.receipt(url.lastPathComponent, in: AppDirectory(url: url.deletingLastPathComponent(), create: false), limit: Self.maxExtractedByteCount)
+            let current = try BackupFileIO.receipt(url.lastPathComponent, in: SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: false), limit: Self.maxExtractedByteCount)
             guard current.sha256 == expected.sha256 else { throw BackupError.preflightFailed("Restored attachment verification failed") }
         }
     }
 
     private func freeze(_ url: URL) throws -> (root: URL, url: URL, fingerprint: String) {
-        let source = try AppDirectory(url: url.deletingLastPathComponent(), create: false)
+        let source = try SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: false)
         let temporary = fileManager.temporaryDirectory.appendingPathComponent("agroom-backup-input-" + UUID().uuidString)
-        let target = try AppDirectory(url: temporary, create: true)
+        let target = try SafeDirectoryHandle(url: temporary, create: true)
         do {
             let receipt = try BackupFileIO.copy(url.lastPathComponent, from: source, to: target, as: "backup.zip", limit: Self.maxExtractedByteCount)
             return (temporary, temporary.appendingPathComponent("backup.zip"), receipt.sha256)
@@ -1236,7 +1237,7 @@ public final class BackupService: @unchecked Sendable {
     }
 
     private func prepareAttachments(entries: [BackupAttachmentEntry], staging: URL) throws -> AttachmentRestorePlan {
-        let root = try AppDirectory(url: staging, create: false)
+        let root = try SafeDirectoryHandle(url: staging, create: false)
         var plan = AttachmentRestorePlan()
         for entry in entries {
             guard entry.file.hasPrefix("attachments/"), entry.originalPath.hasPrefix("/"), plan.rewrites[entry.originalPath] == nil else {
@@ -1246,7 +1247,7 @@ public final class BackupService: @unchecked Sendable {
             let original = URL(fileURLWithPath: entry.originalPath)
             let directory = AttachmentService.isAudio(url: original) ? audioDirectory : attachmentsDirectory
             if Self.standardizedPath(original.deletingLastPathComponent()) == Self.standardizedPath(directory),
-               let currentDirectory = try? AppDirectory(url: directory, create: false),
+               let currentDirectory = try? SafeDirectoryHandle(url: directory, create: false),
                let current = try? BackupFileIO.receipt(original.lastPathComponent, in: currentDirectory, limit: Self.maxExtractedByteCount),
                current.sha256 == expected.sha256 {
                 plan.rewrites[entry.originalPath] = entry.originalPath
@@ -1260,9 +1261,9 @@ public final class BackupService: @unchecked Sendable {
     }
 
     private func applyAttachments(_ plan: AttachmentRestorePlan, staging: URL) throws {
-        let root = try AppDirectory(url: staging, create: false)
+        let root = try SafeDirectoryHandle(url: staging, create: false)
         for copy in plan.copies {
-            let target = try AppDirectory(url: copy.destination.deletingLastPathComponent(), create: true)
+            let target = try SafeDirectoryHandle(url: copy.destination.deletingLastPathComponent(), create: true)
             try BackupFileIO.copy(copy.packed, from: root, to: target, as: copy.destination.lastPathComponent,
                 limit: Self.maxExtractedByteCount, expected: copy.receipt)
         }
@@ -1461,7 +1462,7 @@ public final class BackupService: @unchecked Sendable {
                 if fileManager.fileExists(atPath: path) {
                     if let expected = record.attachmentReceipts?[path] {
                         let url = URL(fileURLWithPath: path)
-                        try BackupFileIO.removeUnchanged(url.lastPathComponent, in: AppDirectory(url: url.deletingLastPathComponent(), create: false), expected: expected, limit: Self.maxExtractedByteCount)
+                        try BackupFileIO.removeUnchanged(url.lastPathComponent, in: SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: false), expected: expected, limit: Self.maxExtractedByteCount)
                     } else { try fileManager.removeItem(atPath: path) }
                 }
             } catch {
@@ -1505,7 +1506,7 @@ public final class BackupService: @unchecked Sendable {
         let encoder = JSONEncoder()
         let data = try encoder.encode(record)
         guard data.count <= Self.maxExtractedByteCount else { throw BackupError.preflightFailed("Recovery metadata exceeds its size limit") }
-        try AppDirectory(url: root, create: true).write(data, name: "recovery.json")
+        try SafeDirectoryHandle(url: root, create: true).write(data, name: "recovery.json")
     }
 
     /// Recovery needs full timestamp precision for CAS checks. Accept the old
@@ -1531,11 +1532,11 @@ public final class BackupService: @unchecked Sendable {
 
     private func finalizeRestorePoint(record: RestoreRecoveryRecord, root: URL) throws {
         guard record.committed == true, let id = record.restoreID else { Self.removeQuietly(root); return }
-        let parent = try AppDirectory(url: restorePointsDirectory, create: true)
-        let source = try AppDirectory(url: root.deletingLastPathComponent(), create: false)
+        let parent = try SafeDirectoryHandle(url: restorePointsDirectory, create: true)
+        let source = try SafeDirectoryHandle(url: root.deletingLastPathComponent(), create: false)
         let name = id.uuidString.lowercased()
         guard !parent.exists(name), renameatx_np(source.fd, root.lastPathComponent, parent.fd, name, UInt32(RENAME_EXCL)) == 0,
-              fsync(parent.fd) == 0, fsync(source.fd) == 0 else { throw NativeAppError(.storage) }
+              fsync(parent.fd) == 0, fsync(source.fd) == 0 else { throw SafeFileError.storage }
         let points = try restorePointRecords()
         for point in points.dropFirst(7) {
             do { try parent.removeTree(point.0.id.uuidString.lowercased()) }
@@ -1545,7 +1546,7 @@ public final class BackupService: @unchecked Sendable {
 
     private func restorePointRecords() throws -> [(BackupRestorePoint, RestoreRecoveryRecord)] {
         guard fileManager.fileExists(atPath: restorePointsDirectory.path) else { return [] }
-        let root = try AppDirectory(url: restorePointsDirectory, create: false)
+        let root = try SafeDirectoryHandle(url: restorePointsDirectory, create: false)
         var points: [(BackupRestorePoint, RestoreRecoveryRecord)] = []
         for name in try root.names() {
             guard let id = UUID(uuidString: name) else { continue }
@@ -1589,8 +1590,8 @@ public final class BackupService: @unchecked Sendable {
                     throw BackupError.preflightFailed("Restore point is no longer available")
                 }
                 try await self.checkRollback(record: saved, recoveryRoot: self.restorePointsDirectory.appendingPathComponent(id.uuidString.lowercased()))
-                let points = try AppDirectory(url: self.restorePointsDirectory, create: false)
-                let target = try AppDirectory(url: self.recoveryDirectoryURL.deletingLastPathComponent(), create: false)
+                let points = try SafeDirectoryHandle(url: self.restorePointsDirectory, create: false)
+                let target = try SafeDirectoryHandle(url: self.recoveryDirectoryURL.deletingLastPathComponent(), create: false)
                 guard !target.exists(self.recoveryDirectoryURL.lastPathComponent),
                       renameatx_np(points.fd, id.uuidString.lowercased(), target.fd, self.recoveryDirectoryURL.lastPathComponent, UInt32(RENAME_EXCL)) == 0 else {
                     throw MaintenanceError.busy
@@ -1628,7 +1629,7 @@ public final class BackupService: @unchecked Sendable {
         }
         for (path, expected) in record.attachmentReceipts ?? [:] {
             let url = URL(fileURLWithPath: path)
-            let current = try BackupFileIO.receipt(url.lastPathComponent, in: AppDirectory(url: url.deletingLastPathComponent(), create: false), limit: Self.maxExtractedByteCount)
+            let current = try BackupFileIO.receipt(url.lastPathComponent, in: SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: false), limit: Self.maxExtractedByteCount)
             guard current.sha256 == expected.sha256 else { throw MaintenanceError.busy }
         }
     }
@@ -1696,13 +1697,13 @@ public final class BackupService: @unchecked Sendable {
 
     private func replaceSkillFolder(name: String, source: URL) throws {
         let target = try skillStore.folderURL(for: name)
-        let root = try AppDirectory(url: target.deletingLastPathComponent(), create: true)
+        let root = try SafeDirectoryHandle(url: target.deletingLastPathComponent(), create: true)
         let temporary = ".restore-skill-" + UUID().uuidString
         let staged = target.deletingLastPathComponent().appendingPathComponent(temporary)
         try fileManager.copyItem(at: source, to: staged)
         defer { if fileManager.fileExists(atPath: staged.path) { Self.removeQuietly(staged) } }
         let flags = root.exists(name) ? UInt32(RENAME_SWAP) : UInt32(RENAME_EXCL)
-        guard renameatx_np(root.fd, temporary, root.fd, name, flags) == 0, fsync(root.fd) == 0 else { throw NativeAppError(.storage) }
+        guard renameatx_np(root.fd, temporary, root.fd, name, flags) == 0, fsync(root.fd) == 0 else { throw SafeFileError.storage }
         skillStore.invalidateSnapshot()
     }
 
@@ -1715,7 +1716,7 @@ public final class BackupService: @unchecked Sendable {
     }
 
     private static func write(_ data: Data, to directory: URL, file: String) throws {
-        guard data.count <= maximumJSONSectionBytes else { throw NativeAppError(.tooLarge) }
+        guard data.count <= maximumJSONSectionBytes else { throw SafeFileError.tooLarge }
         try data.write(to: directory.appendingPathComponent(file), options: .atomic)
     }
 
@@ -1741,7 +1742,7 @@ public final class BackupService: @unchecked Sendable {
     /// 目录整体摘要：逐个文件「相对路径 + 大小 + 内容摘要」拼接后再摘要。
     private static func directoryDigest(_ root: URL) -> String {
         var accumulator = SHA256()
-        let directory = try? AppDirectory(url: root, create: false)
+        let directory = try? SafeDirectoryHandle(url: root, create: false)
         for (relative, url) in sortedFiles(root) {
             let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
             let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0

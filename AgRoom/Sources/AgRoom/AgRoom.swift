@@ -28,6 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusItem()
         setupGlobalHotkey()
         // 守护进程监督：遗留移交补拉续跑 + 完成通知刷新（后台任务接续入口）
+        ChatRunRegistry.shared.sweepConversationAttachments()
+        Task { await sweepTemporaryImages() }
         DaemonSupervisor.shared.start()
         // 定时任务：App 内调度，关闭窗口后仍驻留菜单栏执行
         ScheduledTaskCenter.shared.start()
@@ -111,6 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             resumeApps: { NativeAppLifecycle.resumeVisible() }
         )
         if !canQuit { isResolvingTermination = false }
+        if canQuit { await sweepTemporaryImages() }
         NSApp.reply(toApplicationShouldTerminate: canQuit)
     }
 
@@ -162,7 +165,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = alert.runModal()
     }
 
+    private func sweepTemporaryImages() async {
+        let sources = AppSpace.allCases.compactMap { space in
+            ChatRunRegistry.shared.temporaryImageReferences(in: space).map { (space, $0.names, $0.snapshots) }
+        }
+        await Task.detached(priority: .utility) {
+            let handoffs = DaemonHandoffStore.standard
+            let ownership = handoffs.ownershipSnapshot()
+            guard !ownership.hasUnattributedQuarantine else { return }
+            for (space, drafts, snapshots) in sources where !ownership.unattributedSpaces.contains(space)
+                && ownership.ambiguousRunIDsBySpace[space, default: []].isEmpty {
+                do {
+                    var retained = drafts
+                    for snapshot in snapshots { retained.formUnion(try SpaceTemporaryImages.referencedNames(in: snapshot)) }
+                    for record in handoffs.records(in: space) where record.record.state.isActionable {
+                        retained.formUnion(try SpaceTemporaryImages.referencedNames(in: record.record))
+                    }
+                    SpaceTemporaryImages().prune(space: space, retaining: retained)
+                } catch {
+                    HubLogger.shared.warning("Temporary image sweep deferred: \(HubLogger.safeErrorSummary(error))")
+                }
+            }
+        }.value
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        ScopedHTTPTransportPool.shared.invalidateAll()
+        ManagedSubprocessLifetime.shutdownAllWorkers()
+        SourceKitLSPTransport.invalidateAll()
         menuBarRobot?.stop()
         HotkeyManager.shared.unregister()
         ScheduledTaskCenter.shared.stop()

@@ -20,6 +20,7 @@ public enum TeamTaskStatus: String, Codable, Sendable, Equatable {
 /// 与 `failed` 区分，便于汇总时说明「为什么没跑」。
 public enum TeamSubtaskOutcome: String, Codable, Sendable, Equatable {
     case succeeded
+    case skipped
     case needsInput
     case blocked
     case failed
@@ -119,6 +120,7 @@ public struct TeamVerification: Codable, Sendable, Equatable {
     public var issues: [String]
     public var usage: TeamUsage
     public var failureKind: FailureKind?
+    public var checks: [TeamCheckResult]?
 
     public init(
         passed: Bool,
@@ -152,6 +154,8 @@ struct TeamReviewMaterial: Codable, Sendable, Equatable {
         let outcome: TeamSubtaskOutcome
         let summary: String
         let evidence: [String]
+        let observedAt: Date?
+        let reusedFromTaskID: UUID?
     }
 
     let findings: [Finding]
@@ -161,7 +165,8 @@ struct TeamReviewMaterial: Codable, Sendable, Equatable {
         findings = subtasks.map { report in
             Finding(title: report.title, outcome: report.outcome,
                     summary: excerptsOnly ? String(report.summary.prefix(800)) : report.summary,
-                    evidence: excerptsOnly ? report.evidence.prefix(3).map { String($0.prefix(300)) } : report.evidence)
+                    evidence: excerptsOnly ? report.evidence.prefix(3).map { String($0.prefix(300)) } : report.evidence,
+                    observedAt: report.observedAt, reusedFromTaskID: report.reusedFromTaskID)
         }
         let included = excerptsOnly ? artifacts.prefix(8) : artifacts[...]
         self.artifacts = included.map {
@@ -190,13 +195,20 @@ public struct TeamSubtask: Codable, Sendable, Identifiable, Equatable {
     public var role: TeamRole
     /// 可选：指定具体智体名/昵称；nil 时按 role 解析。
     public var assignee: String?
+    public var assigneeID: UUID?
+    public var requiredTools: [String]?
+    public var requiredModel: String?
+    var selectionReason: TeamAssignment.Reason?
+    public var runCondition: TeamBranchCondition?
+    var repairMaterial: TeamRevision?
+    public var revisionRound: Int?
     public var dependsOn: [UUID]
     /// 期望的产物类型（report / findings / comparison / ...）。
     public var outputKind: String
     public var acceptance: [String]
     public var maxSteps: Int
     public var estimatedTokens: Int
-    /// P0 只支持只读协作；非空写范围会被计划校验直接拒绝。
+    /// 宿主按当前工作区解析并收窄的写入范围；每次写入仍需审批。
     public var writeScopes: [String]
 
     public init(
@@ -210,13 +222,21 @@ public struct TeamSubtask: Codable, Sendable, Identifiable, Equatable {
         acceptance: [String] = [],
         maxSteps: Int = 8,
         estimatedTokens: Int = 12_000,
-        writeScopes: [String] = []
+        writeScopes: [String] = [],
+        assigneeID: UUID? = nil,
+        requiredTools: [String]? = nil,
+        requiredModel: String? = nil,
+        runCondition: TeamBranchCondition? = nil
     ) {
         self.id = id
         self.title = title
         self.objective = objective
         self.role = role
         self.assignee = assignee
+        self.assigneeID = assigneeID
+        self.requiredTools = requiredTools
+        self.requiredModel = requiredModel
+        self.runCondition = runCondition
         self.dependsOn = dependsOn
         self.outputKind = outputKind
         self.acceptance = acceptance
@@ -251,6 +271,15 @@ public struct TeamPlan: Codable, Sendable, Equatable {
     public var acceptance: [String]
     public var subtasks: [TeamSubtask]
     public var maxConcurrency: Int
+    /// nil preserves the original DAG of snapshots created before named workflows.
+    public var workflow: TeamWorkflow?
+    public var originalWorkflow: TeamWorkflow?
+    public var checks: [TeamAcceptanceCheck]?
+    public var automation: TeamAutomationPolicy?
+    public var automaticRevisionCount: Int?
+    public var collaborationReason: String?
+    var reuseCheckpoint: TeamReuseCheckpoint?
+    var sourceVersion: String?
     public var retryScope: TeamRetryScope? = nil
     var revision: TeamRevision?
 
@@ -269,12 +298,18 @@ public struct TeamPlan: Codable, Sendable, Equatable {
         goal: String,
         acceptance: [String] = [],
         subtasks: [TeamSubtask],
-        maxConcurrency: Int = 3
+        maxConcurrency: Int = 3,
+        workflow: TeamWorkflow? = nil,
+        checks: [TeamAcceptanceCheck]? = nil,
+        automation: TeamAutomationPolicy? = nil
     ) {
         self.goal = goal
         self.acceptance = acceptance
         self.subtasks = subtasks
         self.maxConcurrency = maxConcurrency
+        self.workflow = workflow
+        self.checks = checks
+        self.automation = automation
     }
 }
 
@@ -375,6 +410,7 @@ public struct TeamSubtaskResult: Codable, Sendable, Equatable {
     public var evidence: [String]
     public var openQuestions: [String]
     public var usage: TeamUsage
+    public var assignment: TeamAssignment?
 
     public init(
         subtaskID: UUID,
@@ -407,6 +443,9 @@ public struct TeamSubtaskReport: Codable, Sendable, Equatable, Identifiable {
     public let evidence: [String]
     public let usage: TeamUsage
     public let error: String?
+    public var assignment: TeamAssignment?
+    public var reusedFromTaskID: UUID?
+    public var observedAt: Date?
 
     public init(
         id: UUID,
@@ -446,6 +485,11 @@ public struct TeamTaskReport: Codable, Sendable, Equatable {
     public let verification: TeamVerification?
     /// 计划阶段的 token 估算（子任务 estimatedTokens 之和）；nil = 旧数据/未估算。
     public let estimatedTokens: Int?
+    public var sourceVersion: String?
+    public var checks: [TeamCheckResult]?
+    public var finalDeliverableSubtaskIDs: [UUID]?
+    public var reuseInvalidated: Bool?
+    public var budgetCheckpoint: ExecutionBudgetCheckpoint?
 
     public init(
         taskID: UUID,
@@ -480,14 +524,24 @@ public struct TeamTaskReport: Codable, Sendable, Equatable {
     /// 回填主模型的摘要：限制每条产物/摘要长度，避免整段塞进 Engine 的 6000 字符工具结果上限。
     public func digest(
         maxArtifactCharacters: Int = 700,
-        maxTotalCharacters: Int = 5_800
+        maxTotalCharacters: Int = 5_800,
+        prioritizing deliverableIDs: Set<UUID> = []
     ) -> String {
         var lines: [String] = [
-            "Team task: \(goal)",
+            "Team task: \(Self.shortened(goal, limit: 500))",
+            "Task ID: \(taskID)",
             "Status: \(status.rawValue)",
         ]
         if let estimatedTokens {
             lines.append("Estimated: \(estimatedTokens) tokens")
+        }
+        let ordered = artifacts.filter { deliverableIDs.contains($0.subtaskID) }
+            + artifacts.filter { !deliverableIDs.contains($0.subtaskID) }
+        if !ordered.isEmpty {
+            lines.append("Artifact manifest (final deliverables first; team_read_artifact with task_id lists all):")
+            for artifact in ordered.prefix(12) {
+                lines.append("- \(artifact.id) [\(Self.shortened(artifact.kind, limit: 30))] \(Self.shortened(artifact.title, limit: 60))")
+            }
         }
         if let verification {
             lines.append(
@@ -522,9 +576,9 @@ public struct TeamTaskReport: Codable, Sendable, Equatable {
         if artifacts.isEmpty {
             lines.append("Artifacts: none")
         } else {
-            lines.append("Artifacts:")
-            for artifact in artifacts {
-                lines.append("- [\(artifact.kind)] \(artifact.title)")
+            lines.append("Artifact excerpts (final deliverables first):")
+            for artifact in ordered {
+                lines.append("- \(artifact.id) \(Self.shortened(artifact.title, limit: 100))")
                 let excerpt = artifact.excerpt(maxCharacters: maxArtifactCharacters)
                 if !excerpt.isEmpty {
                     lines.append(excerpt)
@@ -549,7 +603,7 @@ public struct TeamTaskReport: Codable, Sendable, Equatable {
                 + "\(usage.toolCalls) tool calls, "
                 + String(format: "%.1fs", usage.duration)
         )
-        lines.append("Note: team workers were read-only; no files were written and no external side effects were performed.")
+        lines.append("Note: only recorded artifacts and approved file-change receipts are evidence of completed work.")
         let text = lines.joined(separator: "\n")
         guard maxTotalCharacters > 0, text.count > maxTotalCharacters else { return text }
         let end = text.index(text.startIndex, offsetBy: maxTotalCharacters)

@@ -31,7 +31,7 @@ final class FilesViewModel: ObservableObject {
 
     init(
         service: FileAreaService = .standard,
-        workspaceRoots: @escaping () -> [URL] = { WorkspaceRegistry.shared.allWorkspaceRoots() }
+        workspaceRoots: @escaping () -> [URL]
     ) {
         self.service = service
         self.workspaceRoots = workspaceRoots
@@ -49,7 +49,7 @@ final class FilesViewModel: ObservableObject {
     var rootURL: URL { service.baseDirectory }
 
     /// 把登记工作区纳入可读受管根，并生成受管区之外工作区的树节点。
-    /// 文件区是公共可读范围，故这里取全部空间登记的工作区目录
+    /// 系统受管目录共用，登记的工作区目录随页面所属空间更新。
     func syncManagedRoots() {
         let extras = workspaceRoots()
         let updated = FileAreaService(baseDirectory: service.baseDirectory, additionalRoots: extras)
@@ -138,9 +138,9 @@ final class FilesViewModel: ObservableObject {
 /// 根目录 ~/Documents/AgRoom/files；文件与文件夹均支持拷贝/复制/粘贴/删除/重命名（含扩展名）/隐藏/显示。
 /// 技能可指定其中文件夹为工作区（技能编辑器配置），调度 Agent 的写类工具受该范围约束
 public struct FilesView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
 
-    @StateObject private var viewModel = FilesViewModel()
+    @StateObject private var viewModel: FilesViewModel
     @Environment(\.globalSearchText) private var searchText
 
     /// 右栏表格选中条目 ID（单选）
@@ -172,7 +172,12 @@ public struct FilesView: View {
     }
 
     public init(hub: Hub) {
-        self.hub = hub
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current))
+    }
+
+    public init(spaceScope: SpaceScope) {
+        self.spaceScope = spaceScope
+        _viewModel = StateObject(wrappedValue: FilesViewModel(workspaceRoots: { WorkspaceRegistry.shared.workspaces(for: spaceScope.space).flatMap(\.folderURLs) }))
         self._treeWidth = State(
             initialValue: SplitColumnWidth.snapshot(
                 key: Self.treeWidthKey, defaultValue: 240, range: 180...420
@@ -392,7 +397,7 @@ public struct FilesView: View {
     /// url 是否正是某个登记工作区的根目录
     private func isRegisteredWorkspace(_ url: URL) -> Bool {
         let path = url.standardizedFileURL.resolvingSymlinksInPath().path
-        return WorkspaceRegistry.shared.allWorkspaceRoots().contains {
+        return WorkspaceRegistry.shared.workspaces(for: spaceScope.space).flatMap(\.folderURLs).contains {
             $0.standardizedFileURL.resolvingSymlinksInPath().path == path
         }
     }
@@ -590,7 +595,7 @@ public struct FilesView: View {
         do {
             let renamed = try viewModel.service.rename(at: entry.url.path, to: renameText)
             // 工作区目录改名后同步登记路径，避免会话仍指向失效目录
-            WorkspaceRegistry.shared.relocate(from: entry.url.path, to: renamed.path)
+            WorkspaceRegistry.shared.relocate(from: entry.url.path, to: renamed.path, in: spaceScope.space)
             viewModel.refresh()
             selectedEntryID = nil
         } catch {
@@ -618,7 +623,7 @@ public struct FilesView: View {
         do {
             try viewModel.service.delete(at: entry.url.path)
             // 工作区目录删除后同步移出登记（目录在废纸篓，恢复后可重新添加）
-            WorkspaceRegistry.shared.unregister(path: entry.url.path)
+            WorkspaceRegistry.shared.unregister(path: entry.url.path, in: spaceScope.space)
             viewModel.refresh()
             selectedEntryID = nil
         } catch {

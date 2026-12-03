@@ -223,7 +223,7 @@ struct MailNativeLayoutSnapshots {
             try await captureEnhancement("mail-presets-\(language.rawValue)", content: MailComposePresetManagerView(model: manager),
                 width: 700, height: 620, directory: directory, prepare: { manager.select(signature.id) })
             manager.close()
-            let composer = MailComposeViewModel(draft: f.draft, space: .work, hub: hub, fromDescription: f.account.emailAddress, isAIPanelVisible: false)
+            let composer = MailComposeViewModel(draft: f.draft, spaceScope: hub.scope(for: .work), fromDescription: f.account.emailAddress, isAIPanelVisible: false)
             try await captureEnhancement("mail-server-draft-\(language.rawValue)", content: MailComposeView(viewModel: composer),
                 width: 900, height: 720, directory: directory, prepare: { composer.serverSaveReview = review }, sheet: true)
             composer.serverSaveReview = nil; composer.onWindowClosed()

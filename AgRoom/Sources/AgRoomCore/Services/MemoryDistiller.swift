@@ -56,7 +56,11 @@ public struct MemoryDistiller: Sendable {
             guard message.role != .error, !text.isEmpty else { return nil }
             return Source(id: message.id, role: message.role, text: text)
         }
-        guard !sources.isEmpty else { return [] }
+        guard !sources.isEmpty else {
+            guard await permitsExtraction() else { throw CancellationError() }
+            try Task.checkCancellation()
+            return try await memoryService.forRun(in: workspaceID).commitExtraction([], checkpoint: checkpoint)
+        }
         let transcript = try Self.json(sources.enumerated().map { n, source in
             ["source": n + 1, "role": source.role.rawValue, "text": source.text] as [String: Any]
         })
@@ -101,7 +105,7 @@ public struct MemoryDistiller: Sendable {
             stage = "parse"
             let drafts = try Self.extractMemoryEntries(from: raw).compactMap { entry -> MemoryItem? in
                 guard let text = (entry["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
-                    throw ExtractionError.invalidResponse
+                    return nil
                 }
                 let category = (entry["category"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
                 var item = MemoryItem(content: text, category: MemoryCategory(rawValue: category) ?? .other)
@@ -110,10 +114,10 @@ public struct MemoryDistiller: Sendable {
                 guard !sources.isEmpty else { return item }
                 guard let index = entry["source"] as? Int, (1...sources.count).contains(index),
                       let quote = (entry["quote"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !quote.isEmpty, quote.count <= 200, sources[index - 1].text.contains(quote),
+                      !quote.isEmpty, quote.count <= 200, Self.containsNormalizedQuote(source: sources[index - 1].text, quote: quote),
                       let basis = (entry["basis"] as? String).flatMap(MemorySourceBasis.init(rawValue:)),
                       let scope = entry["scope"] as? String, ["space", "workspace"].contains(scope) else {
-                    throw ExtractionError.invalidResponse
+                    return nil
                 }
                 let source = sources[index - 1]
                 item.sourceMessageID = source.id
@@ -163,19 +167,15 @@ public struct MemoryDistiller: Sendable {
     // MARK: - Private
 
     private static var config: LLMConfig {
-        var config = LLMConfig.default
-        // 为思考模型预留预算；无效或截断的 JSON 会报错而非伪装成空结果。
-        config.maxTokens = 4096
-        config.temperature = 0.2
-        config.systemPrompt = extractionInstruction + "\nUse this shape: {\"memories\":[{\"content\":\"...\",\"category\":\"preference\"}]}."
-        return config
+        .auxiliary(maxTokens: 4096, temperature: 0.2,
+                   systemPrompt: extractionInstruction + "\nUse this shape: {\"memories\":[{\"content\":\"...\",\"category\":\"preference\"}]}.")
     }
 
-    private static var classifyConfig: LLMConfig {
-        var config = LLMConfig.default
-        config.maxTokens = 1024
-        config.temperature = 0
-        return config
+    private static var classifyConfig: LLMConfig { .auxiliary(maxTokens: 1024, temperature: 0) }
+
+    static func containsNormalizedQuote(source: String, quote: String) -> Bool {
+        let excerpt = quote.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return !excerpt.isEmpty && source.split(whereSeparator: \.isWhitespace).joined(separator: " ").contains(excerpt)
     }
 
     private static var extractionInstruction: String {
@@ -200,17 +200,9 @@ public struct MemoryDistiller: Sendable {
 
     /// 模型输出容错：剥思考块 → 去代码围栏 → 直接解析（对象或裸数组）→ 退回顶层候选逐个尝试
     private static func extractMemoryEntries(from raw: String) throws -> [[String: Any]] {
-        var text = SkillGenerator.stripReasoningBlocks(raw)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("```") {
-            text = text
-                .replacingOccurrences(of: "```json", with: "")
-                .replacingOccurrences(of: "```JSON", with: "")
-                .replacingOccurrences(of: "```", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        let text = StructuredModelOutput.cleaned(raw)
         if let entries = entries(fromJSONText: text) { return entries }
-        for candidate in SkillGenerator.extractTopLevelJSONCandidates(from: text) {
+        for candidate in StructuredModelOutput.extractTopLevelJSONCandidates(from: text) {
             if let entries = entries(fromJSONText: candidate) { return entries }
         }
         throw ExtractionError.invalidResponse
@@ -221,10 +213,8 @@ public struct MemoryDistiller: Sendable {
               let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
             return nil
         }
-        if let dict = object as? [String: Any], let list = dict["memories"] as? [[String: Any]] {
-            return list
-        }
-        return object as? [[String: Any]]
+        let list = (object as? [String: Any])?["memories"] as? [Any] ?? object as? [Any]
+        return list?.compactMap { $0 as? [String: Any] }
     }
 
 }

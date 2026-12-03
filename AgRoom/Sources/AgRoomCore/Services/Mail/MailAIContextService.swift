@@ -25,6 +25,13 @@ public struct MailAIContextService: Sendable {
         self.sync = sync
     }
 
+    /// Composition quotes retain the complete readable original. The AI budget
+    /// must never determine which part of a message is actually forwarded.
+    public func quoteText(messageId: UUID) async throws -> String {
+        guard let message = try await mail.message(id: messageId) else { throw MailSyncError.messageNotFound }
+        return try await readableText(messageId: messageId, message: message)
+    }
+
     /// 读取并整理一封原邮件；`includeThread` 时附带同线程的少量往来。
     public func prepare(
         messageId: UUID,
@@ -107,6 +114,10 @@ public struct MailAIContextService: Sendable {
     /// `p/div/br/li/tr` 一类结构标签插入换行，列表项加 `- ` 前缀，其余标签直接剥离。
     static func htmlToText(_ html: String?) -> String? {
         guard let html, !html.isEmpty else { return nil }
+        if let rich = try? MailRichText.html(html) {
+            let text = rich.plainText(includeLinkTargets: true)
+            return text.isEmpty ? nil : text
+        }
         var text = html
 
         // 去掉不参与阅读的部分（脚本 / 样式 / 注释）

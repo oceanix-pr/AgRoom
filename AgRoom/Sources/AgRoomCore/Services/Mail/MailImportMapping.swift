@@ -56,7 +56,7 @@ public struct MailImportMappingReview: Identifiable, Sendable {
     public let account: MailAccount
     public let isNewArchive: Bool
     public let rows: [MailImportMappingRow]
-    let originQueue: DatabaseQueue
+    let originQueue: any DatabaseWriter
     let sourceSessionID: UUID?
     let systemFolders: [MailFolder]
     let identities: [UUID: MailImportIdentity]

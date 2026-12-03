@@ -3,7 +3,7 @@ import SwiftUI
 import AgRoomCore
 
 struct ProductTaskDetailView: View {
-    let hub: Hub
+    private var spaceScope: SpaceScope { model.spaceScope }
     @Bindable var model: ChatViewModel
     let item: ProductTaskCenterItem
     let job: BackgroundJob?
@@ -75,7 +75,7 @@ struct ProductTaskDetailView: View {
             guard item.source == .job else { return }
             let space = model.space
             for await values in jobCenter.stream(space: space) {
-                guard !Task.isCancelled, model.space == space, hub.spaceStore.current == space else { break }
+                guard !Task.isCancelled, model.space == space, spaceScope.selectedSpace == space else { break }
                 if let value = values.first(where: { $0.id == item.sourceID && $0.state != .interrupted }) {
                     currentJob = value
                 }
@@ -145,7 +145,7 @@ struct ProductTaskDetailView: View {
             }
             if !run.artifacts.isEmpty {
                 let workspace = model.taskWorkspace(id: run.workspaceID)
-                TaskResultArtifactsView(artifacts: run.artifacts, roots: workspace?.folderURLs ?? [], store: hub.makeArtifactStore(for: model.space),
+                TaskResultArtifactsView(artifacts: run.artifacts, roots: workspace?.folderURLs ?? [], store: spaceScope.makeArtifactStore(),
                     undoScope: model.editUndoScope(sessionID: run.sessionID, runID: run.isLegacy ? nil : run.id, status: run.status),
                     canConfirmUndo: model.canConfirmEditUndo, onUse: { _ in
                     Task { await model.recordProductEvent(.artifactUsed, taskID: run.id) }
@@ -180,9 +180,9 @@ struct ProductTaskDetailView: View {
             if let summary = run.summary { Text(summary).font(.headline).textSelection(.enabled) }
             Text(run.outputText ?? run.errorText ?? L.string("product.tasks.no_result")).textSelection(.enabled)
             if let error = ScheduledResultText.error(run) { Text(error).font(.caption).foregroundStyle(.orange) }
-            ScheduledRunInfoView(hub: hub, space: model.space, run: run)
+            ScheduledRunInfoView(spaceScope: spaceScope, space: model.space, run: run)
             if run.isTerminal, !(run.outputText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ScheduledResultActionsView(hub: hub, space: model.space, run: run, onDraft: onFollowUp)
+                ScheduledResultActionsView(spaceScope: spaceScope, space: model.space, run: run, onDraft: onFollowUp)
             }
             if !run.toolNames.isEmpty { Text(run.toolNames.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
         }
@@ -218,33 +218,33 @@ struct ProductTaskDetailView: View {
 
     private func acknowledgeInterruption(_ job: BackgroundJob) async {
         let space = model.space
-        guard !updatingJobHistory, job.space == space, hub.spaceStore.current == space else { return }
-        guard let store = hub.makeJobRunStore(for: space) else { error = L.string("error.database"); return }
+        guard !updatingJobHistory, job.space == space, spaceScope.selectedSpace == space else { return }
+        guard let store = spaceScope.makeJobRunStore() else { error = L.string("error.database"); return }
         updatingJobHistory = true
         error = nil
         defer { updatingJobHistory = false }
         do {
             let updated = try await store.acknowledgeInterruption(id: job.id)
-            guard model.space == space, hub.spaceStore.current == space else { return }
+            guard model.space == space, spaceScope.selectedSpace == space else { return }
             currentJob = updated
             onJobUpdated(updated)
         } catch {
-            guard model.space == space, hub.spaceStore.current == space else { return }
+            guard model.space == space, spaceScope.selectedSpace == space else { return }
             self.error = L.string("jobs.interrupted.acknowledge_failed")
         }
     }
 
     private func retryJobHistory(_ job: BackgroundJob) async {
         let space = model.space
-        guard !updatingJobHistory, job.space == space, hub.spaceStore.current == space else { return }
+        guard !updatingJobHistory, job.space == space, spaceScope.selectedSpace == space else { return }
         updatingJobHistory = true
         error = nil
         defer { updatingJobHistory = false }
         let saved = await jobCenter.retryHistoryPersistence(id: job.id)
-        guard model.space == space, hub.spaceStore.current == space else { return }
+        guard model.space == space, spaceScope.selectedSpace == space else { return }
         if saved {
             await load()
-            if let currentJob, model.space == space, hub.spaceStore.current == space { onJobUpdated(currentJob) }
+            if let currentJob, model.space == space, spaceScope.selectedSpace == space { onJobUpdated(currentJob) }
         } else { error = L.string("jobs.history.retry_failed") }
     }
 
@@ -266,21 +266,21 @@ struct ProductTaskDetailView: View {
         do {
             switch item.source {
             case .chat:
-                run = try await hub.makeTaskRunStore(for: model.space)?.run(id: item.sourceID)
+                run = try await spaceScope.makeTaskRunStore()?.run(id: item.sourceID)
                 if run == nil { error = L.string("product.tasks.missing") }
             case .team:
-                team = try await hub.makeTeamTaskStore(for: model.space)?.task(id: item.sourceID)
+                team = try await spaceScope.makeTeamTaskStore()?.task(id: item.sourceID)
                 if team == nil { error = L.string("product.tasks.missing") }
             case .scheduled:
-                scheduled = try await hub.makeScheduledRunStore(for: model.space)?.run(id: item.sourceID)
+                scheduled = try await spaceScope.makeScheduledRunStore()?.run(id: item.sourceID)
                 if scheduled == nil { error = L.string("product.tasks.missing") }
             case .job:
                 let space = model.space
                 if let live = liveJob(in: space) {
                     currentJob = live
                 } else {
-                    let saved = try await hub.makeJobRunStore(for: space)?.run(id: item.sourceID)
-                    guard !Task.isCancelled, model.space == space, hub.spaceStore.current == space else { return }
+                    let saved = try await spaceScope.makeJobRunStore()?.run(id: item.sourceID)
+                    guard !Task.isCancelled, model.space == space, spaceScope.selectedSpace == space else { return }
                     currentJob = liveJob(in: space) ?? saved ?? job
                 }
                 if currentJob == nil { error = L.string("product.tasks.missing") }

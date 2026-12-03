@@ -134,28 +134,39 @@ enum MarkdownParser {
         let body = String(decoding: source.utf8.dropFirst(offset), as: UTF8.self)
         let initial = Document(parsing: body, options: [.disableSmartOpts])
         let initialMap = SourceMap(source, parserStart: offset)
-        // Ordinary Markdown needs neither an exclusion-tree walk nor a second
-        // source map/masked byte buffer. Math delimiters always contain $ or \.
-        if !source.contains("$"), !source.contains(#"\("#), !source.contains(#"\["#) {
+        // 普通 Markdown 不需要遍历排除区或再次解析。
+        var candidates = MarkdownInlineProtection.strongPunctuation(in: body, offset: offset)[...]
+        let hasMath = body.contains("$") || body.contains(#"\("#) || body.contains(#"\["#)
+        if !hasMath, candidates.isEmpty {
             return MarkdownDocument(source: source, blocks: initial.children.map { block($0, map: initialMap, depth: 0) }, bodyOffset: offset)
         }
+        var punctuation: [Int] = []
         var excluded: [Range<Int>] = []
-        func excludeCode(_ node: any Markup, depth: Int = 0) {
+        func collectRanges(_ node: any Markup, depth: Int = 0) {
             if depth >= maximumDepth || node is CodeBlock || node is InlineCode || node is HTMLBlock || node is InlineHTML || node is Markdown.Image {
                 if let range = initialMap.range(node.range) { excluded.append(range) }
                 return
             }
+            // 只处理首轮解析实际产生的正文，避免改写引用定义和链接目标。
+            if node is Markdown.Text, !candidates.isEmpty, let range = initialMap.range(node.range) {
+                while let position = candidates.first, position < range.upperBound {
+                    if range.contains(position) { punctuation.append(position) }
+                    candidates.removeFirst()
+                }
+            }
             if node is Link, let range = initialMap.range(node.range) {
+                if initialMap.bytes[range].first == UInt8(ascii: "<") { excluded.append(range); return }
                 let children = Array(node.children)
                 if let first = children.first.flatMap({ initialMap.range($0.range) }),
                    let last = children.last.flatMap({ initialMap.range($0.range) }) {
                     excluded += [range.lowerBound..<first.lowerBound, last.upperBound..<range.upperBound]
                 }
             }
-            for child in node.children { excludeCode(child, depth: depth + 1) }
+            for child in node.children { collectRanges(child, depth: depth + 1) }
         }
-        excludeCode(initial)
-        let protection = MarkdownMathProtection(source: source, startingAt: offset, excluded: excluded)
+        collectRanges(initial)
+        let protection = MarkdownInlineProtection(source: source, startingAt: offset, excluded: excluded,
+                                                  punctuation: punctuation, hasMath: hasMath)
         let map = SourceMap(source, parserStart: offset, protection: protection)
         let document = protection.spans.isEmpty ? initial : Document(
             parsing: String(decoding: protection.bytes.dropFirst(offset), as: UTF8.self), options: [.disableSmartOpts]
@@ -265,7 +276,7 @@ enum MarkdownParser {
                 return [MarkdownInline(content: .text(map.text(range) ?? child.format()), sourceRange: range)]
             }
             switch child {
-            case let child as Markdown.Text: return map.expandMath(in: child.string, range: range)
+            case let child as Markdown.Text: return map.expandProtectedText(in: child.string, range: range)
             case is SoftBreak where map.isInsideMath(breakRange): return []
             case is LineBreak where map.isInsideMath(breakRange): return []
             case let child as InlineCode: content = .code(child.code)
@@ -288,9 +299,9 @@ enum MarkdownParser {
     private struct SourceMap {
         let bytes: [UInt8]
         let lineStarts: [Int]
-        let protection: MarkdownMathProtection?
+        let protection: MarkdownInlineProtection?
 
-        init(_ source: String, parserStart: Int, protection: MarkdownMathProtection? = nil) {
+        init(_ source: String, parserStart: Int, protection: MarkdownInlineProtection? = nil) {
             self.protection = protection
             bytes = Array(source.utf8)
             var starts = [parserStart]
@@ -310,14 +321,14 @@ enum MarkdownParser {
 
         func isInsideMath(_ range: Range<Int>?) -> Bool {
             guard let range else { return false }
-            return protection?.spans.contains(where: { $0.range.overlaps(range) }) ?? false
+            return protection?.spans(overlapping: range).contains(where: { $0.math != nil }) ?? false
         }
 
-        func expandMath(in text: String, range: Range<Int>?) -> [MarkdownInline] {
+        func expandProtectedText(in text: String, range: Range<Int>?) -> [MarkdownInline] {
             guard let range, let protection else { return [MarkdownInline(content: .text(text), sourceRange: range)] }
             var remaining = text[...]
             var result: [MarkdownInline] = []
-            for span in protection.spans where span.range.overlaps(range) {
+            for span in protection.spans(overlapping: range) {
                 let overlap = max(span.range.lowerBound, range.lowerBound)..<min(span.range.upperBound, range.upperBound)
                 let mask = String(decoding: protection.bytes[overlap], as: UTF8.self)
                 guard let match = remaining.range(of: mask) else { continue }

@@ -10,26 +10,23 @@ internal protocol MCPHTTPTransporting: Sendable {
     func send(_ request: URLRequest, responseID: String?) async throws -> MCPHTTPResponse
 }
 
-/// A private, cookie-free session per exchange. Never follows redirects or uses ambient credentials.
+/// Per-request credentials and MCP session IDs, carried over a space-owned stateless transport.
 internal struct MCPHTTPTransport: MCPHTTPTransporting {
     static let maximumResponseBytes = 2 * 1_024 * 1_024
-    private let configuration: @Sendable () -> URLSessionConfiguration
-
-    init(configuration: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral }) {
+    private let space: AppSpace?
+    private let configuration: (@Sendable () -> URLSessionConfiguration)?
+    init(space: AppSpace? = nil, configuration: (@Sendable () -> URLSessionConfiguration)? = nil) {
+        self.space = space
         self.configuration = configuration
     }
 
     func send(_ request: URLRequest, responseID: String?) async throws -> MCPHTTPResponse {
-        let config = configuration()
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = request.timeoutInterval
-        config.timeoutIntervalForResource = request.timeoutInterval
-        let session = URLSession(configuration: config, delegate: MCPHTTPDelegate(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+        guard let url = request.url else { throw MCPError(.invalidResponse) }
+        let tier: TimeInterval = request.timeoutInterval <= 2 ? 2 : max(30, request.timeoutInterval.rounded(.up))
+        let key = ScopedHTTPTransportPool.Key(space: space, url: url, policy: .mcp(timeout: tier))
+        let custom = configuration.map { URLSession(configuration: ScopedHTTPTransportPool.configuration(key, base: $0())) }
+        let session = try custom ?? ScopedHTTPTransportPool.shared.session(for: key)
+        defer { custom?.invalidateAndCancel() }
         do {
             return try await withThrowingTaskGroup(of: MCPHTTPResponse.self) { group in
                 group.addTask { try await Self.receive(request, responseID: responseID, session: session) }
@@ -44,6 +41,8 @@ internal struct MCPHTTPTransport: MCPHTTPTransporting {
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
             if let error = error as? MCPError { throw error }
+            if case LLMError.responseTooLarge = error { throw MCPError(.responseTooLarge) }
+            if error is SSEFrameStream.ParseError { throw MCPError(.invalidResponse) }
             if (error as? URLError)?.code == .timedOut { throw MCPError(.timeout) }
             // Foundation errors may contain the credential-bearing request. Never forward them.
             throw MCPError(.transport)
@@ -53,7 +52,8 @@ internal struct MCPHTTPTransport: MCPHTTPTransporting {
     private static func receive(_ request: URLRequest, responseID: String?,
                                 session: URLSession) async throws -> MCPHTTPResponse {
         try Task.checkCancellation()
-        let (bytes, response) = try await session.bytes(for: request)
+        let (bytes, response) = try await HTTPBodyChunks.open(request, session: session, limit: maximumResponseBytes, redirect: .deny)
+        defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else { throw MCPError(.invalidResponse) }
         if (300...399).contains(http.statusCode) { throw MCPError(.redirectBlocked) }
         let sessionID = http.value(forHTTPHeaderField: "Mcp-Session-Id")
@@ -73,103 +73,31 @@ internal struct MCPHTTPTransport: MCPHTTPTransporting {
             throw MCPError(.unsupportedProtocol)
         }
         var body = Data()
-        var parser = MCPEventParser(responseID: responseID)
-        var received = 0
-        for try await byte in bytes {
-            try Task.checkCancellation()
-            received += 1
-            guard received <= maximumResponseBytes else { throw MCPError(.responseTooLarge) }
-            if streaming {
-                if let result = try parser.append(byte) {
-                    return MCPHTTPResponse(status: http.statusCode, sessionID: sessionID, body: result)
-                }
-            } else {
-                body.append(byte)
-            }
-        }
         if streaming {
-            guard let result = try parser.finish() else { throw MCPError(.invalidResponse) }
-            body = result
+            for try await frame in SSEFrameStream(chunks: bytes.chunks, maxEventBytes: maximumResponseBytes, maxTotalBytes: maximumResponseBytes) {
+                if let data = try matching(frame, id: responseID) {
+                    return MCPHTTPResponse(status: http.statusCode, sessionID: sessionID, body: data)
+                }
+            }
+            throw MCPError(.invalidResponse)
         }
+        for try await block in bytes.chunks {
+            try Task.checkCancellation()
+            guard block.count <= maximumResponseBytes - body.count else { throw MCPError(.responseTooLarge) }
+            body.append(block)
+        }
+        try Task.checkCancellation()
         return MCPHTTPResponse(status: http.statusCode, sessionID: sessionID, body: body)
     }
-}
 
-private final class MCPHTTPDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
-            completionHandler(.performDefaultHandling, nil)
-        } else {
-            completionHandler(.cancelAuthenticationChallenge, nil)
-        }
-    }
-}
-
-/// Byte-bounded framing, including CR, LF, CRLF, comments and multi-line data events.
-internal struct MCPEventParser {
-    let responseID: String?
-    private var line = Data()
-    private var dataLines: [String] = []
-    private var afterCR = false
-    private var firstLine = true
-
-    init(responseID: String?) {
-        self.responseID = responseID
-    }
-
-    mutating func append(_ byte: UInt8) throws -> Data? {
-        if afterCR {
-            afterCR = false
-            if byte == 10 { return nil }
-        }
-        if byte == 13 || byte == 10 {
-            afterCR = byte == 13
-            return try consumeLine()
-        }
-        guard line.count < MCPHTTPTransport.maximumResponseBytes else { throw MCPError(.responseTooLarge) }
-        line.append(byte)
-        return nil
-    }
-
-    mutating func finish() throws -> Data? {
-        if !line.isEmpty, let result = try consumeLine() { return result }
-        return try event()
-    }
-
-    private mutating func consumeLine() throws -> Data? {
-        guard var text = String(data: line, encoding: .utf8) else { throw MCPError(.invalidResponse) }
-        line.removeAll(keepingCapacity: true)
-        if firstLine { firstLine = false; if text.hasPrefix("\u{feff}") { text.removeFirst() } }
-        if text.isEmpty { return try event() }
-        if text == "data" { dataLines.append("") }
-        else if text.hasPrefix("data:") {
-            var value = String(text.dropFirst(5))
-            if value.hasPrefix(" ") { value.removeFirst() }
-            dataLines.append(value)
-        }
-        return nil
-    }
-
-    private mutating func event() throws -> Data? {
-        let payload = dataLines.joined(separator: "\n")
-        dataLines.removeAll(keepingCapacity: true)
-        if payload.isEmpty { return nil }
-        let data = Data(payload.utf8)
+    static func matching(_ frame: SSEFrameStream.Frame, id: String?) throws -> Data? {
+        guard case .event(_, let data) = frame, !data.isEmpty else { return nil }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               json["jsonrpc"] as? String == "2.0" else { throw MCPError(.invalidResponse) }
         if json["method"] != nil {
             if json["id"] != nil { throw MCPError(.interactionUnsupported) }
             return nil
         }
-        guard json["id"] as? String == responseID else { return nil }
-        return data
+        return json["id"] as? String == id ? data : nil
     }
 }

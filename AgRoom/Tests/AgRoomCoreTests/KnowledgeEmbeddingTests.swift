@@ -191,6 +191,26 @@ struct KnowledgeEmbeddingTests {
         #expect(try await service.getAll().first?.content == "提高续约率")
     }
 
+    @Test("Malformed and nonfinite rows do not suppress a valid semantic neighbor")
+    func mixedVectorIntegrity() async throws {
+        let queue = try database(), service = KnowledgeService(databaseQueue: queue)
+        let good = KnowledgeItem(title: "Valid", content: "续约一")
+        let short = KnowledgeItem(title: "Short", content: "续约二")
+        let nonfinite = KnowledgeItem(title: "Nonfinite", content: "续约三")
+        for item in [good, short, nonfinite] { try await service.save(item) }
+        let retrieval = KnowledgeRetrievalService(service: service, provider: TestKnowledgeEmbedder())
+        try await retrieval.synchronize()
+        try await queue.write { db in
+            let nan = [Float](repeating: .nan, count: 1024).withUnsafeBytes { Data($0) }
+            for (id, data) in [(short.id, Data([7])), (nonfinite.id, nan)] {
+                try db.execute(sql: "UPDATE knowledge_passages SET embedding = ? WHERE itemId = ?", arguments: [data, id.uuidString])
+            }
+        }
+        let result = try await retrieval.search(query: "customer retention")
+        #expect(result.usedSemanticSearch)
+        #expect(result.passages.map(\.itemID) == [good.id])
+    }
+
     @Test("Real external Qwen model runs with the bundled runtime", .enabled(if: ProcessInfo.processInfo.environment["AGROOM_TEST_EMBEDDING_MODEL"] != nil))
     func realModel() async throws {
         let path = try #require(ProcessInfo.processInfo.environment["AGROOM_TEST_EMBEDDING_MODEL"])

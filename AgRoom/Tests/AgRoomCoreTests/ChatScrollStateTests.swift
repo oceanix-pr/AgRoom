@@ -4,6 +4,48 @@ import Testing
 
 @Suite("Chat scroll follow state")
 struct ChatScrollStateTests {
+    @Test("上翻查看图片后，部分可见的回答不会在停手时吸附到底部")
+    func clippedReplyStaysPutAfterScroll() {
+        let state = ChatScrollState(), question = UUID(), reply = UUID()
+        state.bindSession(UUID())
+        state.ingest(geometry(content: 966, viewport: 823, offset: 143))
+        state.beginUserInteraction()
+        state.ingest(geometry(content: 966, viewport: 823, offset: 0))
+        state.recordMessageFrame(.init(x: 0, y: 16, width: 1386, height: 230), id: question)
+        state.recordMessageFrame(.init(x: 0, y: 260, width: 1386, height: 693), id: reply)
+        state.endUserInteraction()
+        state.settle()
+        #expect(!state.isFollowingBottom && state.hasReadingAnchor)
+        #expect(state.pendingRequest == nil)
+        #expect(state.readingReflowTarget() == nil)
+
+        // 视口下方有新内容，当前阅读行的位置和高度没有变。
+        state.ingest(geometry(content: 1100, viewport: 823, offset: 0))
+        #expect(state.readingReflowTarget() == nil)
+
+        // 图片真正增高时只补偿图片多出的高度，回答仍然只露出原来的部分。
+        state.recordMessageFrame(.init(x: 0, y: 290, width: 1386, height: 693), id: reply)
+        state.ingest(geometry(content: 1130, viewport: 823, offset: 0))
+        #expect(state.readingReflowTarget() == .offset(30))
+        #expect(state.readingReflowTarget() == nil)
+    }
+
+    @Test("松手后迟到的滚动偏移不触发重排定位，真正的高度变化仍能恢复位置")
+    func offsetAloneDoesNotRestoreReadingAnchor() {
+        let state = ChatScrollState(), id = UUID()
+        state.ingest(geometry())
+        state.beginUserInteraction()
+        state.ingest(geometry(offset: 100))
+        state.recordMessageFrame(.init(x: 0, y: 50, width: 400, height: 300), id: id)
+        state.endUserInteraction()
+        state.ingest(geometry(offset: 110))
+        state.recordMessageFrame(.init(x: 0, y: 40, width: 400, height: 300), id: id)
+        #expect(state.readingReflowTarget() == nil)
+        state.ingest(geometry(content: 1050, offset: 110))
+        state.recordMessageFrame(.init(x: 0, y: 90, width: 400, height: 300), id: id)
+        #expect(state.readingReflowTarget() == .message(id, anchor: 0.2))
+    }
+
     @Test("字号重排保留历史消息的阅读比例，主动滚动立即接管")
     func readingReflow() throws {
         let state = ChatScrollState()
@@ -16,9 +58,7 @@ struct ChatScrollStateTests {
         state.recordMessageFrame(CGRect(x: 0, y: -200, width: 400, height: 1200), id: id)
         state.beginReadingReflow()
         state.recordMessageFrame(CGRect(x: 0, y: -200, width: 400, height: 2400), id: id)
-        let target = try #require(state.readingReflowTarget())
-        #expect(target.id == id)
-        #expect(abs(target.anchor - 650.0 / 1900.0) < 0.001)
+        #expect(state.readingReflowTarget() == .message(id, anchor: 650.0 / 1900.0))
         #expect(state.readingReflowTarget() == nil)
         state.beginUserInteraction()
         #expect(state.readingReflowTarget() == nil)
@@ -37,9 +77,7 @@ struct ChatScrollStateTests {
         #expect(state.readingReflowTarget() == nil)
         state.forgetMessageFrame(id)
         state.ingest(geometry(content: 3500, offset: 900))
-        let target = try #require(state.readingReflowTarget())
-        #expect(target.id == id)
-        #expect(abs(target.anchor - 60.0 / 400.0) < 0.001)
+        #expect(state.readingReflowTarget() == .message(id, anchor: 60.0 / 400.0))
         #expect(state.readingReflowTarget() == nil)
         state.beginUserInteraction()
         #expect(!state.hasReadingAnchor)

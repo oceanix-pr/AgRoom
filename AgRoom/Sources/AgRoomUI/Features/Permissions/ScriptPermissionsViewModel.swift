@@ -28,15 +28,16 @@ final class ScriptPermissionsViewModel: ObservableObject {
     private let fileAreaService: FileAreaService
     private var loadGeneration = 0
 
-    convenience init(hub: Hub, space: AppSpace) {
+    convenience init(spaceScope: SpaceScope) {
+        let space = spaceScope.space
         self.init(
             space: space,
             store: ShellApprovalRuleStore.standard(space: space),
-            auditLog: hub.makeSkillStore(for: space).map {
+            auditLog: spaceScope.makeSkillStore().map {
                 AutoReviewAuditLog(skillsDirectoryURL: $0.skillsDirectoryURL)
             },
-            recoveryStore: hub.makeTaskFileRecoveryStore(for: space),
-            recoveryStoreProvider: { hub.makeTaskFileRecoveryStore(for: space) },
+            recoveryStore: spaceScope.makeTaskFileRecoveryStore(),
+            recoveryStoreProvider: { spaceScope.makeTaskFileRecoveryStore() },
             fileAreaService: FileAreaService.standard.merging(
                 additionalRoots: WorkspaceRegistry.shared.workspaces(for: space).flatMap(\.folderURLs)
             )
@@ -77,7 +78,7 @@ final class ScriptPermissionsViewModel: ObservableObject {
                      [TaskFileRecoveryRecord]?, Bool) = await Task.detached(
             priority: .userInitiated
         ) {
-            let audit = auditLog?.loadResult() ?? .unavailable
+            let audit = await auditLog?.loadAuditSnapshot() ?? .unavailable
             let recoveries: [TaskFileRecoveryRecord]?
             if let recoveryStore {
                 do {

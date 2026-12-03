@@ -272,17 +272,22 @@ final class SelectableTextView: NSTextView {
 /// 实例地址可能被复用，且宽度分桶会把不同换行结果混在一起。
 struct SelectableMarkdownTextView: NSViewRepresentable {
     let prose: MarkdownProse
+    @Environment(\.openURL) private var openURL
 
     init(attributed: NSAttributedString) { prose = MarkdownProse(parts: [attributed]) }
     init(prose: MarkdownProse) { self.prose = prose }
 
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+        var openURL: OpenURLAction
+        init(openURL: OpenURLAction) { self.openURL = openURL }
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
             guard let url = (link as? URL) ?? (link as? String).flatMap(URL.init(string:)) else { return false }
-            return MailReferenceRoute.open(url)
+            if MailReferenceRoute.open(url) { return true }
+            if url.scheme == "knowledge" { openURL(url); return true }
+            return false
         }
     }
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(openURL: openURL) }
 
     func makeNSView(context: Context) -> SelectableTextView {
         let view = SelectableTextView.make(prose: prose)
@@ -291,6 +296,7 @@ struct SelectableMarkdownTextView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: SelectableTextView, context: Context) {
+        context.coordinator.openURL = openURL
         nsView.setProse(prose)
     }
 

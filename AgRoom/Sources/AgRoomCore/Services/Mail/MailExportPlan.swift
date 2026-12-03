@@ -32,14 +32,14 @@ public struct MailExportPreparation: Sendable {
 /// No credentials, output URL, persisted approval or executable continuation.
 public struct MailExportReview: Sendable, Identifiable {
     public let id: UUID
-    fileprivate let originQueue: DatabaseQueue
+    fileprivate let originQueue: any DatabaseWriter
     public let sources: [MailExportSource]
     private let byID: [UUID: MailExportSource]
     public let allowsNetwork: Bool
     public let hasCompleteHierarchy: Bool
     public let coverage: MailExportCoverage
 
-    fileprivate init(queue: DatabaseQueue, sources: [MailExportSource]) {
+    fileprivate init(queue: any DatabaseWriter, sources: [MailExportSource]) {
         id = UUID(); originQueue = queue; self.sources = sources
         byID = Dictionary(uniqueKeysWithValues: sources.map { ($0.message.id, $0) })
         allowsNetwork = sources.contains(where: \.allowsNetwork)
@@ -162,21 +162,28 @@ extension MailService {
     /// body read must not attach itself to a newly rebound UID or renamed folder.
     func saveExportBody(_ remote: RemoteMessageBody, messageID: UUID, review: MailExportReview, snippet: String) async throws -> MailBody {
         guard review.originQueue === databaseQueue, let source = review.source(messageID) else { throw MailExportError.changed }
-        if let bodyWriteFailureForTesting { throw bodyWriteFailureForTesting }
         let body = MailBody(messageId: messageID, textBody: remote.textBody, htmlBody: remote.htmlBody)
+        let attachments = remote.attachments.map { MailAttachment(messageId: messageID, filename: $0.filename, mimeType: $0.mimeType,
+            sizeBytes: $0.sizeBytes, contentId: $0.contentId, isInline: $0.isInline, partID: $0.partID) }
+        return try await commitFetchedBody(messageID: messageID, body: body, attachments: attachments, references: remote.references,
+            snippet: snippet, original: remote.rawMessage, source: source)
+    }
+
+    private func commitFetchedBody(messageID: UUID, body: MailBody, attachments: [MailAttachment], references: String?,
+                                   snippet: String, original: Data?, source: MailExportSource) async throws -> MailBody {
+        let failure = bodyWriteFailureForTesting
         try await databaseQueue.maintenanceWrite { db in
             try Self.validateExportSource(source, db: db)
             guard var message = try MailMessageRow.fetchOne(db, key: messageID.uuidString) else { throw MailExportError.changed }
+            if let failure { throw failure }
             var row = MailBodyRow(from: body); try row.save(db)
-            if let references = remote.references, !references.isEmpty { message.references = references }
-            message.hasAttachments = !remote.attachments.isEmpty; message.bodyState = MailBodyState.ready.rawValue
+            if let references, !references.isEmpty { message.references = references }
+            message.hasAttachments = !attachments.isEmpty; message.bodyState = MailBodyState.ready.rawValue
             if message.snippet.isEmpty { message.snippet = snippet }
             try message.update(db)
-            try Self.replaceAttachments(messageId: messageID, attachments: remote.attachments.map {
-                .init(messageId: messageID, filename: $0.filename, mimeType: $0.mimeType, sizeBytes: $0.sizeBytes,
-                    contentId: $0.contentId, isInline: $0.isInline, partID: $0.partID)
-            }, in: db, restoringOriginal: remote.attachments.allSatisfy { $0.partID?.hasPrefix("local:") == true })
-            if let original = remote.rawMessage {
+            try Self.replaceAttachments(messageId: messageID, attachments: attachments, in: db,
+                restoringOriginal: attachments.allSatisfy { $0.partID?.hasPrefix("local:") == true })
+            if let original {
                 if let expected = source.message.messageId {
                     guard try MailFoundationAdapter.originalMessageID(original) == expected else { throw MailExportError.changed }
                 }

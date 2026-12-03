@@ -24,6 +24,8 @@ public final class Hub {
         bindGlobalProviderIfNeeded()
     }
 
+    public func scope(for space: AppSpace) -> SpaceScope { SpaceScope(hub: self, space: space) }
+
     public func prepare(_ space: AppSpace) async {
         await spaceStore.prepare(space)
         bindGlobalProviderIfNeeded()
@@ -92,7 +94,7 @@ public final class Hub {
 
     public func makeUsageRecorder(for space: AppSpace, source: String, sessionID: UUID? = nil) -> ProviderUsageRecorder? {
         guard let service = makeUsageService(for: space) else { return nil }
-        return ProviderUsageRecorder(service: service, source: source, sessionID: sessionID)
+        return ProviderUsageRecorder(service: service, source: source, sessionID: sessionID, space: space)
     }
 
     public func makeActiveProvider(for space: AppSpace, source: String, sessionID: UUID? = nil, dataPolicy: TaskDataPolicy = .configuredServices) async throws -> CloudProvider? {
@@ -102,18 +104,13 @@ public final class Hub {
             guard let service = makeSessionService(for: space) else { throw SpaceServiceError.encodingFailed }
             if let stored = try await service.dataPolicy(id: sessionID) { policy = policy.restricted(by: stored.constraints) }
         }
-        return try await providerService?.activeProvider(usageRecorder: recorder)?.restricted(to: policy)
+        return try await providerService?.activeProvider(usageRecorder: recorder, space: space)?.restricted(to: policy)
     }
 
     public func makeConfiguredProvider(for space: AppSpace, configurationID: UUID?, source: String) async throws -> CloudProvider? {
         guard spaceStore.queue(for: space) != nil else { throw SpaceServiceError.encodingFailed }
         guard let configurationID else { return try await makeActiveProvider(for: space, source: source) }
-        return try await providerService?.provider(id: configurationID, usageRecorder: makeUsageRecorder(for: space, source: source))
-    }
-
-    /// 当前空间的会话服务（空间切换后需重建）
-    public func makeSessionService() -> SessionService? {
-        makeSessionService(for: spaceStore.current)
+        return try await providerService?.provider(id: configurationID, usageRecorder: makeUsageRecorder(for: space, source: source), space: space)
     }
 
     /// 指定空间的会话服务：跨 `await` 的后台任务必须固定到发起时的空间，
@@ -173,30 +170,15 @@ public final class Hub {
         return TeamDiscussionStore(databaseQueue: queue)
     }
 
-    /// 当前空间的多智体任务存储（任务板用）
-    public func makeTeamTaskStore() -> TeamTaskStore? {
-        makeTeamTaskStore(for: spaceStore.current)
-    }
-
     /// 指定空间的团队任务存储：绑定该空间的 `DatabaseQueue`，不缓存。
     public func makeTeamTaskStore(for space: AppSpace) -> TeamTaskStore? {
         guard let queue = spaceStore.queue(for: space) else { return nil }
         return TeamTaskStore(databaseQueue: queue)
     }
 
-    /// 当前空间的团队写快照存储（回滚/变更审阅用）
-    public func makeTeamWriteStore() -> TeamWriteStore? {
-        makeTeamWriteStore(for: spaceStore.current)
-    }
-
     public func makeTeamWriteStore(for space: AppSpace) -> TeamWriteStore? {
         guard let queue = spaceStore.queue(for: space) else { return nil }
         return TeamWriteStore(databaseQueue: queue)
-    }
-
-    /// 当前空间的定时任务定义存储（「定时」页用）
-    public func makeScheduledTaskStore() -> ScheduledTaskStore? {
-        makeScheduledTaskStore(for: spaceStore.current)
     }
 
     /// 指定空间的定时任务定义存储：绑定该空间连接，不缓存。
@@ -205,30 +187,15 @@ public final class Hub {
         return ScheduledTaskStore(databaseQueue: queue)
     }
 
-    /// 当前空间的定时运行记录存储
-    public func makeScheduledRunStore() -> ScheduledRunStore? {
-        makeScheduledRunStore(for: spaceStore.current)
-    }
-
     public func makeScheduledRunStore(for space: AppSpace) -> ScheduledRunStore? {
         guard let queue = spaceStore.queue(for: space) else { return nil }
         return ScheduledRunStore(databaseQueue: queue)
-    }
-
-    /// 当前空间的智体服务
-    public func makeAgentService() -> AgentService? {
-        makeAgentService(for: spaceStore.current)
     }
 
     /// 指定空间的智体服务
     public func makeAgentService(for space: AppSpace) -> AgentService? {
         guard let queue = spaceStore.queue(for: space) else { return nil }
         return AgentService(databaseQueue: queue)
-    }
-
-    /// 当前空间的技能库（Anthropic 标准文件夹制，空间物理隔离）
-    public func makeSkillStore() -> SkillStore? {
-        makeSkillStore(for: spaceStore.current)
     }
 
     /// 指定空间的技能库：后台任务（审核记录、别名缓存刷新）须固定到发起时的空间
@@ -249,31 +216,16 @@ public final class Hub {
         return SkillStore(directoryURL: dir)
     }
 
-    /// 当前空间的旧版技能数据库服务（仅供向技能库迁移使用）
-    public func makeSkillService() -> SkillService? {
-        makeSkillService(for: spaceStore.current)
-    }
-
     /// 指定空间的旧版技能数据库服务
     public func makeSkillService(for space: AppSpace) -> SkillService? {
         guard let queue = spaceStore.queue(for: space) else { return nil }
         return SkillService(databaseQueue: queue)
     }
 
-    /// 当前空间的记忆服务
-    public func makeMemoryService() -> MemoryService? {
-        makeMemoryService(for: spaceStore.current)
-    }
-
     /// 指定空间的记忆服务：自动提炼等后台后处理须固定到发起时的空间
     public func makeMemoryService(for space: AppSpace) -> MemoryService? {
         guard let queue = spaceStore.queue(for: space) else { return nil }
         return MemoryService(databaseQueue: queue)
-    }
-
-    /// 当前空间的知识库服务
-    public func makeKnowledgeService() -> KnowledgeService? {
-        makeKnowledgeService(for: spaceStore.current)
     }
 
     /// 指定空间的知识库服务
@@ -301,11 +253,6 @@ public final class Hub {
             .appendingPathComponent("app-drafts", isDirectory: true), space: space)
     }
 
-    /// 当前空间的邮箱账号服务（密码存 Keychain，键带空间前缀）
-    public func makeMailAccountService() -> MailAccountService? {
-        makeMailAccountService(for: spaceStore.current)
-    }
-
     /// 指定空间的邮箱账号服务：跨 `await` 的操作需固定到发起时的空间，
     /// 不能用「切换后的 current」重建（那会让迟到回调读写另一个空间的数据）。
     public func makeMailAccountService(for space: AppSpace) -> MailAccountService? {
@@ -313,20 +260,10 @@ public final class Hub {
         return MailAccountService(databaseQueue: queue, space: space)
     }
 
-    /// 当前空间的邮件本地持久化服务（纯读写，不做网络）
-    public func makeMailService() -> MailService? {
-        makeMailService(for: spaceStore.current)
-    }
-
     /// 指定空间的邮件本地持久化服务
     public func makeMailService(for space: AppSpace) -> MailService? {
         guard let queue = spaceStore.queue(for: space) else { return nil }
         return MailService(databaseQueue: queue)
-    }
-
-    /// 当前空间的邮件同步服务（协议网络 + 本地持久化编排）
-    public func makeMailSyncService() -> MailSyncService? {
-        makeMailSyncService(for: spaceStore.current)
     }
 
     /// 指定空间的邮件同步服务

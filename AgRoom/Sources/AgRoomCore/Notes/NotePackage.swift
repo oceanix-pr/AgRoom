@@ -13,6 +13,7 @@ public struct NotePackage: Codable, Sendable, Identifiable {
     public var media: [Media]
     public static let maximumBytes = 512 * 1024 * 1024
     public func validate() throws {
+        try note.languages?.validate()
         guard format == "agroom-note-v1", media.count <= 256,
               !note.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               try JSONEncoder().encode(note).count <= NoteStore.maximumContentBytes,

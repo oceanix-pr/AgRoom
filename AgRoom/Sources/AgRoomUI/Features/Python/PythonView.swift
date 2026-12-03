@@ -5,7 +5,7 @@ import AgRoomCore
 
 /// Python 页：独立运行时下载、代码执行面板、当前空间 pip 包管理
 public struct PythonView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
 
     private let runtimeManager = PythonRuntimeManager.shared
 
@@ -25,7 +25,11 @@ public struct PythonView: View {
     @State private var pipOutput = ""
 
     public init(hub: Hub) {
-        self.hub = hub
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current))
+    }
+
+    public init(spaceScope: SpaceScope) {
+        self.spaceScope = spaceScope
     }
 
     public var body: some View {
@@ -207,7 +211,7 @@ public struct PythonView: View {
 
     private func runCode() {
         guard !isRunning else { return }
-        let space = hub.spaceStore.current
+        let space = spaceScope.space
         let executor = PythonExecutor(space: space, workspaceName: "playground")
         let source = code
         isRunning = true
@@ -217,14 +221,14 @@ public struct PythonView: View {
             do {
                 let result = try await executor.execute(code: source)
                 await MainActor.run {
-                    guard hub.spaceStore.current == space else { return }
+                    guard spaceScope.isCurrent && spaceScope.space == space else { return }
                     isRunning = false
                     output = result.displayOutput.isEmpty ? "(no output)" : result.displayOutput
                     runSummary = "exit=\(result.exitCode) · \(String(format: "%.2f", result.duration))s"
                 }
             } catch {
                 await MainActor.run {
-                    guard hub.spaceStore.current == space else { return }
+                    guard spaceScope.isCurrent && spaceScope.space == space else { return }
                     isRunning = false
                     output = L.errorDescription(error)
                 }
@@ -271,7 +275,7 @@ public struct PythonView: View {
     private func installPackage() {
         let package = packageName.trimmingCharacters(in: .whitespaces)
         guard !isPipRunning, !package.isEmpty, status.pythonPath != nil else { return }
-        let space = hub.spaceStore.current
+        let space = spaceScope.space
         let executor = PythonExecutor(space: space, workspaceName: "playground")
         // 包名白名单校验：仅允许常见合法字符，防命令注入
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.[]>=<"))
@@ -285,13 +289,13 @@ public struct PythonView: View {
             do {
                 let result = try await executor.runPip(arguments: ["install", package])
                 await MainActor.run {
-                    guard hub.spaceStore.current == space else { return }
+                    guard spaceScope.isCurrent && spaceScope.space == space else { return }
                     isPipRunning = false
                     pipOutput = result.displayOutput.isEmpty ? "(done)" : result.displayOutput
                 }
             } catch {
                 await MainActor.run {
-                    guard hub.spaceStore.current == space else { return }
+                    guard spaceScope.isCurrent && spaceScope.space == space else { return }
                     isPipRunning = false
                     pipOutput = L.errorDescription(error)
                 }

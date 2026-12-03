@@ -94,7 +94,7 @@ final class MailComposeWindowCoordinator: NSObject, NSWindowDelegate {
     func open(
         draft: MailDraft,
         space: AppSpace,
-        hub: Hub,
+        spaceScope: SpaceScope,
         fromDescription: String,
         showAIPanel: Bool
     ) {
@@ -108,8 +108,7 @@ final class MailComposeWindowCoordinator: NSObject, NSWindowDelegate {
 
         let viewModel = MailComposeViewModel(
             draft: draft,
-            space: space,
-            hub: hub,
+            spaceScope: spaceScope,
             fromDescription: fromDescription,
             isAIPanelVisible: showAIPanel
         )

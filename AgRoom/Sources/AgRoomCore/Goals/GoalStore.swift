@@ -4,10 +4,10 @@ import GRDB
 /// One space queue, including all transitions, attempts and usage records.
 public final class GoalStore: Sendable {
     public static let didChange = Notification.Name("agroom.goals.changed")
-    private let queue: DatabaseQueue
+    private let queue: any DatabaseWriter
     public let space: AppSpace
     static let maximumRecordBytes = 128 * 1024
-    public init(databaseQueue: DatabaseQueue, space: AppSpace) { queue = databaseQueue; self.space = space }
+    public init(databaseQueue: any DatabaseWriter, space: AppSpace) { queue = databaseQueue; self.space = space }
 
     static func createSchema(_ db: Database) throws {
         try db.create(table: "execution_goals", ifNotExists: true) { t in

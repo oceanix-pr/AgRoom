@@ -114,10 +114,10 @@ enum LegacyDaemonRecordProbeResult: Sendable, Equatable {
 /// 流式落盘只写脏行而非整包 JSON（消灭写放大）；旧库 messagesJSON 自动迁移
 public final class SessionService: @unchecked Sendable {
     var maintenanceKey: String { databaseQueue.maintenanceKey }
-    let databaseQueue: DatabaseQueue
+    let databaseQueue: any DatabaseWriter
     private let expectedRestoreVersion: SessionRestoreVersion?
 
-    public init(databaseQueue: DatabaseQueue, expectedRestoreVersion: SessionRestoreVersion? = nil) {
+    public init(databaseQueue: any DatabaseWriter, expectedRestoreVersion: SessionRestoreVersion? = nil) {
         self.databaseQueue = databaseQueue
         self.expectedRestoreVersion = expectedRestoreVersion
     }
@@ -223,12 +223,62 @@ public final class SessionService: @unchecked Sendable {
         }
     }
 
+    /// Maintain projections for every writer, including repairs, imports and older clients.
+    static func addMessageProjections(_ db: Database) throws {
+        // A restored legacy v1 database can still have messagesJSON and no per-message table.
+        if try !db.tableExists("chat_messages") { try createSchema(db) }
+        let columns = Set(try db.columns(in: "chat_messages").map(\.name))
+        if !columns.contains("messageId") {
+            try db.execute(sql: "ALTER TABLE chat_messages ADD COLUMN messageId TEXT COLLATE NOCASE")
+        }
+        if !columns.contains("searchContent") {
+            try db.execute(sql: "ALTER TABLE chat_messages ADD COLUMN searchContent TEXT")
+        }
+        try db.execute(sql: """
+            UPDATE chat_messages SET messageId=json_extract(payload,'$.id'), searchContent=json_extract(payload,'$.content')
+            WHERE json_valid(payload);
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_session_msgid ON chat_messages(sessionId, messageId);
+            """)
+        for (name, event) in [("insert", "INSERT"), ("update", "UPDATE OF payload")] {
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS chat_projection_\(name) AFTER \(event) ON chat_messages BEGIN
+                    UPDATE chat_messages SET
+                        messageId=CASE WHEN json_valid(NEW.payload) THEN json_extract(NEW.payload,'$.id') END,
+                        searchContent=CASE WHEN json_valid(NEW.payload) THEN json_extract(NEW.payload,'$.content') END
+                    WHERE sessionId=NEW.sessionId AND seq=NEW.seq;
+                END;
+                """)
+        }
+    }
+
+    static func addToolDisclosure(_ db: Database) throws {
+        if try !db.columns(in: "chat_sessions").contains(where: { $0.name == "disclosedToolNames" }) {
+            try db.alter(table: "chat_sessions") { $0.add(column: "disclosedToolNames", .text).notNull().defaults(to: "[]") }
+        }
+    }
+
+    /// The database is the ordering authority even when foreground and daemon overlap.
+    /// Names are hints only; every assembled tool face intersects the current capability set.
+    func mergeDisclosedTools(id: UUID, appending names: [String]) async throws -> [String] {
+        try await write { db in
+            let previous = try String.fetchOne(db, sql: "SELECT disclosedToolNames FROM chat_sessions WHERE id=?", arguments: [id.uuidString])
+            let stored = try previous.map { try JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? []
+            let ordered = ToolCatalog.orderedNames(stored, names)
+            if previous != nil && ordered != stored {
+                try db.execute(sql: "UPDATE chat_sessions SET disclosedToolNames=? WHERE id=?",
+                    arguments: [String(decoding: try JSONEncoder().encode(ordered), as: UTF8.self), id.uuidString])
+            }
+            return ordered
+        }
+    }
+
     static func createSchema(_ database: Database) throws {
         try createRestoreSchema(database)
         try database.create(table: "chat_sessions", ifNotExists: true) { t in
                 t.column("id", .text).primaryKey()
                 t.column("title", .text).notNull().defaults(to: "")
                 // 历史列：迁移后恒为 '[]'（消息在 chat_messages 表；保留列避免改表）
+                t.column("disclosedToolNames", .text).notNull().defaults(to: "[]")
                 t.column("messagesJSON", .text).notNull().defaults(to: "[]")
                 t.column("pendingConfirmationJSON", .text)
                 t.column("pendingQuestionJSON", .text)
@@ -374,24 +424,27 @@ public final class SessionService: @unchecked Sendable {
 
     /// 旧库 → 分表一次性迁移（幂等：messagesJSON 已清空的行自动跳过）
     private static func migrateMessagesIfNeeded(_ database: Database) throws {
-        let legacyRows = try SessionRow.fetchAll(database)
-        for row in legacyRows where row.messagesJSON.count > 2 {
-            guard let data = row.messagesJSON.data(using: .utf8) else { continue }
+        // This migration runs before later session metadata columns exist.
+        let legacyRows = try Row.fetchAll(database, sql: "SELECT id, messagesJSON FROM chat_sessions WHERE length(messagesJSON) > 2")
+        for row in legacyRows {
+            let id: String = row["id"]
+            let legacy: String = row["messagesJSON"]
+            let data = Data(legacy.utf8)
             do {
                 let messages = try JSONDecoder().decode([ChatMessage].self, from: data)
                 for (seq, message) in messages.enumerated() {
                     try database.execute(
                         sql: "INSERT OR REPLACE INTO chat_messages (sessionId, seq, payload) VALUES (?, ?, ?)",
-                        arguments: [row.id, seq, try Self.encodeMessage(message, index: seq)]
+                        arguments: [id, seq, try Self.encodeMessage(message, index: seq)]
                     )
                 }
                 try database.execute(
                     sql: "UPDATE chat_sessions SET messagesJSON = '[]' WHERE id = ?",
-                    arguments: [row.id]
+                    arguments: [id]
                 )
-                HubLogger.shared.info("Session messages migrated to chat_messages: \(row.id) (\(messages.count) messages)")
+                HubLogger.shared.info("Session messages migrated to chat_messages: \(id) (\(messages.count) messages)")
             } catch {
-                HubLogger.shared.error("Session \(row.id) migration failed, legacy JSON kept for retry: \(HubLogger.safeErrorSummary(error))")
+                HubLogger.shared.error("Session \(id) migration failed, legacy JSON kept for retry: \(HubLogger.safeErrorSummary(error))")
             }
         }
     }
@@ -439,6 +492,9 @@ public final class SessionService: @unchecked Sendable {
                 throw SessionServiceError.recordDecodingFailed
             }
             var row = SessionRow(from: session)
+            let existing = restoring ? nil : try String.fetchOne(db, sql: "SELECT disclosedToolNames FROM chat_sessions WHERE id=?", arguments: [rowId])
+            let persisted = try existing.map { try JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? []
+            row.disclosedToolNames = String(decoding: try JSONEncoder().encode(ToolCatalog.orderedNames(persisted, session.disclosedToolNames)), as: UTF8.self)
             try row.save(db)
             if changedMessageIndexFrom == nil && session.messageOffset == 0 {
                 try db.execute(
@@ -539,27 +595,19 @@ public final class SessionService: @unchecked Sendable {
         try await getMessagesDetailed(id: id).messages
     }
 
-    /// 正文候选检索：返回消息正文（或未迁移的旧整包）命中查询的会话 id，按 updatedAt 降序。
-    /// 供全局搜索「按需加载」——不再为一次搜索把全部会话正文读进内存做全量匹配。
-    /// LIKE 通配符按字面转义；ASCII 大小写不敏感由 SQLite LIKE 默认提供
+    /// 按可见消息正文进行 Unicode 字面匹配，返回最近更新的会话。
     public func searchSessionIds(matching text: String, limit: Int = 200) async throws -> [UUID] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, limit > 0 else { return [] }
-        let pattern = "%\(SQLikeEscaping.escape(trimmed))%"
         return try await databaseQueue.read { db in
-            let rows = try Row.fetchAll(
-                db,
-                sql: """
+            try String.fetchAll(db, sql: """
                 SELECT id FROM chat_sessions
-                WHERE id IN (
-                    SELECT DISTINCT sessionId FROM chat_messages WHERE payload LIKE ? ESCAPE '\\'
-                ) OR messagesJSON LIKE ? ESCAPE '\\'
-                ORDER BY updatedAt DESC
-                LIMIT ?
-                """,
-                arguments: [pattern, pattern, limit]
-            )
-            return rows.compactMap { UUID(uuidString: $0["id"]) }
+                WHERE id IN (SELECT sessionId FROM chat_messages WHERE agroom_contains_folded(searchContent, ?))
+                  OR (messagesJSON != '[]' AND EXISTS (
+                        SELECT 1 FROM json_each(CASE WHEN json_valid(messagesJSON) THEN messagesJSON ELSE '[]' END)
+                        WHERE type='object' AND agroom_contains_folded(json_extract(value,'$.content'), ?)))
+                ORDER BY updatedAt DESC LIMIT ?
+                """, arguments: [trimmed, trimmed, limit]).compactMap(UUID.init(uuidString:))
         }
     }
 
@@ -737,8 +785,8 @@ public final class SessionService: @unchecked Sendable {
                 rows = try Row.fetchAll(db, sql: "SELECT seq,payload FROM chat_messages WHERE sessionId=? AND seq=?",
                     arguments: [rowId, messageSequence])
             } else {
-                rows = try Row.fetchAll(db, sql: "SELECT seq,payload FROM chat_messages WHERE sessionId=? ORDER BY seq",
-                    arguments: [rowId])
+                rows = try Row.fetchAll(db, sql: "SELECT seq,payload FROM chat_messages WHERE sessionId=? AND messageId=? ORDER BY seq LIMIT 1",
+                    arguments: [rowId, messageId.uuidString])
             }
             guard let match = try rows.lazy.compactMap({ row -> (Int, ChatMessage)? in
                 let seq: Int = row["seq"]
@@ -1190,6 +1238,8 @@ private struct SessionRow: Codable, FetchableRecord, MutablePersistableRecord {
     var isArchived: Bool
     /// 所属对话工作区 id（NULL = 默认工作区）
     var workspaceId: String?
+    /// 会话首次披露的工具顺序，保存为 JSON 数组。
+    var disclosedToolNames = "[]"
     /// 会话模式（chat / coding）
     var mode: String
     /// 自动审核开关（按会话；默认关闭）
@@ -1244,6 +1294,7 @@ private struct SessionRow: Codable, FetchableRecord, MutablePersistableRecord {
     func toSession() -> ChatSession? {
         guard let uuid = UUID(uuidString: id) else { return nil }
         var session = ChatSession(id: uuid, title: title, createdAt: createdAt)
+        session.disclosedToolNames = (try? JSONDecoder().decode([String].self, from: Data(disclosedToolNames.utf8))) ?? []
         session.updatedAt = updatedAt
         session.isHidden = isHidden
         session.isPinned = isPinned

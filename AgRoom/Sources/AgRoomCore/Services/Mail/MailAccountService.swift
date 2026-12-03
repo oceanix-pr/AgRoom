@@ -20,11 +20,11 @@ public struct MailConnectionProbe: Sendable, Equatable {
 /// 沿用 LLM Provider 的「元数据入库、密钥入 Keychain」模式；
 /// Keychain account 名带空间前缀，确保双空间同 UUID 不撞键。
 public final class MailAccountService: @unchecked Sendable {
-    private let databaseQueue: DatabaseQueue
+    private let databaseQueue: any DatabaseWriter
     /// 空间标识（personal / work），用于 Keychain 键隔离
     private let space: String
 
-    public init(databaseQueue: DatabaseQueue, space: AppSpace) {
+    public init(databaseQueue: any DatabaseWriter, space: AppSpace) {
         self.databaseQueue = databaseQueue
         self.space = space.rawValue
     }

@@ -6,11 +6,22 @@ public struct TurnRoutingInput: Sendable {
     let history: [EngineMessage]
     let hasAudio: Bool
     let hasImage: Bool
+    let hasVideo: Bool
+    let hasFile: Bool
+    var hasAttachments: Bool { hasAudio || hasImage || hasVideo || hasFile }
 
-    public init(history: [EngineMessage] = [], hasAudio: Bool = false, hasImage: Bool = false) {
+    public init(history: [EngineMessage] = [], hasAudio: Bool = false, hasImage: Bool = false, hasVideo: Bool = false, hasFile: Bool = false) {
         self.history = Array(history.suffix(12))
         self.hasAudio = hasAudio
         self.hasImage = hasImage
+        self.hasVideo = hasVideo
+        self.hasFile = hasFile
+    }
+
+    public init(history: [EngineMessage], attachments: [ChatAttachment]) {
+        let kinds = Set(attachments.filter { $0.importWarning != true }.map(\.mediaKind))
+        self.init(history: history, hasAudio: kinds.contains(.audio), hasImage: kinds.contains(.image),
+                  hasVideo: kinds.contains(.video), hasFile: kinds.contains(.file))
     }
 }
 

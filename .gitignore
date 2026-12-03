@@ -22,6 +22,9 @@
 !/AgRoom/Config/
 !/AgRoom/Package.swift
 !/AgRoom/Package.resolved
+!/AgRoom/Packages/
+/AgRoom/Packages/*
+!/AgRoom/Packages/MeetingDetailKit/
 !/AgRoom/project.yml
 !/AgRoom/bump_version.sh
 !/AgRoom/Resources/
@@ -33,6 +36,9 @@
 !/AgRoom/Config/Signing.xcconfig
 /AgRoom/scripts/*
 !/AgRoom/scripts/package.sh
+!/AgRoom/scripts/version.py
+!/AgRoom/scripts/release_privacy.py
+!/AgRoom/scripts/test-release-tools.py
 !/AgRoom/scripts/verify-boringssl-analyzer.sh
 !/AgRoom/scripts/verify-knowledge-runtime.sh
 !/AgRoom/scripts/verify-script-runners.sh
@@ -40,6 +46,7 @@
 !/AgRoom/scripts/summarize-coding-eval.py
 !/AgRoom/scripts/knowledge-embedding-main.cpp
 !/AgRoom/scripts/intent-routing-main.cpp
+!/AgRoom/scripts/inference-frames.h
 /AgRoom/vendor/*
 !/AgRoom/vendor/MailFoundation/
 !/AgRoom/vendor/mysql-nio/

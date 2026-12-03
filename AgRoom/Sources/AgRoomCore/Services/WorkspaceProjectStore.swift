@@ -3,9 +3,9 @@ import GRDB
 
 public final class WorkspaceProjectStore: Sendable {
     public static let didChange = Notification.Name("agroom.workspaceProjectChanged")
-    private let queue: DatabaseQueue
+    private let queue: any DatabaseWriter
     public let space: AppSpace
-    public init(databaseQueue: DatabaseQueue, space: AppSpace) { queue = databaseQueue; self.space = space }
+    public init(databaseQueue: any DatabaseWriter, space: AppSpace) { queue = databaseQueue; self.space = space }
     static func createSchema(_ db: Database) throws {
         try db.create(table: "workspace_projects", ifNotExists: true) { table in
             table.column("workspaceID", .text).primaryKey()

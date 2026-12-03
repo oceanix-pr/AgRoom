@@ -9,6 +9,7 @@ public struct KnowledgePassage: Sendable, Identifiable, Equatable {
     public let ordinal: Int
     public let startOffset: Int
     public let content: String
+    public var evidence: KnowledgeEvidence? = nil
 }
 
 public struct KnowledgeSearchResult: Sendable {
@@ -152,10 +153,10 @@ public final class KnowledgeRetrievalService: Sendable {
     }
 
     public func search(query: String, limit: Int = 5, allowedItemIDs: Set<UUID>? = nil,
-                       scope: KnowledgeSearchScope = .all) async throws -> KnowledgeSearchResult {
+                       allowedBaseIDs: Set<UUID>? = nil, scope: KnowledgeSearchScope = .all) async throws -> KnowledgeSearchResult {
         let query = String(query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000))
         guard !query.isEmpty, limit > 0 else { return KnowledgeSearchResult(passages: [], usedSemanticSearch: false) }
-        let allowedIDs = try await service.scopedItemIDs(scope, limitedTo: allowedItemIDs)
+        let allowedIDs = try await service.scopedItemIDs(scope, limitedTo: allowedItemIDs, allowedBaseIDs: allowedBaseIDs)
         if allowedIDs?.isEmpty == true { return KnowledgeSearchResult(passages: [], usedSemanticSearch: false) }
         let tokens = KnowledgeRanker.tokenize(query)
         let identity = provider?.indexIdentity ?? ""
@@ -175,17 +176,24 @@ public final class KnowledgeRetrievalService: Sendable {
         }
 
         // Reads after inference share one snapshot. A moved or edited lexical hit cannot revive a stale passage.
-        return try await service.databaseQueue.read { db in
+        return try await service.readWithTermIndex { db in
             try Task.checkCancellation()
-            let inScope = try KnowledgeService.scopedItemIDs(scope, limitedTo: allowedItemIDs, in: db)
+            let inScope = try KnowledgeService.scopedItemIDs(scope, limitedTo: allowedItemIDs, allowedBaseIDs: allowedBaseIDs, in: db)
             let items = try KnowledgeService.searchCandidates(tokens: tokens.sorted(), limit: 500, allowedItemIDs: inScope, in: db)
             let lexical = try Self.keywordPassages(items, tokens: tokens)
-            guard let semantic else { return Self.fuse(lexical, [], limit: limit, semantic: false) }
-            var result = try Self.rankedPassages(lexical: lexical, keys: semantic.keys, identity: identity,
-                                                 inScope: inScope, limit: limit, in: db)
-            result.semanticRowsRead = semantic.scanned
-            result.semanticVectorBytesRead = semantic.vectorBytes
-            return result
+            var result: KnowledgeSearchResult
+            if let semantic {
+                result = try Self.rankedPassages(lexical: lexical, keys: semantic.keys, identity: identity,
+                                               inScope: inScope, limit: limit, in: db)
+                result.semanticRowsRead = semantic.scanned
+                result.semanticVectorBytesRead = semantic.vectorBytes
+            } else { result = Self.fuse(lexical, [], limit: limit, semantic: false) }
+            let passages = try result.passages.map { passage in
+                var resolved = passage; resolved.evidence = try KnowledgeEvidence.resolve(passage, in: db); return resolved
+            }
+            return KnowledgeSearchResult(passages: passages, usedSemanticSearch: result.usedSemanticSearch,
+                semanticVectorBytesRead: result.semanticVectorBytesRead, semanticTextBytesRead: result.semanticTextBytesRead,
+                semanticRowsRead: result.semanticRowsRead)
         }
     }
 
@@ -210,9 +218,44 @@ public final class KnowledgeRetrievalService: Sendable {
         var sortID: String { "\(itemID):\(ordinal)" }
     }
 
+    /// A worst-first heap keeps at most 50 candidates across all database pages.
+    private struct RankedPassage {
+        let key: PassageKey
+        let score: Float
+        func precedes(_ other: Self) -> Bool {
+            score == other.score ? key.sortID < other.key.sortID : score > other.score
+        }
+
+        static func offer(_ hit: Self, to heap: inout [Self]) {
+            if heap.count < 50 {
+                heap.append(hit)
+                var i = heap.count - 1
+                while i > 0 {
+                    let parent = (i - 1) / 2
+                    guard heap[parent].precedes(heap[i]) else { break }
+                    heap.swapAt(parent, i)
+                    i = parent
+                }
+                return
+            }
+            guard hit.precedes(heap[0]) else { return }
+            heap[0] = hit
+            var i = 0
+            while 2 * i + 1 < heap.count {
+                var child = 2 * i + 1
+                if child + 1 < heap.count, heap[child].precedes(heap[child + 1]) { child += 1 }
+                guard heap[i].precedes(heap[child]) else { break }
+                heap.swapAt(i, child)
+                i = child
+            }
+        }
+    }
+
     private func semanticCandidates(vector: [Float], identity: String, allowedIDs: Set<UUID>?) async throws
         -> (keys: [PassageKey], scanned: Int, vectorBytes: Int) {
-        var best: [(PassageKey, Float)] = []
+        var best: [RankedPassage] = []
+        var scratch = [Float](repeating: 0, count: KnowledgeVector.dimension)
+        var skippedInvalid = false
         var scanned = 0, vectorBytes = 0
         var cursor: PassageKey?
         let allowedJSON = try allowedIDs.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
@@ -236,17 +279,18 @@ public final class KnowledgeRetrievalService: Sendable {
             for (key, data) in batch {
                 try Task.checkCancellation()
                 vectorBytes += data.count
-                let stored = try KnowledgeVector.decode(data)
-                let score = zip(vector, stored).reduce(Float(0)) { $0 + $1.0 * $1.1 }
-                if score >= 0.4 { best.append((key, score)) }
+                guard let score = KnowledgeVector.dot(vector, encoded: data, scratch: &scratch) else {
+                    skippedInvalid = true
+                    continue
+                }
+                if score >= 0.4 { RankedPassage.offer(.init(key: key, score: score), to: &best) }
             }
-            best.sort { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.sortID < $1.0.sortID }
-            best = Array(best.prefix(50))
             guard batch.count == 256 else { break }
             cursor = batch.last?.0
         }
         try Task.checkCancellation()
-        return (best.map(\.0), scanned, vectorBytes)
+        if skippedInvalid { HubLogger.shared.warning("Skipped invalid knowledge vectors during search") }
+        return (best.sorted { $0.precedes($1) }.map(\.key), scanned, vectorBytes)
     }
 
     /// Validate candidate versions, fuse both lanes, then fetch only the displayed semantic text.

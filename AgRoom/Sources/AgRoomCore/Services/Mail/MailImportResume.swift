@@ -39,7 +39,7 @@ public struct MailImportResumeReview: Identifiable, Sendable {
     public var canResume: Bool { resumableCount > 0 }
     let batch: MailImportBatch
     let fingerprint: Data
-    let originQueue: DatabaseQueue
+    let originQueue: any DatabaseWriter
     let preview: MailImportIndexedPreview
     let candidates: [MailImportMetadata]
     let sourceIDs: [UUID]

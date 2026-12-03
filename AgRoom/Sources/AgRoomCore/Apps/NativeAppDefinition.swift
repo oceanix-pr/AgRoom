@@ -1,5 +1,22 @@
 import Foundation
 
+extension NativeAppDefinition.Binding {
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        literal = fields.contains(.literal) ? try fields.decode(NativeAppValue.self, forKey: .literal) : nil
+        state = try fields.decodeIfPresent(String.self, forKey: .state)
+        selection = try fields.decodeIfPresent(String.self, forKey: .selection)
+        board = try fields.decodeIfPresent(String.self, forKey: .board)
+        row = try fields.decodeIfPresent(String.self, forKey: .row)
+        runtime = try fields.decodeIfPresent(String.self, forKey: .runtime)
+        path = try fields.decodeIfPresent([String].self, forKey: .path)
+        fallback = fields.contains(.fallback) ? try fields.decode(NativeAppValue.self, forKey: .fallback) : nil
+        expression = try fields.decodeIfPresent(NativeAppExpression.self, forKey: .expression)
+        typedRow = try fields.decodeIfPresent(TypedRow.self, forKey: .typedRow)
+        event = try fields.decodeIfPresent(String.self, forKey: .event)
+    }
+}
+
 /// A finite UI language with local state transforms and explicitly approved offline Python functions.
 public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
     public struct Manifest: Codable, Equatable, Sendable {
@@ -20,20 +37,37 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
     }
 
     public struct DataSource: Codable, Equatable, Sendable {
-        public enum Kind: String, Codable, Sendable { case knowledge, records, result }
+        public enum Kind: String, Codable, Sendable { case knowledge, records, result, state }
         public var kind: Kind
         public var searchKey: String?
         public var pageSize: Int
         public var collection: String?
+        public var stateKey: String?
+        public var columns: [String: NativeAppValue.ValueType]?
+        public var searchBinding: Binding?
+        public var statePath: [String]?
     }
 
     public struct Binding: Codable, Equatable, Sendable {
+        public struct TypedRow: Codable, Equatable, Sendable {
+            public var source: String
+            public var field: String
+            public init(source: String, field: String) { self.source = source; self.field = field }
+        }
         public var literal: NativeAppValue?
         public var state: String?
         /// sourceID.title / sourceID.content, resolved only from the selected record.
         public var selection: String?
         /// boardID.moves / won / canUndo / canRedo, derived from typed board progress.
         public var board: String?
+        public var row: String?
+        public var runtime: String?
+        public var path: [String]?
+        public var fallback: NativeAppValue?
+        @NativeAppIndirect public var expression: NativeAppExpression? = nil
+        public var typedRow: TypedRow?
+        public var event: String?
+        private enum CodingKeys: String, CodingKey { case literal, state, selection, board, row, runtime, path, fallback, expression, typedRow, event }
     }
 
     public struct Script: Codable, Equatable, Sendable {
@@ -52,13 +86,19 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
 
     public struct Node: Codable, Equatable, Sendable, Identifiable {
         public enum Kind: String, Codable, Sendable {
-            case vstack, hstack, text, textField, textEditor, toggle, picker, filePicker, button, list, divider, resourcePicker, table, board
+            case vstack, hstack, text, textField, textEditor, toggle, picker, filePicker, imagePicker, button, list, divider, resourcePicker, table, board
+            case numberField, slider, stepper, datePicker, colorPicker, fontPicker, comboBox, searchField, secureField, multiPicker
+            case form, groupBox, disclosureGroup, tabs, splitView, grid, outline, menu, toolbar, sheet, popover, alert
+            case progress, gauge, chart, image, pdf, media, webPreview, label, filesPicker, folderPicker
+            case zstack, scrollView, lazyVstack, lazyHstack, spacer, navigationSplitView, navigationStack
+            case richTextEditor, codeEditor, markdownEditor, markdown, tokenField, pathControl, rating
+            case rangeSlider, dateRangePicker, fontDescriptor, canvas, window, badge, link
         }
         public enum Style: String, Codable, Sendable { case title, headline, secondary }
         public var id: String
         public var type: Kind
         public var textKey: String?
-        public var binding: Binding?
+        @NativeAppIndirect public var binding: Binding? = nil
         public var stateKey: String?
         public var action: String?
         public var source: String?
@@ -67,11 +107,25 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
         public var children: [Node]?
         public var resource: String?
         public var board: String?
+        @NativeAppIndirect public var configuration: NativeAppControlConfiguration? = nil
+        @NativeAppIndirect public var visibleWhen: NativeAppCondition? = nil
+        @NativeAppIndirect public var enabledWhen: NativeAppCondition? = nil
+        public var onChange: String?
+        public var onSubmit: String?
+        public var onSelect: String?
+        public var contextMenu: [Node]?
+        public var statePath: [String]?
+        public var onDoubleClick: String?
+        public var onMove: String?
+        public var onFocus: String?
+        public var onBlur: String?
+        public var onEscape: String?
     }
 
     public struct Action: Codable, Equatable, Sendable {
         public enum Kind: String, Codable, Sendable {
-            case refresh, setState, transformState, saveKnowledge, saveRecord, deleteRecord, newRecord, editRecord, saveFile, runPython, callCapability, sequence, boardUndo, boardRedo, boardReset
+            case refresh, setState, transformState, saveKnowledge, saveRecord, deleteRecord, newRecord, editRecord, saveFile, runPython, callCapability, sequence, boardUndo, boardRedo, boardReset, exportFile, saveArtifact
+            case updateState, branch, undo, redo, resetState, beginDialog, commitDialog, cancelDialog, focus, importDirectory
         }
         public enum Operation: String, Codable, Sendable { case append, removeLast, calculate }
         public var type: Kind
@@ -95,6 +149,7 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
         /// Input name -> complete transient result source, frozen by the host before Python execution.
         public var dataInputs: [String: String]?
         public var board: String?
+        @NativeAppIndirect public var advanced: NativeAppActionConfiguration? = nil
     }
 
     public var manifest: Manifest
@@ -167,29 +222,55 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
             return object
         }
         func binding(_ value: Any, path: String) throws {
-            _ = try object(value, keys: ["literal", "state", "selection", "board"], path: path)
+            try NativeAppBindingSyntax.check(value, path: path)
         }
-        func checkNode(_ value: Any, path: String) throws {
+        var jsonNodeCount = 0
+        func checkNode(_ value: Any, path: String, depth: Int = 0) throws {
+            jsonNodeCount += 1
+            guard depth <= 12, jsonNodeCount <= 128 else { throw NativeAppError(.invalidDefinition, path: path) }
             let node = try object(value, keys: nil, path: path)
-            let keys: Set<String>
+            var keys: Set<String>
             switch node["type"] as? String {
-            case "vstack", "hstack": keys = ["id", "type", "children"]
+            case "vstack", "hstack": keys = ["id", "type", "children", "textKey"]
             case "text": keys = ["id", "type", "textKey", "binding", "style"]
-            case "textField", "textEditor", "toggle", "filePicker": keys = ["id", "type", "textKey", "stateKey"]
-            case "picker": keys = ["id", "type", "textKey", "stateKey", "options"]
+            case "textField", "textEditor", "toggle", "filePicker", "imagePicker": keys = ["id", "type", "textKey", "stateKey"]
+            case "picker": keys = ["id", "type", "textKey", "stateKey", "options", "source"]
             case "button": keys = ["id", "type", "textKey", "action"]
-            case "list": keys = ["id", "type", "source"]
+            case "list": keys = ["id", "type", "source", "children"]
             case "table": keys = ["id", "type", "source"]
             case "resourcePicker": keys = ["id", "type", "textKey", "resource"]
             case "board": keys = ["id", "type", "board"]
             case "divider": keys = ["id", "type"]
-            default: throw NativeAppError(.invalidDefinition, path: path + ".type")
+            default:
+                guard let kind = Node.Kind(rawValue: node["type"] as? String ?? ""), kind.isExtendedControl else {
+                    throw NativeAppError(.invalidDefinition, path: path + ".type")
+                }
+                keys = ["id", "type", "textKey"]
+                if kind.isContainer || kind == .outline { keys.insert("children") }
+                if [.numberField, .slider, .stepper, .datePicker, .colorPicker, .fontPicker, .comboBox, .searchField, .secureField, .multiPicker,
+                    .filesPicker, .folderPicker, .tabs, .disclosureGroup, .sheet, .popover, .alert].contains(kind) { keys.insert("stateKey") }
+                if [.comboBox, .multiPicker].contains(kind) { keys.formUnion(["source", "options"]) }
+                if [.grid, .outline, .chart].contains(kind) { keys.insert("source") }
+                if [.progress, .gauge, .image, .pdf, .media, .webPreview].contains(kind) { keys.insert("binding") }
+                if kind.isV7Control { keys.formUnion(["stateKey", "source", "binding", "options", "action"]) }
+
             }
+            keys.formUnion(["configuration", "visibleWhen", "enabledWhen", "onChange", "onSubmit", "onSelect", "contextMenu", "statePath", "onDoubleClick", "onMove", "onFocus", "onBlur", "onEscape"])
             _ = try object(node, keys: keys, path: path)
+            if let configuration = node["configuration"] { try NativeAppControlConfiguration.checkJSON(configuration, path: path + ".configuration") }
+            for field in ["visibleWhen", "enabledWhen"] {
+                if let value = node[field] {
+                    try NativeAppCondition.checkJSON(value, path: path + "." + field)
+                }
+            }
+            if let value = node["contextMenu"] {
+                guard let children = value as? [Any] else { throw NativeAppError(.invalidDefinition, path: path + ".contextMenu") }
+                for (index, child) in children.enumerated() { try checkNode(child, path: path + ".contextMenu[\(index)]", depth: depth + 1) }
+            }
             if let value = node["binding"] { try binding(value, path: path + ".binding") }
             if let value = node["children"] {
                 guard let children = value as? [Any] else { throw NativeAppError(.invalidDefinition, path: path + ".children") }
-                for (index, child) in children.enumerated() { try checkNode(child, path: path + ".children[\(index)]") }
+                for (index, child) in children.enumerated() { try checkNode(child, path: path + ".children[\(index)]", depth: depth + 1) }
             }
         }
         let top = try object(json, keys: ["manifest", "i18n", "state", "dataSources", "views", "actions", "scripts", "capabilities", "boards"], path: "definition")
@@ -214,11 +295,13 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
             _ = try object(field, keys: ["initial", "persistent"], path: "state.\(key)")
         }
         for (key, source) in try object(top["dataSources"] as Any, keys: nil, path: "dataSources") {
-            _ = try object(source, keys: ["kind", "searchKey", "pageSize", "collection"], path: "dataSources.\(key)")
+            let source = try object(source, keys: ["kind", "searchKey", "pageSize", "collection", "stateKey", "columns", "searchBinding", "statePath"], path: "dataSources.\(key)")
+            if let value = source["searchBinding"] { try binding(value, path: "dataSources." + key + ".searchBinding") }
         }
         for (key, value) in try object(top["actions"] as Any, keys: nil, path: "actions") {
             let path = "actions.\(key)"
-            let action = try object(value, keys: ["type", "source", "stateKey", "value", "values", "fields", "script", "inputs", "resultBindings", "recordInputs", "fileInputs", "operation", "capability", "steps", "dataInputs", "board"], path: path)
+            let action = try object(value, keys: ["type", "source", "stateKey", "value", "values", "fields", "script", "inputs", "resultBindings", "recordInputs", "fileInputs", "operation", "capability", "steps", "dataInputs", "board", "advanced"], path: path)
+            if let value = action["advanced"] { try NativeAppActionConfiguration.checkJSON(value, path: path + ".advanced") }
             if let value = action["value"] { try binding(value, path: path + ".value") }
             for field in ["values", "inputs", "fileInputs"] {
                 if let values = action[field] {
@@ -252,7 +335,7 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
             if !valid { throw NativeAppError(.invalidDefinition, path: path) }
         }
         try require(Self.validID(id), "manifest.id")
-        try require((1...4).contains(manifest.dslVersion), "manifest.dslVersion")
+        try require((1...7).contains(manifest.dslVersion), "manifest.dslVersion")
         try require(manifest.dslVersion >= 2 || scripts == nil, "scripts")
         try require(manifest.dslVersion >= 3 || capabilities == nil, "capabilities")
         try require(manifest.dslVersion >= 4 || boards == nil, "boards")
@@ -291,39 +374,28 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
         }
         for (key, field) in state {
             try require(Self.validID(key) && field.initial.isBounded, "state.\(key)")
+            try require(manifest.dslVersion >= 6 || field.initial.valueType.isScalar, "state.\(key)")
         }
         func bindingType(_ binding: Binding, _ path: String) throws -> NativeAppValue.ValueType {
-            try require([binding.literal != nil, binding.state != nil, binding.selection != nil, binding.board != nil].filter { $0 }.count == 1, path)
-            if let literal = binding.literal {
-                try require(literal.isBounded, path)
-                return literal.valueType
-            }
-            if let key = binding.state {
-                guard let field = state[key] else { throw NativeAppError(.invalidDefinition, path: path) }
-                return field.initial.valueType
-            }
-            if let reference = binding.board {
-                let parts = reference.split(separator: ".").map(String.init)
-                try require(manifest.dslVersion >= 4 && parts.count == 2 && boards?[parts[0]] != nil, path)
-                try require(["moves", "won", "canUndo", "canRedo"].contains(parts[1]), path)
-                return parts[1] == "moves" ? .number : .bool
-            }
-            let parts = (binding.selection ?? "").split(separator: ".").map(String.init)
-            let source = parts.first ?? ""
-            let field = parts.last ?? ""
-            let columns = actions.values.compactMap { action -> [String]? in
-                guard action.type == .callCapability, action.source == source,
-                      let capability = capabilities?[action.capability ?? ""] else { return nil }
-                return NativeAppCapabilityCatalog.descriptor(capability)?.tableColumns
-            }.flatMap { $0 }
-            try require(parts.count == 2 && dataSources[source] != nil
-                        && (["title", "content"].contains(field) || (manifest.dslVersion >= 3 && columns.contains(field))), path)
-            return .string
+            try type(of: binding, path: path)
         }
         for (key, source) in dataSources {
             try require(source.kind != .result || manifest.dslVersion >= 3, "dataSources." + key)
+            try require(manifest.dslVersion >= 6 || (source.kind != .state && source.stateKey == nil && source.columns == nil), "dataSources." + key)
+            if source.kind == .state {
+                try require(stateSourceValue(source)?.valueType == .array && source.columns != nil, "dataSources." + key)
+                _ = try NativeAppStructuredData.table(stateSourceValue(source)!, columns: source.columns ?? [:])
+            } else { try require(source.stateKey == nil && source.statePath == nil, "dataSources." + key + ".stateKey") }
+            if let parts = source.statePath { try require(manifest.dslVersion >= 7 && NativeAppValue.validPath(parts) && !parts.isEmpty, "dataSources." + key + ".statePath") }
+            if let columns = source.columns {
+                try require(columns.count <= 32 && columns.keys.allSatisfy(Self.validID) && columns.values.allSatisfy(\.isScalar), "dataSources." + key + ".columns")
+                try require(["id", "title", "content"].allSatisfy { columns[$0] == nil || columns[$0] == .string }, "dataSources." + key + ".columns")
+            }
             try require(Self.validID(key) && (1...50).contains(source.pageSize), "dataSources.\(key)")
             try require(source.kind == .records ? Self.validID(source.collection ?? key) : source.collection == nil, "dataSources.\(key).collection")
+            if let binding = source.searchBinding {
+                try require(manifest.dslVersion >= 7 && source.searchKey == nil && (try bindingType(binding, "dataSources." + key)) == .string, "dataSources." + key)
+            }
             if let search = source.searchKey {
                 try require(state[search]?.initial.valueType == .string, "dataSources.\(key).searchKey")
             }
@@ -335,6 +407,7 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
                         && script.source.utf8.count <= 64 * 1024, path + ".source")
             try require(script.inputTypes.count <= 32 && script.outputTypes.count <= 32
                         && script.inputTypes.keys.allSatisfy(Self.validID) && script.outputTypes.keys.allSatisfy(Self.validID), path)
+            try require(manifest.dslVersion >= 6 || (script.inputTypes.values.allSatisfy(\.isScalar) && script.outputTypes.values.allSatisfy(\.isScalar)), path)
             try require((1...120).contains(script.timeoutSeconds ?? 30), path + ".timeoutSeconds")
             let requirements = script.requirements ?? []
             try require(requirements.count <= 32 && requirements.allSatisfy {
@@ -350,12 +423,16 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
             try require(action.type == .transformState || action.operation == nil, path + ".operation")
             try require(action.type == .callCapability || action.capability == nil, path + ".capability")
             try require(action.type == .sequence || action.steps == nil, path + ".steps")
+            try require(manifest.dslVersion >= 7 || action.advanced == nil, path + ".advanced")
+            if ![Action.Kind.updateState, .branch, .beginDialog, .commitDialog, .cancelDialog, .focus, .importDirectory].contains(action.type) { try require(action.advanced == nil, path + ".advanced") }
             try require(action.type == .runPython || action.dataInputs == nil, path + ".dataInputs")
             if action.type != .runPython && action.type != .callCapability {
                 try require(action.script == nil && action.inputs == nil && action.resultBindings == nil
                             && action.recordInputs == nil && action.fileInputs == nil, path)
             }
             switch action.type {
+            case .updateState, .branch, .undo, .redo, .resetState, .beginDialog, .commitDialog, .cancelDialog, .focus, .importDirectory:
+                try validateAdvancedAction(action, path: path)
             case .boardUndo, .boardRedo, .boardReset:
                 try require(manifest.dslVersion >= 4 && boards?[action.board ?? ""] != nil, path + ".board")
                 try require(action.source == nil && action.stateKey == nil && action.value == nil && action.values == nil && action.fields == nil, path)
@@ -375,7 +452,7 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
                 try require(manifest.dslVersion >= 3 && !steps.isEmpty && steps.count <= 16, path + ".steps")
                 try require(action.source == nil && action.stateKey == nil && action.value == nil && action.values == nil && action.fields == nil, path)
                 for step in steps {
-                    guard let child = actions[step], [.callCapability, .runPython, .saveFile, .saveRecord, .saveKnowledge].contains(child.type) else {
+                    guard let child = actions[step], (manifest.dslVersion >= 7 || [.callCapability, .runPython, .saveFile, .saveRecord, .saveKnowledge].contains(child.type) || (manifest.dslVersion >= 6 && [.setState, .transformState, .refresh, .saveArtifact, .exportFile].contains(child.type)) || (manifest.dslVersion >= 7 && [.updateState, .branch, .sequence, .resetState, .beginDialog, .commitDialog, .cancelDialog, .focus, .importDirectory].contains(child.type))) else {
                         throw NativeAppError(.invalidDefinition, path: path + ".steps")
                     }
                 }
@@ -412,12 +489,13 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
                                 && (1...1000).contains(input.limit), path + ".recordInputs." + key)
                 }
                 for (key, binding) in action.fileInputs ?? [:] {
-                    try require(Self.validID(key) && (try bindingType(binding, path)) == .string, path + ".fileInputs." + key)
+                    let type = try bindingType(binding, path)
+                    try require(Self.validID(key) && (type == .string || (manifest.dslVersion >= 6 && type == .array)), path + ".fileInputs." + key)
                 }
                 try require(manifest.dslVersion >= 3 || action.dataInputs == nil, path + ".dataInputs")
                 try require((action.dataInputs?.count ?? 0) <= 8, path + ".dataInputs")
                 for (key, source) in action.dataInputs ?? [:] {
-                    try require(Self.validID(key) && dataSources[source]?.kind == .result, path + ".dataInputs." + key)
+                    try require(Self.validID(key) && (dataSources[source]?.kind == .result || (manifest.dslVersion >= 6 && dataSources[source]?.kind == .state)), path + ".dataInputs." + key)
                 }
             case .refresh:
                 try require(dataSources[action.source ?? ""] != nil && action.values == nil && action.value == nil && action.stateKey == nil && action.fields == nil, path)
@@ -447,9 +525,18 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
             case .newRecord, .editRecord:
                 try require(dataSources[action.source ?? ""]?.kind == .records, path + ".source")
                 let fields = action.fields ?? [:]
-                try require(Set(fields.keys) == ["title", "content"] && Set(fields.values).count == 2, path + ".fields")
-                for key in fields.values { try require(state[key]?.initial.valueType == .string, path + ".fields") }
+                try require(Set(fields.keys).isSuperset(of: ["title", "content"]) && Set(fields.values).count == fields.count && fields.count <= 32, path + ".fields")
+                try require(manifest.dslVersion >= 6 || fields.count == 2, path + ".fields")
+                for (field, key) in fields {
+                    let expected = ["title", "content"].contains(field) ? NativeAppValue.ValueType.string : dataSources[action.source ?? ""]?.columns?[field]
+                    try require(expected != nil && state[key]?.initial.valueType == expected, path + ".fields")
+                }
                 try require(action.values == nil && action.value == nil && action.stateKey == nil, path)
+            case .exportFile, .saveArtifact:
+                try require(manifest.dslVersion >= 6 && action.value != nil, path)
+                try require(try bindingType(action.value!, path) == .string, path + ".value")
+                try require(action.values == nil && action.fields == nil && action.source == nil, path)
+                if let key = action.stateKey { try require(state[key]?.initial.valueType == .string, path + ".stateKey") }
             case .saveFile:
                 try require(Set(action.values?.keys.map { $0 } ?? []) == ["name", "content"], path)
                 for binding in (action.values ?? [:]).values { try require(try bindingType(binding, path) == .string, path) }
@@ -458,43 +545,70 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
         }
         var ids: Set<String> = []
         var nodeCount = 0
-        func node(_ item: Node, depth: Int) throws {
+        var pendingNodes: [(item: Node, depth: Int, rowSource: String?)] = [(views, 0, nil)]
+        func node(_ item: Node, depth: Int, rowSource: String? = nil) throws {
             nodeCount += 1
             let path = "views.\(item.id)"
             try require(depth <= 12 && nodeCount <= 128 && Self.validID(item.id) && ids.insert(item.id).inserted, path)
             if let key = item.textKey { try label(key) }
-            if let binding = item.binding { _ = try bindingType(binding, path + ".binding") }
-            let isLayout = item.type == .vstack || item.type == .hstack
+            let nodeBindings = [item.binding].compactMap { $0 } + (item.visibleWhen?.bindings ?? []) + (item.enabledWhen?.bindings ?? [])
+            for binding in nodeBindings.flatMap(\.leaves) {
+                if let row = binding.row {
+                    try require(rowSource != nil && (["id", "title", "content"].contains(row) || dataSources[rowSource ?? ""]?.columns?[row] != nil), path + ".binding.row")
+                } else {
+                    if let row = binding.typedRow { try require(row.source == rowSource, path + ".binding.typedRow") }
+                    _ = try bindingType(binding, path + ".binding")
+                }
+            }
+            try validateAdvancedNode(item, path: path, label: label)
+            try validateControl(item, path: path, bindingType: bindingType, label: label)
+            let isLayout = item.type == .vstack || item.type == .hstack || item.type.isContainer || (manifest.dslVersion >= 6 && [.list, .outline].contains(item.type))
             try require(isLayout || (item.children ?? []).isEmpty, path + ".children")
             switch item.type {
             case .text:
                 try require((item.textKey != nil) != (item.binding != nil), path)
-            case .textField, .textEditor, .picker, .toggle, .filePicker:
+            case .textField, .textEditor, .picker, .toggle, .filePicker, .imagePicker:
                 if item.type == .filePicker { try require(manifest.dslVersion >= 2, path + ".type") }
                 try require(item.textKey != nil, path + ".textKey")
                 let expected: NativeAppValue.ValueType = item.type == .toggle ? .bool : .string
-                try require(state[item.stateKey ?? ""]?.initial.valueType == expected, path + ".stateKey")
-                if item.type == .picker {
+                try require(controlValue(item)?.valueType == expected, path + ".stateKey")
+                if item.type == .imagePicker {
+                    try require(manifest.dslVersion >= 5, path + ".type")
+                    let initial = controlValue(item)?.string ?? ""
+                    try require(initial.isEmpty || UUID(uuidString: initial) != nil, path + ".stateKey")
+                }
+                if item.type == .picker, item.source == nil {
                     let options = item.options ?? []
                     try require(!options.isEmpty && options.count <= 32 && Set(options).count == options.count, path + ".options")
                     for option in options { try label(option) }
-                    try require(options.contains(state[item.stateKey ?? ""]?.initial.string ?? ""), path + ".stateKey")
+                    try require(options.contains(controlValue(item)?.string ?? "") || (manifest.dslVersion >= 6 && controlValue(item) == .string("")), path + ".stateKey")
                 }
             case .button:
                 try require(item.textKey != nil && actions[item.action ?? ""] != nil, path)
             case .list:
                 try require(dataSources[item.source ?? ""] != nil, path + ".source")
             case .table:
-                try require(manifest.dslVersion >= 3 && dataSources[item.source ?? ""]?.kind == .result, path + ".source")
+                try require(manifest.dslVersion >= 3 && (dataSources[item.source ?? ""]?.kind == .result || (manifest.dslVersion >= 6 && dataSources[item.source ?? ""]?.columns != nil)), path + ".source")
             case .resourcePicker:
                 try require(manifest.dslVersion >= 3 && item.textKey != nil && capabilities?.values.contains(where: { $0.resource == item.resource && $0.resource != nil }) == true, path + ".resource")
             case .board:
                 try require(manifest.dslVersion >= 4 && boards?[item.board ?? ""] != nil, path + ".board")
-            case .vstack, .hstack, .divider: break
+            case .vstack, .hstack: try require(item.textKey == nil || manifest.dslVersion >= 7, path + ".textKey")
+            case .divider: break
+            default: try require(manifest.dslVersion >= 6 && item.type.isExtendedControl, path + ".type")
             }
-            for child in item.children ?? [] { try node(child, depth: depth + 1) }
+            for child in item.children ?? [] {
+                pendingNodes.append((child, depth + 1, [.grid, .list, .outline, .navigationSplitView].contains(item.type) ? item.source ?? rowSource : rowSource))
+            }
+            for child in item.contextMenu ?? [] {
+                try require(child.type == .button || child.type == .menu || child.type == .divider, path + ".contextMenu")
+                pendingNodes.append((child, depth + 1, [.list, .table, .grid, .outline].contains(item.type) ? item.source ?? rowSource : rowSource))
+            }
         }
-        try node(views, depth: 0)
+        while let next = pendingNodes.popLast() { try node(next.item, depth: next.depth, rowSource: next.rowSource) }
+        try validateAdvancedReferences()
+        try validateControlReferences()
+        try validateControlState(state.mapValues(\.initial))
         try require(try NativeAppDraftState(values: state.mapValues(\.initial), boards: (boards ?? [:]).mapValues(\.initialProgress)).encoded().count <= Self.maximumStateBytes, "state")
         let data = try encoded()
         try require(data.count <= Self.maximumBytes, "definition")
@@ -537,12 +651,13 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
             throw NativeAppError(.incompatibleState)
         }
         func check(_ node: Node) throws {
-            if node.type == .picker, let key = node.stateKey, let value = values[key] {
-                guard node.options?.contains(value.string) == true else { throw NativeAppError(.incompatibleState, path: "state.\(key)") }
+            if node.type == .picker, node.source == nil, let key = node.stateKey, let value = controlValue(node, values: values) {
+                guard node.options?.contains(value.string) == true || (manifest.dslVersion >= 6 && value == .string("")) else { throw NativeAppError(.incompatibleState, path: "state.\(key)") }
             }
             for child in node.children ?? [] { try check(child) }
         }
         try check(views)
+        try validateControlState(values)
     }
 
     public func validateRuntimeState(_ values: [String: NativeAppValue]) throws {
@@ -550,36 +665,13 @@ public struct NativeAppDefinition: Codable, Equatable, Sendable, Identifiable {
             state[$0.key]?.initial.valueType == $0.value.valueType && $0.value.isBounded
         }) else { throw NativeAppError(.incompatibleState) }
         func check(_ node: Node) throws {
-            if node.type == .picker, let key = node.stateKey, let value = values[key], node.options?.contains(value.string) != true {
+            if node.type == .picker, node.source == nil, let key = node.stateKey, let value = controlValue(node, values: values), node.options?.contains(value.string) != true, !(manifest.dslVersion >= 6 && value == .string("")) {
                 throw NativeAppError(.incompatibleState, path: "state." + key)
             }
             for child in node.children ?? [] { try check(child) }
         }
         try check(views)
-    }
-}
-
-public enum NativeAppValue: Codable, Equatable, Sendable {
-    public enum ValueType: String, Codable, Sendable { case string, bool, number }
-    case string(String), bool(Bool), number(Double)
-    public var valueType: ValueType {
-        switch self { case .string: .string; case .bool: .bool; case .number: .number }
-    }
-    public var string: String {
-        switch self { case .string(let value): value; case .bool(let value): String(value); case .number(let value): String(value) }
-    }
-    public var isBounded: Bool {
-        switch self { case .string(let value): value.utf8.count <= 32 * 1024; case .number(let value): value.isFinite; case .bool: true }
-    }
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        if let value = try? container.decode(Bool.self) { self = .bool(value) }
-        else if let value = try? container.decode(String.self) { self = .string(value) }
-        else { self = .number(try container.decode(Double.self)) }
-    }
-    public func encode(to encoder: any Encoder) throws {
-        var container = encoder.singleValueContainer()
-        switch self { case .string(let value): try container.encode(value); case .bool(let value): try container.encode(value); case .number(let value): try container.encode(value) }
+        try validateControlState(values)
     }
 }
 

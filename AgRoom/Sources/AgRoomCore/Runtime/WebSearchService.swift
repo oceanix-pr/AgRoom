@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 // MARK: - Web Search Service
 
@@ -29,23 +30,35 @@ public protocol WebSearchChannel: Sendable {
 /// 拿不到结果链接，故此处独立解析（链接 + 标题 + 摘要）。
 public struct DuckDuckGoSearchChannel: WebSearchChannel {
 
-    /// 进程级缓存：query → (时间, 结果)。短 TTL 失效重查，避免澄清轮重复请求
-    private static let cacheTTL: TimeInterval = 600
-    private static let cacheLimit = 30
-    private static let perQueryLimit = 8
-    private final class CacheStore: @unchecked Sendable {
+    private struct Cache {
+        var generation: UInt64 = 0
         var entries: [String: (date: Date, results: [WebSearchResult])] = [:]
-        let lock = NSLock()
     }
-    private static let cacheStore = CacheStore()
+    private static let caches = Mutex<[AppSpace: Cache]>([:])
+    private static let perQueryLimit = 8
+    private let space: AppSpace?
+    private let pool: ScopedHTTPTransportPool
+    public init(space: AppSpace?) { self.init(space: space, pool: .shared) }
+    init(space: AppSpace?, pool: ScopedHTTPTransportPool) { self.space = space; self.pool = pool }
 
-    public init() {}
+    static func clear(space: AppSpace) {
+        caches.withLock {
+            $0[space, default: Cache()].generation &+= 1
+            $0[space]?.entries.removeAll()
+        }
+    }
 
     public func search(query: String) async -> [WebSearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        if let cached = Self.cachedResults(for: trimmed) { return cached }
+        guard !Task.isCancelled else { return [] }
+        let (generation, cached): (UInt64, [WebSearchResult]?) = Self.caches.withLock { caches in
+            guard let space, let cache = caches[space] else { return (0, nil) }
+            let entry = cache.entries[trimmed]
+            return (cache.generation, entry.flatMap { Date().timeIntervalSince($0.date) < 600 ? $0.results : nil })
+        }
+        if let cached { return cached }
 
         // html.duckduckgo.com/html/?q= 无 JS 即可返回结果页
         guard var components = URLComponents(string: "https://html.duckduckgo.com/html/") else {
@@ -58,36 +71,26 @@ public struct DuckDuckGoSearchChannel: WebSearchChannel {
         request.timeoutInterval = 15
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X) AgRoom", forHTTPHeaderField: "User-Agent")
 
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        guard let data = try? await HTTPBodyChunks.download(request, space: space,
+            limit: 1024 * 1024, overflow: .fail, pool: pool).data, !Task.isCancelled else {
             return []
         }
         let html = String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .ascii)
             ?? ""
         let results = Array(Self.parseResults(from: html).prefix(Self.perQueryLimit))
-        Self.storeResults(results, for: trimmed)
-        return results
-    }
-
-    // MARK: - Cache
-
-    private static func cachedResults(for query: String) -> [WebSearchResult]? {
-        cacheStore.lock.lock()
-        defer { cacheStore.lock.unlock() }
-        guard let entry = cacheStore.entries[query],
-              Date().timeIntervalSince(entry.date) < cacheTTL else { return nil }
-        return entry.results
-    }
-
-    private static func storeResults(_ results: [WebSearchResult], for query: String) {
-        cacheStore.lock.lock()
-        defer { cacheStore.lock.unlock() }
-        cacheStore.entries[query] = (Date(), results)
-        if cacheStore.entries.count > cacheLimit,
-           let oldest = cacheStore.entries.min(by: { $0.value.date < $1.value.date })?.key {
-            cacheStore.entries.removeValue(forKey: oldest)
+        if let space {
+            Self.caches.withLock { caches in
+                guard caches[space]?.generation ?? 0 == generation else { return }
+                if caches[space] == nil { caches[space] = Cache() }
+                if caches[space]!.entries.count >= 30,
+                   let oldest = caches[space]!.entries.min(by: { $0.value.date < $1.value.date })?.key {
+                    caches[space]!.entries.removeValue(forKey: oldest)
+                }
+                caches[space]!.entries[trimmed] = (Date(), results)
+            }
         }
+        return results
     }
 
     // MARK: - HTML Parsing

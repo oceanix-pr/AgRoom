@@ -243,17 +243,19 @@ struct MCPTests {
             + "data: {\"jsonrpc\":\"2.0\",\"id\":\"other\",\"result\":{}}\r\n\r\n"
             + "event: message\rdata: {\"jsonrpc\":\"2.0\",\"id\":\"wanted\",\r"
             + "data: \"result\":{\"text\":\"你好\"}}\r\r"
-        var parser = MCPEventParser(responseID: "wanted")
+        var parser = SSEFrameStream.Parser(maxEventBytes: 4096, maxTotalBytes: 16_384)
         var response: Data?
         for byte in stream.utf8 {
-            if let value = try parser.append(byte) { response = value }
+            try parser.feed(Data([byte]))
+            while let frame = try parser.nextFrame() {
+                if let value = try MCPHTTPTransport.matching(frame, id: "wanted") { response = value }
+            }
         }
         let data = try #require(response)
         let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect((json["result"] as? [String: Any])?["text"] as? String == "你好")
-        var invalid = MCPEventParser(responseID: "wanted")
         #expect(throws: MCPError.self) {
-            for byte in "data: not-json\n\n".utf8 { _ = try invalid.append(byte) }
+            _ = try MCPHTTPTransport.matching(.event(name: nil, data: Data("not-json".utf8)), id: "wanted")
         }
     }
 

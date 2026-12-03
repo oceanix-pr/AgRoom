@@ -77,7 +77,7 @@ struct SpaceAssetsBackupStore: Sendable {
     static let maximumInventoryBytes = 32 * 1024 * 1024
 
     func export(to staging: URL, workspaces: [ChatWorkspace], includeExternal: Bool) async throws -> SpaceAssetsArchive {
-        let root = try AppDirectory(url: staging, create: false)
+        let root = try SafeDirectoryHandle(url: staging, create: false)
         _ = try root.child("space-assets", create: true)
         var result = SpaceAssetsArchive(space: space.rawValue)
         let catalog = try await apps.catalog()
@@ -127,17 +127,17 @@ struct SpaceAssetsBackupStore: Sendable {
 
     private func collect(directoryURL: URL, kind: SpaceAssetsArchive.File.Kind, projectID: UUID?,
                          staging: URL, archive: inout SpaceAssetsArchive) throws {
-        let source = try AppDirectory(url: directoryURL, create: false)
-        let target = try AppDirectory(url: staging, create: false)
+        let source = try SafeDirectoryHandle(url: directoryURL, create: false)
+        let target = try SafeDirectoryHandle(url: staging, create: false)
         var total = archive.files.reduce(0) { $0 + $1.receipt.byteCount }
-        func walk(_ directory: AppDirectory, relative: String, depth: Int) throws {
+        func walk(_ directory: SafeDirectoryHandle, relative: String, depth: Int) throws {
             guard depth < 48 else { throw BackupError.preflightFailed("Project folder nesting exceeds the backup limit") }
             let names = try directory.names(limit: BackupService.maxExtractedFileCount).sorted()
             for name in names {
                 try Task.checkCancellation()
                 let path = relative.isEmpty ? name : relative + "/" + name
                 var info = stat()
-                guard fstatat(directory.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw NativeAppError(.storage) }
+                guard fstatat(directory.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw SafeFileError.storage }
                 if info.st_mode & S_IFMT == S_IFDIR {
                     let fullPath = directoryURL.appendingPathComponent(path).standardizedFileURL.path
                     if archive.projects.contains(where: { $0.id != projectID && $0.sourcePath == fullPath }) { continue }
@@ -157,7 +157,7 @@ struct SpaceAssetsBackupStore: Sendable {
                         receipt = try BackupFileIO.copy(path, from: source, to: target, as: packed, limit: Self.maximumFileBytes)
                     }
                     total += receipt.byteCount
-                    guard total <= BackupService.maxExtractedByteCount, archive.files.count < BackupService.maxExtractedFileCount - 100 else { throw NativeAppError(.tooLarge) }
+                    guard total <= BackupService.maxExtractedByteCount, archive.files.count < BackupService.maxExtractedFileCount - 100 else { throw SafeFileError.tooLarge }
                     archive.files.append(.init(kind: kind, projectID: projectID, relativePath: path,
                         sourcePath: directoryURL.appendingPathComponent(path).path, file: packed, receipt: receipt))
                 }
@@ -166,11 +166,11 @@ struct SpaceAssetsBackupStore: Sendable {
         try walk(source, relative: "", depth: 0)
     }
 
-    private func snapshotSQLite(name: String, in source: AppDirectory, target: AppDirectory, packed: String, staging: URL) throws -> BackupFileIO.Receipt {
+    private func snapshotSQLite(name: String, in source: SafeDirectoryHandle, target: SafeDirectoryHandle, packed: String, staging: URL) throws -> BackupFileIO.Receipt {
         try source.checkRegular(name, missingOK: false, limit: Self.maximumFileBytes)
         let directoryURL = try source.kernelURL()
         var before = stat(), after = stat()
-        guard fstatat(source.fd, name, &before, AT_SYMLINK_NOFOLLOW) == 0 else { throw NativeAppError(.storage) }
+        guard fstatat(source.fd, name, &before, AT_SYMLINK_NOFOLLOW) == 0 else { throw SafeFileError.storage }
         let snapshot = staging.appendingPathComponent(".sqlite-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: snapshot) }
         var configuration = Configuration(); configuration.readonly = true
@@ -181,8 +181,8 @@ struct SpaceAssetsBackupStore: Sendable {
         try source.verifyIdentity(at: directoryURL)
         guard fstatat(source.fd, name, &after, AT_SYMLINK_NOFOLLOW) == 0,
               before.st_dev == after.st_dev, before.st_ino == after.st_ino, after.st_mode & S_IFMT == S_IFREG,
-              after.st_nlink == 1 else { throw NativeAppError(.unsafePath) }
-        return try BackupFileIO.copy(snapshot.lastPathComponent, from: AppDirectory(url: staging, create: false),
+              after.st_nlink == 1 else { throw SafeFileError.unsafePath }
+        return try BackupFileIO.copy(snapshot.lastPathComponent, from: SafeDirectoryHandle(url: staging, create: false),
             to: target, as: packed, limit: Self.maximumFileBytes)
     }
 
@@ -193,7 +193,7 @@ struct SpaceAssetsBackupStore: Sendable {
               Set(archive.apps.map(\.id)).count == archive.apps.count,
               Set(archive.files.map(\.file)).count == archive.files.count,
               Set(archive.drafts.map(\.id)).count == archive.drafts.count else { throw BackupError.preflightFailed("Invalid space asset inventory") }
-        let root = try AppDirectory(url: staging, create: false)
+        let root = try SafeDirectoryHandle(url: staging, create: false)
         let groups = Set(archive.projects.map(\.id))
         let primaries = archive.projects.filter { $0.referenceID == nil }
         guard Set(primaries.map(\.workspaceID)).count == primaries.count,
@@ -229,8 +229,8 @@ struct SpaceAssetsBackupStore: Sendable {
 
     func prepare(_ archive: SpaceAssetsArchive, staging: URL, id: UUID, recovery: URL) async throws -> SpaceAssetsRestorePlan {
         try validate(archive, staging: staging, sourceSpace: archive.space)
-        let root = try AppDirectory(url: staging, create: false)
-        let privateRecovery = try AppDirectory(url: recovery, create: true)
+        let root = try SafeDirectoryHandle(url: staging, create: false)
+        let privateRecovery = try SafeDirectoryHandle(url: recovery, create: true)
         var result = SpaceAssetsRestorePlan(id: id, apps: [], drafts: [], files: [], workspaces: [], directories: [])
         for app in archive.apps {
             let backup = try retarget(NativeAppBackup.decode(BackupFileIO.read(app.file, in: root, limit: NativeAppBackup.maximumBytes)))
@@ -313,7 +313,7 @@ struct SpaceAssetsBackupStore: Sendable {
     }
 
     func conflicts(_ archive: SpaceAssetsArchive, staging: URL) async throws -> [String] {
-        let root = try AppDirectory(url: staging, create: false)
+        let root = try SafeDirectoryHandle(url: staging, create: false)
         var conflicts: [String] = []
         for app in archive.apps {
             let backup = try retarget(NativeAppBackup.decode(BackupFileIO.read(app.file, in: root, limit: NativeAppBackup.maximumBytes)))
@@ -325,11 +325,11 @@ struct SpaceAssetsBackupStore: Sendable {
     }
 
     func apply(_ plan: SpaceAssetsRestorePlan, staging: URL) async throws {
-        let input = try AppDirectory(url: staging, create: false)
-        for path in plan.directories { _ = try AppDirectory(url: URL(fileURLWithPath: path), create: true) }
+        let input = try SafeDirectoryHandle(url: staging, create: false)
+        for path in plan.directories { _ = try SafeDirectoryHandle(url: URL(fileURLWithPath: path), create: true) }
         for file in plan.files {
             let url = URL(fileURLWithPath: file.destination)
-            let output = try AppDirectory(url: url.deletingLastPathComponent(), create: true)
+            let output = try SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: true)
             try BackupFileIO.copy(file.source.file, from: input, to: output, as: url.lastPathComponent,
                 limit: Self.maximumFileBytes, expected: file.source.receipt)
         }
@@ -343,7 +343,7 @@ struct SpaceAssetsBackupStore: Sendable {
     func verify(_ plan: SpaceAssetsRestorePlan) async throws {
         for file in plan.files {
             let url = URL(fileURLWithPath: file.destination)
-            let current = try BackupFileIO.receipt(url.lastPathComponent, in: AppDirectory(url: url.deletingLastPathComponent(), create: false), limit: Self.maximumFileBytes)
+            let current = try BackupFileIO.receipt(url.lastPathComponent, in: SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: false), limit: Self.maximumFileBytes)
             guard current.sha256 == file.source.receipt.sha256, current.byteCount == file.source.receipt.byteCount else { throw BackupError.preflightFailed("Restored file verification failed") }
         }
         for app in plan.apps {
@@ -354,11 +354,11 @@ struct SpaceAssetsBackupStore: Sendable {
     }
 
     func rollback(_ plan: SpaceAssetsRestorePlan, recovery: URL) async throws {
-        let root = try AppDirectory(url: recovery, create: false)
+        let root = try SafeDirectoryHandle(url: recovery, create: false)
         for app in plan.apps.reversed() {
             let current: NativeAppBackup?
             do { current = try await apps.backup(id: app.id, space: space) }
-            catch let issue as NativeAppError where issue.code == .missing { current = nil }
+            catch SafeFileError.missing { current = nil }
             if current?.fingerprint == app.beforeFingerprint { continue }
             guard current?.fingerprint == app.afterFingerprint else { throw MaintenanceError.busy }
             if let beforeFile = app.beforeFile {
@@ -379,13 +379,13 @@ struct SpaceAssetsBackupStore: Sendable {
         for file in plan.files.reversed() {
             let url = URL(fileURLWithPath: file.destination)
             if FileManager.default.fileExists(atPath: url.path) {
-                try BackupFileIO.removeUnchanged(url.lastPathComponent, in: AppDirectory(url: url.deletingLastPathComponent(), create: false),
+                try BackupFileIO.removeUnchanged(url.lastPathComponent, in: SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: false),
                     expected: file.source.receipt, limit: Self.maximumFileBytes)
             }
         }
         for path in plan.directories.sorted(by: { $0.count > $1.count }) {
             // rmdir cannot remove a directory containing later user material.
-            if rmdir(path) != 0, errno != ENOENT, errno != ENOTEMPTY { throw NativeAppError(.storage) }
+            if rmdir(path) != 0, errno != ENOENT, errno != ENOTEMPTY { throw SafeFileError.storage }
         }
     }
 

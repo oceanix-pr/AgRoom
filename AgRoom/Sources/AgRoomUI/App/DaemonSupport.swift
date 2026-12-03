@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Observation
+import Synchronization
 import AgRoomCore
 import Darwin
 
@@ -243,6 +244,7 @@ struct ChatRunID: Hashable, Sendable {
 /// 旧运行的收尾只清理自己的上下文；新运行建立后旧上下文不再持有任何全局状态
 @MainActor
 final class ChatRunContext {
+    let streaming = StreamingMessageBuffer()
     let id: ChatRunID
     /// 本轮归属空间（写回/移交时指明空间库）
     let space: AppSpace
@@ -483,6 +485,88 @@ public final class ChatRunRegistry {
 
     public var handoffableRunCount: Int {
         liveModels.reduce(0) { $0 + $1.activeHandoffableRunCount }
+    }
+
+    @ObservationIgnored private var attachmentSweeps = Set<AppSpace>()
+    public func sweepConversationAttachments() {
+        for model in liveModels where model.observesHostServices && model.isLoaded && model.spaceScope.isCurrent {
+            scheduleAttachmentSweep(for: model)
+        }
+    }
+
+    /// Mounting is asynchronous at launch. Stale runs can be retired before Chat
+    /// opens, but the message archive waits until the space's drafts have loaded.
+    func sweepStagingAfterMount(in scope: SpaceScope) {
+        let space = scope.space
+        guard scope.isCurrent, scope.database != nil, !attachmentSweeps.contains(space) else { return }
+        if let loaded = liveModels.first(where: { $0.space == space && $0.isLoaded && $0.observesHostServices }) {
+            scheduleAttachmentSweep(for: loaded)
+            return
+        }
+        let revoked = Mutex(false)
+        let held = withObservationTracking {
+            let models = liveModels.filter { $0.space == space }
+            return (scope.isCurrent && models.allSatisfy { $0.uncertainHandoffs.isEmpty },
+                    Set(models.flatMap { $0.activeTaskRunIDs }))
+        } onChange: { revoked.withLock { $0 = true } }
+        guard held.0 else { return }
+        let roots = WorkspaceRegistry.shared.workspaces(for: space).map(\.url)
+        attachmentSweeps.insert(space)
+        Task {
+            await Task.detached(priority: .utility) {
+                do {
+                    try await ConversationAttachmentStore(space: space).prune(in: scope, handoffs: .standard,
+                        workspaces: roots, activeRuns: held.1, archiveIdle: false, whileStable: { !revoked.withLock { $0 } })
+                } catch { HubLogger.shared.warning("Staged attachment sweep deferred") }
+            }.value
+            attachmentSweeps.remove(space)
+            // Chat may have finished loading drafts while its startup sweep was scheduled.
+            sweepConversationAttachments()
+        }
+    }
+
+    func scheduleAttachmentSweep(for model: ChatViewModel) {
+        let space = model.space
+        guard model.observesHostServices, model.spaceScope.isCurrent, !attachmentSweeps.contains(space) else { return }
+        let revoked = Mutex(false)
+        // Opening a draft, starting a run, switching spaces or losing a save races safely
+        // with a sweep already enumerating disk on its utility task.
+        let state = withObservationTracking {
+            let models = liveModels.filter { $0.space == space }
+            let stable = model.spaceScope.isCurrent && models.allSatisfy { $0.isLoaded && $0.uncertainHandoffs.isEmpty }
+            return (stable, Set(models.flatMap { $0.activeTaskRunIDs }), models.allSatisfy { $0.allowsAttachmentSweep })
+        } onChange: { revoked.withLock { $0 = true } }
+        guard state.0 else { return }
+        attachmentSweeps.insert(space)
+        let store = model.attachmentStore, handoffs = model.handoffStore, scope = model.spaceScope
+        let roots = model.workspaces.filter { $0.space == space }.map(\.url)
+        Task {
+            defer { attachmentSweeps.remove(space) }
+            await Task.detached(priority: .utility) {
+                do {
+                    try await store.prune(in: scope, handoffs: handoffs, workspaces: roots, activeRuns: state.1,
+                                          archiveIdle: state.2, whileStable: { !revoked.withLock { $0 } })
+                } catch { HubLogger.shared.warning("Conversation attachment sweep deferred") }
+            }.value
+        }
+    }
+
+    /// Capture only this space. A run that has not established ownership yet defers its sweep.
+    public func temporaryImageReferences(in space: AppSpace) -> (names: Set<String>, snapshots: [EngineRunSnapshot])? {
+        var names: Set<String> = []
+        var snapshots: [EngineRunSnapshot] = []
+        for model in liveModels where model.space == space {
+            guard model.uncertainHandoffs.isEmpty else { return nil }
+            let drafts = model.pendingAttachments + model.draftAttachments.values.flatMap { $0 } + model.sendQueue.attachmentURLs
+            names.formUnion(drafts.map(\.lastPathComponent))
+            names.formUnion(model.managedPastes.map(\.lastPathComponent))
+            names.formUnion(model.skillGenerationOffers.values.flatMap(\.attachments).map(\.lastPathComponent))
+            for run in model.runState.allRuns {
+                guard !run.isHandingOff, let engine = run.engine else { return nil }
+                snapshots.append(engine.takeSnapshot())
+            }
+        }
+        return (names, snapshots)
     }
 
     /// 是否存在可移交的运行轮（流式中，非挂起态）

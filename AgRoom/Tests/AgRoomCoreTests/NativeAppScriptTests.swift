@@ -120,7 +120,7 @@ struct NativeAppScriptTests {
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
         let link = root.appendingPathComponent("redirected")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
-        #expect(throws: NativeAppError.self) { try PythonExecutor(workspaceRoot: link).workspaceDir() }
+        #expect(throws: SafeFileError.unsafePath) { try PythonExecutor(workspaceRoot: link).workspaceDir() }
         #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty)
     }
 

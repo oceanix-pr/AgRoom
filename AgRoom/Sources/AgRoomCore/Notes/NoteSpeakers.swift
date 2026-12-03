@@ -23,15 +23,12 @@ public struct NoteSpeakerResult: Codable, Sendable {
 }
 public enum NoteVoiceprintMath {
     public static func normalize(_ vector: [Float]) -> [Float] {
-        guard !vector.isEmpty, vector.count <= 4096, vector.allSatisfy(\.isFinite) else { return [] }
-        let norm = sqrt(vector.reduce(Double(0)) { $0 + Double($1) * Double($1) })
-        guard norm.isFinite, norm > 0 else { return [] }
-        return vector.map { Float(Double($0) / norm) }
+        guard vector.count <= 4096 else { return [] }
+        return SIMDVectorMath.normalize(vector) ?? []
     }
     public static func cosine(_ a: [Float], _ b: [Float]) -> Float {
-        let x = normalize(a), y = normalize(b)
-        guard !x.isEmpty, x.count == y.count else { return -1 }
-        return zip(x, y).reduce(0) { $0 + $1.0 * $1.1 }
+        guard a.count <= 4096 else { return -1 }
+        return SIMDVectorMath.cosine(a, b) ?? -1
     }
     public static func match(_ vector: [Float], modelID: String, in records: [NoteVoiceprint]) -> NoteVoiceprint? {
         let scored = NoteSpeakerRefinement.collapsed(records.filter { $0.modelID == modelID }).map { ($0, cosine(vector, $0.embedding)) }.sorted { $0.1 > $1.1 }
@@ -84,27 +81,43 @@ extension NoteStore {
 /// Bounded native calls, no UI or shared content cache. Long recordings use five
 /// minute windows with overlap and embedding-based identity across windows.
 public actor NoteSpeakerAnalyzer {
+    private let executor = DispatchSerialQueue(label: "com.agroom.notes.onnx", qos: .utility)
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
     private var busy = false
+    private var modelDigests: [String: (stamp: FileIdentityStamp, digest: String)] = [:]
     public init() {}
+
+    private func modelDigest(_ url: URL) async throws -> String {
+        let stamp = try FileIdentityStamp.read(url)
+        let key = url.lastPathComponent
+        if let cached = modelDigests[key], cached.stamp == stamp { return cached.digest }
+        let digest = try await NoteStore.digest(url, maximum: 128 * 1024 * 1024)
+        guard try FileIdentityStamp.read(url) == stamp else { throw NoteStoreError.conflict }
+        modelDigests[key] = (stamp, digest)
+        return digest
+    }
+
     public func analyze(url: URL, modelFolder: URL, precision: NoteSpeakerPrecision = .standard, threads: Int = 2, progress: @escaping @Sendable (Double) async -> Void) async throws -> NoteSpeakerResult {
         guard !busy else { throw NoteStoreError.conflict }; busy = true; defer { busy = false }
         let ticket = try await NoteInferenceGate.shared.acquire()
-        defer { Task { await NoteInferenceGate.shared.release(ticket) } }
+        defer { ticket.release() }
         let segmentation = modelFolder.appendingPathComponent("segmentation.onnx"), embedding = modelFolder.appendingPathComponent("embedding.onnx")
-        _ = try NoteCaptureRecovery.read(segmentation, maximum: 128 * 1024 * 1024)
-        let modelID = NoteMediaTranscriber.sourceHash(try NoteCaptureRecovery.read(embedding, maximum: 128 * 1024 * 1024))
-        let cpu = min(16,max(1,threads))
+        _ = try await modelDigest(segmentation)
+        let modelID = try await modelDigest(embedding)
+        let cpu = min(16, max(1, threads))
+        let duration = try await AVURLAsset(url: url).load(.duration).seconds
+        guard duration.isFinite, duration > 0, duration <= 28_800 else { throw NoteStoreError.tooLarge }
+        let window = precision.seconds, count = Int(ceil(duration / window))
         var config = sherpaOnnxOfflineSpeakerDiarizationConfig(
             segmentation: sherpaOnnxOfflineSpeakerSegmentationModelConfig(pyannote: sherpaOnnxOfflineSpeakerSegmentationPyannoteModelConfig(model: segmentation.path,windowShiftRatio: precision.shift),numThreads: cpu),
             embedding: sherpaOnnxSpeakerEmbeddingExtractorConfig(model: embedding.path,numThreads: cpu),
             clustering: sherpaOnnxFastClusteringConfig(numClusters: -1))
         let engine = SherpaOnnxOfflineSpeakerDiarizationWrapper(config: &config)
-        var embeddingConfig = sherpaOnnxSpeakerEmbeddingExtractorConfig(model: embedding.path,numThreads: cpu)
+        guard engine.impl != nil, engine.sampleRate == 16_000 else { throw NoteStoreError.invalidContent }
+        try Task.checkCancellation()
+        var embeddingConfig = sherpaOnnxSpeakerEmbeddingExtractorConfig(model: embedding.path, numThreads: cpu)
         let extractor = SherpaOnnxSpeakerEmbeddingExtractorWrapper(config: &embeddingConfig)
-        guard engine.impl != nil, extractor.impl != nil, engine.sampleRate == 16_000 else { throw NoteStoreError.invalidContent }
-        let duration = try await AVURLAsset(url: url).load(.duration).seconds
-        guard duration.isFinite, duration > 0, duration <= 28_800 else { throw NoteStoreError.tooLarge }
-        let window = precision.seconds, count = Int(ceil(duration / window))
+        guard extractor.impl != nil else { throw NoteStoreError.invalidContent }
         var global: [Int:[Float]] = [:], weights: [Int:Double] = [:], turns: [NoteSpeakerTurn] = []
         for index in 0..<count {
             try Task.checkCancellation()
@@ -124,8 +137,11 @@ public actor NoteSpeakerAnalyzer {
                     if extractor.isReady(stream: stream) { let vector = NoteVoiceprintMath.normalize(extractor.compute(stream: stream)); if !vector.isEmpty { vectors.append((vector,Float(range.end - range.start))) } }
                 }
                 if let first = vectors.first {
-                    let valid = vectors.filter { $0.0.count == first.0.count }, total = vectors.reduce(0) { $0 + $1.1 }
-                    embeddings[speaker] = NoteVoiceprintMath.normalize(first.0.indices.map { dimension in valid.reduce(0) { $0 + $1.0[dimension] * $1.1 } / max(0.01,total) })
+                    var sum = [Float](repeating: 0, count: first.0.count)
+                    for (vector, weight) in vectors {
+                        SIMDVectorMath.accumulateWeighted(vector, weight: weight, into: &sum)
+                    }
+                    embeddings[speaker] = NoteVoiceprintMath.normalize(sum)
                 }
             }
             let local = NoteSpeakerRefinement.refine(.init(turns: localTurns,embeddings: embeddings,modelID: modelID))
@@ -138,7 +154,10 @@ public actor NoteSpeakerAnalyzer {
                 else { id = (global.keys.max() ?? -1) + 1 }
                 if let old = global[id], old.count == centroid.count, !centroid.isEmpty {
                     let oldWeight = weights[id,default: 0]
-                    global[id] = NoteVoiceprintMath.normalize(zip(old,centroid).map { ($0 * Float(oldWeight) + $1 * Float(weight)) / Float(max(0.01,oldWeight + weight)) })
+                    var sum = [Float](repeating: 0, count: centroid.count)
+                    SIMDVectorMath.accumulateWeighted(old, weight: Float(oldWeight), into: &sum)
+                    SIMDVectorMath.accumulateWeighted(centroid, weight: Float(weight), into: &sum)
+                    global[id] = NoteVoiceprintMath.normalize(sum)
                 } else { global[id] = centroid }
                 weights[id,default: 0] += weight; identities[speaker] = id; claimed.insert(id)
             }

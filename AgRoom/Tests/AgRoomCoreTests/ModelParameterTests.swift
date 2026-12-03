@@ -59,7 +59,7 @@ struct ModelParameterTests {
         } == 3)
         let automatic = ModelParameterPreferences().resolved(mode: .coding, capabilities: nil)
         let frozen = try JSONDecoder().decode(ResolvedModelParameters.self, from: JSONEncoder().encode(automatic))
-        #expect(frozen.workflowMode == .coding && frozen.maxSteps == 60)
+        #expect(frozen.workflowMode == .coding && frozen.maxSteps == 200)
     }
 
     @Test func refreshPreservesManualChoicesAndReasoningUpdatesPreserveOtherFields() async throws {
@@ -142,7 +142,7 @@ struct ModelParameterTests {
         #expect(try ModelParameterService.parseCatalog(data, provider: provider, at: Date()) == nil)
     }
 
-    @Test func automaticRepliesUseTheKnownModelMaximumAndPreserveWorkflowFallbacks() throws {
+    @Test func automaticBudgetsUseModelAndAppMaximaAndPreserveUnknownFallbacks() throws {
         let caps = ModelCapabilities(contextTokens: 1_000_000, outputTokens: 300_000)
         let chat = ModelParameterPreferences().resolved(mode: .chat, capabilities: caps)
         let coding = ModelParameterPreferences().resolved(mode: .coding, capabilities: caps)
@@ -152,8 +152,16 @@ struct ModelParameterTests {
         #expect(ModelParameterPreferences().resolved(mode: .coding, capabilities: nil).config.maxTokens == 16_384)
         let large = ModelParameterPreferences().resolved(mode: .chat, capabilities: .init(outputTokens: 2_000_000))
         #expect(large.config.maxTokens == ModelParameterPreferences.outputTokenRange.upperBound)
-        #expect(chat.contextTokenBudget == 256_000)
-        #expect(coding.contextTokenBudget == 256_000)
+        #expect(chat.contextTokenBudget == 1_000_000 - 8_192 - 256)
+        #expect(coding.contextTokenBudget == 1_000_000 - 16_384 - 256)
+        for parameters in [chat, coding] {
+            #expect(parameters.maxSteps == 200)
+            #expect(parameters.subagentSteps == 100)
+            #expect(parameters.historyWindow == 500)
+        }
+        let largerWindow = ModelParameterPreferences().resolved(mode: .chat,
+            capabilities: .init(contextTokens: 2_000_000, outputTokens: 300_000))
+        #expect(largerWindow.contextTokenBudget == ModelParameterPreferences.contextTokenBudgetRange.upperBound)
         #expect(chat.config.temperatureIsAutomatic == true)
         #expect(chat.config.reasoningEffort == nil)
         let decoded = try JSONDecoder().decode(ResolvedModelParameters.self, from: JSONEncoder().encode(coding))
@@ -162,6 +170,44 @@ struct ModelParameterTests {
         #expect(legacy.modelCapabilities == nil)
         #expect(legacy.temperatureIsAutomatic == nil)
         #expect(legacy.automaticOutputReserve == nil && legacy.reservedOutputTokens == 2048)
+    }
+
+    @Test func automaticReasoningUsesOnlyTheHighestConfirmedLevel() throws {
+        let cases: [(String, String, ModelCapabilities?, ReasoningEffort?)] = [
+            ("https://api.moonshot.cn/v1", "kimi-k3.1-pro", nil, .max),
+            ("https://api.openai.com/v1", "gpt-6.2-astra", .init(reasoningEfforts: ["low", "high", "xhigh"]), .xhigh),
+            ("https://api.deepseek.com/v1", "deepseek-flash", nil, .max),
+            ("https://relay.invalid/v1", "custom", .init(supportsReasoning: true, reasoningEfforts: ["low", "max"]), .max),
+            ("https://relay.invalid/v1", "custom", .init(supportsReasoning: false, reasoningEfforts: ["max"]), nil),
+            ("https://relay.invalid/v1", "kimi-k3.1-pro", nil, nil)
+        ]
+        for (endpoint, model, capabilities, expected) in cases {
+            let provider = LLMProviderConfig(name: "Fixture", endpoint: endpoint, model: model)
+            let resolved = ModelParameterPreferences().resolved(mode: .chat, capabilities: capabilities, provider: provider)
+            #expect(resolved.config.reasoningEffort == expected)
+            let manual = ModelParameterPreferences(reasoningEffort: .standard).resolved(mode: .chat,
+                capabilities: capabilities, provider: provider)
+            if capabilities?.supportsReasoning != false { #expect(manual.config.reasoningEffort == .standard) }
+        }
+    }
+
+    @Test func explicitProviderReasoningDefaultSurvivesMaximumDefaultsAndReset() async throws {
+        let queue = try DatabaseQueue()
+        try DatabaseBootstrap.prepareGlobal(queue)
+        let provider = LLMProviderConfig(name: "Fixture", endpoint: "https://api.moonshot.cn/v1", model: "kimi-k3.1-pro")
+        try await ProviderConfigService(databaseQueue: queue).save(provider, apiKey: nil)
+        let service = ModelParameterService(databaseQueue: queue)
+        try await service.save(.init(maxTokens: 8192, maxSteps: 12, subagentSteps: 4, historyWindow: 10, contextTokenBudget: 64_000),
+            provider: provider, mode: .chat)
+        try await service.setReasoningEffort(.standard, provider: provider, mode: .chat)
+        let manual = try await service.resolve(provider: provider, mode: .chat)
+        #expect(manual.config.reasoningEffort == .standard && manual.config.maxTokens == 8192)
+        #expect(manual.maxSteps == 12 && manual.subagentSteps == 4 && manual.historyWindow == 10)
+        #expect(manual.contextTokenBudget == 64_000)
+        try await service.save(.init(), provider: provider, mode: .chat)
+        let reset = try await service.resolve(provider: provider, mode: .coding)
+        #expect(reset.config.reasoningEffort == .max)
+        #expect(reset.maxSteps == 200 && reset.subagentSteps == 100 && reset.historyWindow == 500)
     }
 
     @Test func contextBudgetReservesOutputAndUnknownCapabilitiesRemainBounded() throws {

@@ -7,7 +7,7 @@ import AgRoomCore
 final class MailImportModel: Identifiable {
     let id = UUID()
     let space: AppSpace
-    private let hub: Hub
+    private let spaceScope: SpaceScope
     var destinationID: UUID? { didSet { if destinationID != oldValue { scheduleMapping() } } }
     var archiveName = L.string("mail.import.archiveDefault") { didSet { if archiveName != oldValue { scheduleMapping() } } }
     private(set) var archives: [MailAccount] = []
@@ -78,9 +78,9 @@ final class MailImportModel: Identifiable {
         case .candidate(let original): inspectCandidate(original)
         case .existing:
             guard let archiveID = destinationID, let candidate = preview.candidates.first(where: { $0.id == id }) else { return }
-            let hub = hub, space = space
+            let spaceScope = spaceScope
             let resolve: @MainActor () async throws -> MailImportResolvedMessage = {
-                guard let mail = hub.makeMailService(for: space) else { throw MailImportError.changed }
+                guard let mail = spaceScope.makeMailService() else { throw MailImportError.changed }
                 return try await mail.importDuplicate(candidate: candidate, archiveID: archiveID)
             }
             openInspection(resolve)
@@ -89,9 +89,9 @@ final class MailImportModel: Identifiable {
 
     func inspectResult(_ id: UUID) {
         guard !busy, let batch else { return }
-        let hub = hub, space = space, batchID = batch.id, archiveID = batch.accountID
+        let spaceScope = spaceScope, batchID = batch.id, archiveID = batch.accountID
         openInspection {
-            guard let mail = hub.makeMailService(for: space) else { throw MailImportError.changed }
+            guard let mail = spaceScope.makeMailService() else { throw MailImportError.changed }
             return try await mail.importResultMessage(batchID: batchID, archiveID: archiveID, itemID: id)
         }
     }
@@ -121,7 +121,7 @@ final class MailImportModel: Identifiable {
         task = Task {
             defer { busy = false; task = nil }
             do {
-                guard let mail = hub.makeMailService(for: space) else { throw MailImportError.changed }
+                guard let mail = spaceScope.makeMailService() else { throw MailImportError.changed }
                 let context = try await mail.importBatchContext(batchID: batch.id, archiveID: batch.accountID)
                 try Task.checkCancellation()
                 guard await onRevealBatch(context) else { throw MailImportError.changed }
@@ -190,7 +190,7 @@ final class MailImportModel: Identifiable {
             trash: L.string("mail.folder.trash"), archive: L.string("mail.folder.archive"))
         defer { if mappingRevision == revision { mappingBusy = false } }
         do {
-            guard let mail = hub.makeMailService(for: space) else { throw MailImportError.changed }
+            guard let mail = spaceScope.makeMailService() else { throw MailImportError.changed }
             let targets: MailImportMappingTargets?
             if let archiveID { targets = try await mail.importMappingTargets(archiveID: archiveID) } else { targets = nil }
             guard !closed, mappingRevision == revision, !Task.isCancelled else { return }
@@ -222,14 +222,18 @@ final class MailImportModel: Identifiable {
         scheduleMapping()
     }
 
-    init(hub: Hub, space: AppSpace, archiveID: UUID? = nil) {
-        self.hub = hub; self.space = space; self.destinationID = archiveID
+    convenience init(hub: Hub, space: AppSpace, archiveID: UUID? = nil) {
+        self.init(spaceScope: hub.scope(for: space), space: space, archiveID: archiveID)
+    }
+
+    init(spaceScope: SpaceScope, space: AppSpace, archiveID: UUID? = nil) {
+        self.spaceScope = spaceScope; self.space = space; self.destinationID = archiveID
     }
 
     func load() async {
         guard !closed else { return }
         do {
-            let values = try await hub.makeMailAccountService(for: space)?.getAll().filter(\.isLocalArchive) ?? []
+            let values = try await spaceScope.makeMailAccountService()?.getAll().filter(\.isLocalArchive) ?? []
             guard !closed else { return }
             archives = values
             if let destinationID, !archives.contains(where: { $0.id == destinationID }) { self.destinationID = nil }
@@ -242,7 +246,7 @@ final class MailImportModel: Identifiable {
         let id = destinationID
         let revision = previewRevision
         do {
-            guard let mail = hub.makeMailService(for: space) else { throw MailSyncError.accountNotFound }
+            guard let mail = spaceScope.makeMailService() else { throw MailSyncError.accountNotFound }
             let revised: MailImportIndexedPreview?
             if let preview { revised = try await mail.importPreview(preview, archiveID: id) } else { revised = nil }
             let history: [MailImportBatch]
@@ -294,7 +298,7 @@ final class MailImportModel: Identifiable {
         task = Task {
             defer { if operation == token { busy = false; task = nil } }
             do {
-                guard let mail = hub.makeMailService(for: space) else { throw MailImportError.changed }
+                guard let mail = spaceScope.makeMailService() else { throw MailImportError.changed }
                 let completed = try await mail.resumeImport(reviewed) { done, _ in
                     await MainActor.run { if self.operation == token { self.progress = done } }
                 }
@@ -350,7 +354,7 @@ final class MailImportModel: Identifiable {
         do {
             let loaded = try await withTaskCancellationHandler { try await reader.value } onCancel: { reader.cancel() }
             guard !closed, operation == token, !Task.isCancelled else { return }
-            guard let mail = hub.makeMailService(for: space) else { throw MailSyncError.accountNotFound }
+            guard let mail = spaceScope.makeMailService() else { throw MailSyncError.accountNotFound }
             let reviewed = try await mail.importPreview(loaded, archiveID: destinationID)
             guard !closed, operation == token, !Task.isCancelled else { return }
             previewRevision = UUID(); preview = reviewed; batch = nil
@@ -376,7 +380,7 @@ final class MailImportModel: Identifiable {
             defer { if operation == token { busy = false; task = nil } }
             do {
                 try Task.checkCancellation()
-                guard let mail = hub.makeMailService(for: space) else { throw MailSyncError.accountNotFound }
+                guard let mail = spaceScope.makeMailService() else { throw MailSyncError.accountNotFound }
                 let completed = try await mail.importMappedMessages(preview, review: mappingReview) { done, _ in
                     await MainActor.run { if self.operation == token { self.progress = done } }
                 }
@@ -402,7 +406,7 @@ final class MailImportModel: Identifiable {
             task = Task {
                 defer { if operation == token { busy = false; task = nil } }
                 do {
-                    guard let mail = hub.makeMailService(for: space) else { throw MailImportError.changed }
+                    guard let mail = spaceScope.makeMailService() else { throw MailImportError.changed }
                     let review = try await mail.previewImportResume(batchID: batch.id, archiveID: batch.accountID, source: preview)
                     guard !closed, operation == token, !Task.isCancelled else { return }
                     resumeReview = review
@@ -442,7 +446,7 @@ final class MailImportModel: Identifiable {
         task = Task {
             defer { busy = false; task = nil }
             do {
-                guard let mail = hub.makeMailService(for: space) else { throw MailSyncError.accountNotFound }
+                guard let mail = spaceScope.makeMailService() else { throw MailSyncError.accountNotFound }
                 let plan = try await mail.previewImportUndo(batchID: batch.id, archiveID: batch.accountID)
                 try Task.checkCancellation()
                 undoPlan = plan
@@ -459,7 +463,7 @@ final class MailImportModel: Identifiable {
         task = Task {
             defer { busy = false; task = nil }
             do {
-                guard let mail = hub.makeMailService(for: space) else { throw MailSyncError.accountNotFound }
+                guard let mail = spaceScope.makeMailService() else { throw MailSyncError.accountNotFound }
                 let receipt = try await mail.undoImport(plan)
                 batch?.undo = receipt
                 await Task { @MainActor in

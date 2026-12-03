@@ -205,10 +205,13 @@ private struct PageSearchModifier: ViewModifier {
 private final class ChatViewModelCache {
     private var models: [AppSpace: ChatViewModel] = [:]
 
-    func model(for space: AppSpace, hub: Hub) -> ChatViewModel {
+    func suspend(_ space: AppSpace) { models[space]?.suspendInactiveSpaceMemory() }
+
+    func model(scope: SpaceScope) -> ChatViewModel {
+        let space = scope.space
         if let cached = models[space] { return cached }
         // 显式传入空间：模型归属不受创建时刻 current 变化影响
-        let model = ChatViewModel(hub: hub, space: space)
+        let model = ChatViewModel(spaceScope: scope)
         models[space] = model
         return model
     }
@@ -223,9 +226,10 @@ private final class NotesModelCache {
     }
     func deactivate(except space: AppSpace) { for (key, model) in models where key != space { model.deactivateSpaceResources() } }
     private var models: [AppSpace: NotesModel] = [:]
-    func model(for space: AppSpace, hub: Hub) -> NotesModel {
+    func model(scope: SpaceScope) -> NotesModel {
+        let space = scope.space
         if let model = models[space] { return model }
-        let model = NotesLifecycle.retained(space: space,hub: hub) ?? NotesModel(hub: hub, space: space)
+        let model = NotesLifecycle.retained(space: space,spaceScope: scope) ?? NotesModel(spaceScope: scope)
         models[space] = model
         return model
     }
@@ -238,9 +242,10 @@ private final class NotesModelCache {
 private final class MailViewModelCache {
     private var models: [AppSpace: MailViewModel] = [:]
 
-    func model(for space: AppSpace, hub: Hub) -> MailViewModel {
+    func model(scope: SpaceScope) -> MailViewModel {
+        let space = scope.space
         if let cached = models[space] { return cached }
-        let model = MailViewModel(hub: hub, space: space)
+        let model = MailViewModel(spaceScope: scope)
         models[space] = model
         return model
     }
@@ -339,9 +344,14 @@ public struct RootView: View {
             }
         }
         .frame(minWidth: 1120, minHeight: 640)
-        .task(id: hub.spaceStore.current) { await hub.prepare(hub.spaceStore.current) }
+        .task(id: hub.spaceStore.current) {
+            let space = hub.spaceStore.current
+            await hub.prepare(space)
+            if !Task.isCancelled { ChatRunRegistry.shared.sweepStagingAfterMount(in: hub.scope(for: space)) }
+        }
         .task { installJobCompletionNotifications() }
         .task { await runAutoBackupIfDue() }
+        .onAppear { BrowserService.observeSpace(hub.spaceStore) }
         .onOpenURL { url in if url.scheme?.lowercased() == MailSourceReference.scheme { openMailReference(url) } }
         .environment(\.openURL, OpenURLAction { url in MailReferenceRoute.open(url) ? .handled : .systemAction })
         .onReceive(NotificationCenter.default.publisher(for: MailReferenceRoute.notification)) { notification in
@@ -357,6 +367,8 @@ public struct RootView: View {
         // 空间切换：取消其余空间邮箱模型的在途任务，作废其迟到回调
         // （视图已按空间重建，但旧异步任务不会自动结束）
         .onChange(of: hub.spaceStore.current) { oldValue, newValue in
+            MarkdownRasterizerPool.shared.trimIdle()
+            BrowserService.observeSpace(hub.spaceStore)
             mailReferenceGeneration = UUID(); mailReferenceError = nil
             sourceRoute = nil
             firstTaskGuidanceError = nil
@@ -365,6 +377,7 @@ public struct RootView: View {
             pendingSearchRoute = nil; pendingSearchCommand = nil
             spaceSearchPresentation = nil; searchArtifactPresentation = nil; searchTaskPresentation = nil
             WorkspaceRegistry.shared.releaseAccess(for: oldValue)
+            chatModelCache.suspend(oldValue)
             mailModelCache.cancelPendingWork(except: newValue)
             notesModelCache.deactivate(except: newValue)
             NativeAppLifecycle.synchronize(space: newValue)
@@ -416,17 +429,17 @@ public struct RootView: View {
                 ReadingTextSizeControl()
             }
             ToolbarItem(placement: .primaryAction) {
-                JobIndicatorView(hub: hub, model: chatModelCache.model(for: hub.spaceStore.current, hub: hub))
+                JobIndicatorView(model: chatModelCache.model(scope: hub.scope(for: hub.spaceStore.current)))
                     .id(hub.spaceStore.current)
             }
         }
-        .task { await pollTeamApprovals() }
+        .task(id: hub.spaceStore.current) { await observeTeamApprovals(space: hub.spaceStore.current) }
         .task(id: "\(hub.spaceStore.current.rawValue):\(embeddingEnabled):\(embeddingModelPath)") {
-            await KnowledgeIndexJobs.monitor(hub: hub)
+            await KnowledgeIndexJobs.monitor(spaceScope: hub.scope(for: hub.spaceStore.current))
         }
-        .task(id: hub.spaceStore.current.rawValue) { await KnowledgeGraphJobs.monitor(hub: hub) }
+        .task(id: hub.spaceStore.current.rawValue) { await KnowledgeGraphJobs.monitor(scope: hub.scope(for: hub.spaceStore.current)) }
         .task(id: hub.spaceStore.current) {
-            let model = mailModelCache.model(for: hub.spaceStore.current, hub: hub)
+            let model = mailModelCache.model(scope: hub.scope(for: hub.spaceStore.current))
             await model.autoSync.monitor()
         }
         // App 层隐藏可见窗口标题，保留窗口身份；此处只在支持列表搜索的页面显示搜索栏。
@@ -453,7 +466,7 @@ public struct RootView: View {
         .task(id: hub.spaceStore.current) { await loadFirstTaskGuidance() }
         .onReceive(NotificationCenter.default.publisher(for: ProductPreferencesService.didChange)) { _ in
             Task { await loadFirstTaskGuidance() }
-            Task { await mailModelCache.model(for: hub.spaceStore.current, hub: hub).autoSync.load() }
+            Task { await mailModelCache.model(scope: hub.scope(for: hub.spaceStore.current)).autoSync.load() }
         }
         .onReceive(NotificationCenter.default.publisher(for: ProductTaskRunStore.didChange)) { _ in
             Task { await loadFirstTaskGuidance() }
@@ -497,19 +510,19 @@ public struct RootView: View {
         }
         .sheet(item: $searchArtifactPresentation) { context in searchArtifactSheet(context) }
         .sheet(item: $searchTaskPresentation) { context in
-            TaskCenterPanel(hub: hub, model: chatModelCache.model(for: context.space, hub: hub), initialJobID: context.jobID).id(context.space)
+            TaskCenterPanel(model: chatModelCache.model(scope: hub.scope(for: context.space)), initialJobID: context.jobID).id(context.space)
         }
         .sheet(isPresented: Binding(
             get: { isFirstTaskPresented },
             set: { if !$0 && !preparingFirstTaskMail { finishFirstTaskPresentation(in: hub.spaceStore.current, skipped: true) } }
         )) {
             let presentedSpace = hub.spaceStore.current
-            OnboardingView(hub: hub, onFinish: { request in
+            OnboardingView(scope: hub.scope(for: hub.spaceStore.current), onFinish: { request in
                 finishFirstTaskPresentation(in: presentedSpace, skipped: request == nil)
                 guard let request else { return }
                 let space = request.space
                 guard space == hub.spaceStore.current else { return }
-                let model = chatModelCache.model(for: space, hub: hub)
+                let model = chatModelCache.model(scope: hub.scope(for: space))
                 selection = .chat
                 Task { await model.startFirstTask(request) }
             }, onConfigureMail: {
@@ -627,7 +640,7 @@ public struct RootView: View {
         sourceRoute = route
         selection = page
         if page == .chat {
-            let model = chatModelCache.model(for: route.space, hub: hub)
+            let model = chatModelCache.model(scope: hub.scope(for: route.space))
             Task {
                 await model.load()
                 guard route.space == hub.spaceStore.current, sourceRoute?.id == route.id, selection == page else { return }
@@ -642,7 +655,7 @@ public struct RootView: View {
                 }
             }
         } else if page == .mail, let id = route.contentID.flatMap(UUID.init(uuidString:)) {
-            let model = mailModelCache.model(for: route.space, hub: hub)
+            let model = mailModelCache.model(scope: hub.scope(for: route.space))
             Task {
                 await model.openSearchSource(id, reference: route.mailReference) {
                     route.space == hub.spaceStore.current && sourceRoute?.id == route.id && selection == page
@@ -672,7 +685,7 @@ public struct RootView: View {
 
     @ViewBuilder private func spaceSearchSheet(_ context: SpaceSearchPresentation) -> some View {
         if let service = hub.makeSpaceSearchService(for: context.space) {
-            let model = chatModelCache.model(for: context.space, hub: hub)
+            let model = chatModelCache.model(scope: hub.scope(for: context.space))
             SpaceSearchView(model: SpaceSearchModel(service: service, includeHidden: model.showHiddenSessions,
                 isCurrent: { hub.spaceStore.current == context.space }), onOpen: { value in
                     guard context.space == hub.spaceStore.current else { return }
@@ -697,7 +710,7 @@ public struct RootView: View {
         case .firstTask: Task { await openFirstTaskGuidance() }
         case .taskCenter: searchTaskPresentation = .init(space: space)
         case .newChat:
-            let model = chatModelCache.model(for: space, hub: hub)
+            let model = chatModelCache.model(scope: hub.scope(for: space))
             applyRoute(.init(space: space, page: "chat", draft: "", workspaceID: model.workspace(forSession: model.activeSessionId)?.id))
         default: applyRoute(.init(space: space, page: action.rawValue))
         }
@@ -715,30 +728,29 @@ public struct RootView: View {
         case .toggleSidebar: toggleSidebar()
         case .noteRecording, .notePaste:
             applyRoute(.init(space: space,page: "notes"))
-            let model = notesModelCache.model(for: space,hub: hub)
+            let model = notesModelCache.model(scope: hub.scope(for: space))
             guard !model.busy else { model.error = L.string("notes.capture.busy"); return }
             Task {
                 await model.loadTranscriptionSettings()
                 guard hub.spaceStore.current == space else { return }
                 if command == .notePaste { model.pasteNote() }
-                else { if model.draft == nil { await model.create() }; model.toggleRecording() }
+                else if model.recording { model.toggleRecording() }
+                else { await model.startMeeting(model.captureMode) }
             }
         case .noteScreenshot:
             applyRoute(.init(space: space, page: "notes"))
-            let model = notesModelCache.model(for: space, hub: hub)
+            let model = notesModelCache.model(scope: hub.scope(for: space))
             guard !model.busy, !model.recording else { model.error = L.string("notes.capture.busy"); return }
             Task {
                 guard hub.spaceStore.current == space else { return }
-                await model.create()
-                guard hub.spaceStore.current == space else { return }
-                model.captureSelection()
+                model.captureSelection(asNewNote: true)
             }
         }
     }
 
     @ViewBuilder private func searchArtifactSheet(_ context: SearchArtifactPresentation) -> some View {
         if let store = hub.makeArtifactStore(for: context.space) {
-            let model = chatModelCache.model(for: context.space, hub: hub)
+            let model = chatModelCache.model(scope: hub.scope(for: context.space))
             ArtifactLibraryView(store: store, includeHidden: model.showHiddenSessions,
                 roots: { model.taskWorkspace(id: $0.workspaceID)?.folderURLs ?? [] }, onOpenSource: { record in
                     Task {
@@ -766,6 +778,7 @@ public struct RootView: View {
     /// 时只让它自己次日重试，不会被另一个空间的成功顺带跳过。失败同时保留在作业中心
     /// 并触发「失败必达」通知。
     private func runAutoBackupIfDue() async {
+        do { try await Task.sleep(for: .seconds(45)) } catch { return }
         let defaults = UserDefaults.standard
         let enabled = defaults.object(forKey: AutoBackupPolicy.enabledKey) as? Bool ?? true
         guard enabled, let destinationDir = AutoBackupPolicy.destinationDirectory() else { return }
@@ -813,25 +826,17 @@ public struct RootView: View {
                 ctx.reportResult(text)
                 ctx.reportResultURL(url)
             }
-            Task {
-                for await receipt in job.completion where receipt.job.state == .succeeded && receipt.historySaved {
-                    UserDefaults.standard.set(Date(), forKey: AutoBackupPolicy.lastRunKey(space: space))
-                }
+            for await receipt in job.completion where receipt.job.state == .succeeded && receipt.historySaved {
+                defaults.set(Date(), forKey: AutoBackupPolicy.lastRunKey(space: space))
+                await Task.detached(priority: .utility) {
+                    guard let files = try? FileManager.default.contentsOfDirectory(at: destinationDir,
+                        includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+                    let archives = files.filter { $0.pathExtension == "zip" && $0.lastPathComponent.hasPrefix("AgRoom-\(space.rawValue)-") }
+                    AutoBackupPolicy.prune(AutoBackupPolicy.filesToPrune(archives))
+                }.value
             }
+            guard !Task.isCancelled else { return }
         }
-
-        // 轮换：每空间保留最近 N 份（按修改时间）
-        if let existing = try? FileManager.default.contentsOfDirectory(
-            at: destinationDir,
-            includingPropertiesForKeys: [.contentModificationDateKey]
-        ) {
-            for space in AppSpace.allCases {
-                let spaceArchives = existing.filter { $0.lastPathComponent.hasPrefix("AgRoom-\(space.rawValue)-") }
-                AutoBackupPolicy.prune(AutoBackupPolicy.filesToPrune(spaceArchives))
-            }
-        }
-
-        HubLogger.shared.info("Auto backup submitted for \(due.count) of \(AppSpace.allCases.count) space(s)")
     }
 
     /// 备份文件名时间戳（与设置页导出同风格）
@@ -915,12 +920,11 @@ public struct RootView: View {
         .background(ApplePalette.sidebarBackground)
     }
 
-    private func pollTeamApprovals() async {
-        while !Task.isCancelled {
-            pendingTeamApprovals = await TeamApprovalCenter.shared
-                .pendingRequests(space: hub.spaceStore.current.rawValue)
-                .count
-            try? await Task.sleep(for: .seconds(2))
+    private func observeTeamApprovals(space: AppSpace) async {
+        pendingTeamApprovals = 0
+        for await count in await TeamApprovalCenter.shared.counts(space: space.rawValue) {
+            guard !Task.isCancelled, hub.spaceStore.current == space else { return }
+            pendingTeamApprovals = count
         }
     }
 
@@ -928,54 +932,56 @@ public struct RootView: View {
 
     @ViewBuilder
     private var detail: some View {
+        let spaceScope = hub.scope(for: hub.spaceStore.current)
         switch selection {
         case .chat:
-            ChatView(hub: hub, viewModel: chatModelCache.model(for: hub.spaceStore.current, hub: hub))
+            ChatView(spaceScope: spaceScope, viewModel: chatModelCache.model(scope: spaceScope))
         case .notes:
-            NotesView(model: notesModelCache.model(for: hub.spaceStore.current, hub: hub))
+            NotesView(model: notesModelCache.model(scope: spaceScope))
                 .id(hub.spaceStore.current)
         case .mail:
-            MailView(hub: hub, viewModel: mailModelCache.model(for: hub.spaceStore.current, hub: hub))
+            MailView(spaceScope: spaceScope, viewModel: mailModelCache.model(scope: spaceScope))
         case .apps:
-            AppsView(hub: hub, sourceID: sourceRoute?.page == "apps" ? sourceRoute?.contentID : nil).id(sourceRoute?.id)
+            AppsView(spaceScope: spaceScope, sourceID: sourceRoute?.page == "apps" ? sourceRoute?.contentID : nil).id(sourceRoute?.id)
         case .agents:
-            AgentsView(hub: hub, sourceID: sourceRoute?.page == "agents" ? sourceRoute?.contentID.flatMap(UUID.init(uuidString:)) : nil).id(sourceRoute?.id)
+            AgentsView(spaceScope: spaceScope, sourceID: sourceRoute?.page == "agents" ? sourceRoute?.contentID.flatMap(UUID.init(uuidString:)) : nil).id(sourceRoute?.id)
         case .team:
-            TeamTasksView(hub: hub, source: sourceRoute?.page == "team" ? sourceRoute : nil)
+            TeamWorkspaceView(spaceScope: spaceScope, source: sourceRoute?.page == "team" ? sourceRoute : nil)
+                .id(hub.spaceStore.current)
         case .scheduled:
-            ScheduledTasksView(hub: hub, source: sourceRoute?.page == "scheduled" ? sourceRoute : nil)
+            ScheduledTasksView(spaceScope: spaceScope, source: sourceRoute?.page == "scheduled" ? sourceRoute : nil)
         case .files:
-            FilesView(hub: hub)
+            FilesView(spaceScope: spaceScope)
         case .knowledge:
-            KnowledgeView(hub: hub, source: sourceRoute?.page == "knowledge" ? sourceRoute : nil)
+            KnowledgeView(scope: spaceScope, source: sourceRoute?.page == "knowledge" ? sourceRoute : nil)
         case .memory:
-            MemoryView(hub: hub, sourceID: sourceRoute?.page == "memory" ? sourceRoute?.contentID.flatMap(UUID.init(uuidString:)) : nil).id(sourceRoute?.id)
+            MemoryView(scope: spaceScope, sourceID: sourceRoute?.page == "memory" ? sourceRoute?.contentID.flatMap(UUID.init(uuidString:)) : nil).id(sourceRoute?.id)
         case .tools:
-            SkillsView(hub: hub, sourceID: sourceRoute?.page == "tools" ? sourceRoute?.contentID : nil).id(sourceRoute?.id)
+            SkillsView(spaceScope: spaceScope, sourceID: sourceRoute?.page == "tools" ? sourceRoute?.contentID : nil).id(sourceRoute?.id)
         case .python:
-            PythonView(hub: hub)
+            PythonView(spaceScope: spaceScope)
                 .id(hub.spaceStore.current)
         case .database:
-            DatabasesView(hub: hub)
+            DatabasesView(spaceScope: spaceScope)
         case .browser:
-            BrowserView(hub: hub)
+            BrowserView(scope: spaceScope)
         case .ocr:
-            OCRView(hub: hub)
+            OCRView(scope: spaceScope)
         case .audio:
-            AudioView(hub: hub)
+            AudioView(spaceScope: spaceScope)
         case .images:
-            ImageViewerView(hub: hub)
+            ImageViewerView(scope: spaceScope)
         case .markdown:
-            MarkdownEditorView(hub: hub)
+            MarkdownEditorView(spaceScope: spaceScope)
         case .usage:
-            UsageView(hub: hub)
+            UsageView(scope: spaceScope)
         case .settings:
             let tab = sourceRoute?.settingsTab
-            SettingsView(hub: hub, notesModel: notesModelCache.model(for: hub.spaceStore.current, hub: hub), initialTab: tab)
+            SettingsView(spaceScope: spaceScope, notesModel: notesModelCache.model(scope: spaceScope), initialTab: tab)
                 .id(tab == nil ? nil : sourceRoute?.id)
                 .id(hub.spaceStore.current)
         case .help:
-            HelpView(hub: hub)
+            HelpView()
         }
     }
 }

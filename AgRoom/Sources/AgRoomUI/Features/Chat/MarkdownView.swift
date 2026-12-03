@@ -7,23 +7,25 @@ struct MarkdownView: View {
     var streaming = false
     var documentID = ""
     var strippingFrontmatter = false
+    var preservesSoftLineBreaks = false
     var sourceContext = MarkdownSourceContext()
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage(ReadingTypography.preferenceKey) private var readingPointSize = ReadingTypography.defaultSize
     @State private var model: MarkdownRenderModel
     @State private var retryRevision = 0
 
-    init(text: String, streaming: Bool = false, documentID: String = "", strippingFrontmatter: Bool = false,
+    init(text: String, streaming: Bool = false, documentID: String = "", strippingFrontmatter: Bool = false, preservesSoftLineBreaks: Bool = false,
          sourceContext: MarkdownSourceContext = MarkdownSourceContext(), model: MarkdownRenderModel = MarkdownRenderModel()) {
         self.text = text
         self.streaming = streaming
         self.documentID = documentID
         self.strippingFrontmatter = strippingFrontmatter
+        self.preservesSoftLineBreaks = preservesSoftLineBreaks
         self.sourceContext = sourceContext
         self._model = State(initialValue: model)
     }
 
-    private var typography: ReadingTypography { ReadingTypography(pointSize: readingPointSize) }
+    private var typography: ReadingTypography { ReadingTypography(pointSize: readingPointSize, preservesSoftLineBreaks: preservesSoftLineBreaks) }
     private var request: MarkdownRenderRequest {
         MarkdownRenderRequest(text: text, streaming: streaming, documentID: documentID, strippingFrontmatter: strippingFrontmatter,
                               context: sourceContext, dark: colorScheme == .dark, retryRevision: retryRevision, typography: typography)

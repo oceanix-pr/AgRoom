@@ -5,17 +5,22 @@ import AgRoomCore
 struct MailSignatureImportView: View {
     let account: MailAccount
     let makeService: @MainActor () -> MailSyncService?
-    let onImport: (String) -> Void
+    let onImport: (MailComposePreset) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var folders: [RemoteMailFolder] = []
     @State private var folderPath = ""
     @State private var sources: [MailSignatureSource] = []
     @State private var sourceID: UInt32?
     @State private var preview: MailSignaturePreview?
-    @State private var selection = ""
+    @State private var selection = NSRange(location: 0, length: 0)
     @State private var busy = false
     @State private var error: String?
     @State private var work: Task<Void, Never>?
+
+    private var selectedText: String {
+        guard let preview, let value = try? MailRichText(text: preview.text, styles: preview.styles).selection(selection) else { return "" }
+        return value.text
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -45,14 +50,14 @@ struct MailSignatureImportView: View {
                 Spacer()
             }
             if let error { Text(error).foregroundStyle(.red).font(.caption) }
-            if selection.utf8.count > 32 * 1024 { Text(L.string("mail.presets.error.capacity")).foregroundStyle(.red).font(.caption) }
+            if selectedText.utf8.count > 32 * 1024 { Text(L.string("mail.presets.error.capacity")).foregroundStyle(.red).font(.caption) }
             HStack {
                 Button(L.string("common.refresh"), action: loadFolders)
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
                 Button(L.string("common.cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(L.string("mail.signature.useSelection")) { onImport(selection) }
-                    .disabled(busy || selection.isEmpty || selection.utf8.count > 32 * 1024).keyboardShortcut(.defaultAction)
+                Button(L.string("mail.signature.useSelection"), action: importSelection)
+                    .disabled(busy || selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedText.utf8.count > 32 * 1024).keyboardShortcut(.defaultAction)
             }
         }.padding(20).frame(width: 620, height: 470)
         .onAppear(perform: loadFolders).onDisappear { work?.cancel() }
@@ -90,13 +95,13 @@ struct MailSignatureImportView: View {
             let value = try await service.signaturePreview(from: source)
             try Task.checkCancellation()
             preview = value
-            if let range = value.suggestedRange { selection = (value.text as NSString).substring(with: range) }
+            if let range = value.suggestedRange { selection = range }
         }
     }
 
     private func read(_ operation: @escaping @MainActor (MailSyncService) async throws -> Void) {
         work?.cancel()
-        preview = nil; selection = ""; error = nil; busy = true
+        preview = nil; selection = NSRange(location: 0, length: 0); error = nil; busy = true
         work = Task {
             defer { if !Task.isCancelled { busy = false } }
             do {
@@ -105,11 +110,26 @@ struct MailSignatureImportView: View {
             } catch { if !Task.isCancelled { self.error = MailErrorText.message(for: error) } }
         }
     }
+
+    private func importSelection() {
+        guard let preview, let source = sources.first(where: { $0.id == sourceID }) else { return }
+        let range = selection
+        work?.cancel(); busy = true; error = nil
+        work = Task {
+            defer { if !Task.isCancelled { busy = false } }
+            do {
+                guard let service = makeService() else { throw MailSignatureImportError.changed }
+                let value = try await service.importSignature(from: source, preview: preview, range: range)
+                try Task.checkCancellation()
+                onImport(value)
+            } catch { if !Task.isCancelled { self.error = MailErrorText.message(for: error) } }
+        }
+    }
 }
 
 private struct SignatureSelectionView: NSViewRepresentable {
     let preview: MailSignaturePreview
-    @Binding var selection: String
+    @Binding var selection: NSRange
 
     func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
     func makeNSView(context: Context) -> NSScrollView {
@@ -117,7 +137,11 @@ private struct SignatureSelectionView: NSViewRepresentable {
         guard let text = scroll.documentView as? NSTextView else { return scroll }
         text.isEditable = false; text.isSelectable = true
         text.font = .systemFont(ofSize: 14); text.textContainerInset = NSSize(width: 8, height: 8)
-        text.string = preview.text
+        let placeholders = preview.attachments.compactMap { part -> MailDraftAttachment? in
+            guard let id = part.contentId?.trimmingCharacters(in: CharacterSet(charactersIn: "<>")) else { return nil }
+            return .init(filename: part.filename, mimeType: part.mimeType, data: Data(), contentID: id)
+        }
+        text.textStorage?.setAttributedString(MailBodyEditor.attributed(.init(text: preview.text, styles: preview.styles), attachments: placeholders))
         if let range = preview.suggestedRange { text.setSelectedRange(range); text.scrollRangeToVisible(range) }
         text.delegate = context.coordinator
         return scroll
@@ -125,11 +149,11 @@ private struct SignatureSelectionView: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {}
 
     final class Coordinator: NSObject, NSTextViewDelegate {
-        @Binding var selection: String
-        init(selection: Binding<String>) { _selection = selection }
+        @Binding var selection: NSRange
+        init(selection: Binding<NSRange>) { _selection = selection }
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let text = notification.object as? NSTextView else { return }
-            selection = (text.string as NSString).substring(with: text.selectedRange()).trimmingCharacters(in: .whitespacesAndNewlines)
+            selection = text.selectedRange()
         }
     }
 }

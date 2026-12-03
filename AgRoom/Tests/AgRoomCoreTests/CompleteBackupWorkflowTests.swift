@@ -118,6 +118,7 @@ struct CompleteBackupWorkflowTests {
         #expect(try String(contentsOfFile: restoredReport, encoding: .utf8) == "finished report")
         #expect(FileManager.default.fileExists(atPath: URL(fileURLWithPath: restoredReport).deletingLastPathComponent().appendingPathComponent("empty").path))
         #expect(try await target.knowledge.get(id: item.id)?.content == item.content)
+        #expect(try await target.knowledge.searchCandidates(tokens: ["archived"], limit: 1).map(\.id) == [item.id])
         let restoredApp = try await target.apps.workspace(for: note)
         #expect(try await restoredApp.record(id: recordID).content == "app content")
         #expect(try await restoredApp.fileData(id: fileID) == Data("app file".utf8))
@@ -133,6 +134,8 @@ struct CompleteBackupWorkflowTests {
         #expect(try await target.memories.search("weekly").isEmpty)
         #expect(try await target.memories.extractionCursor(sessionID: session.id) == nil)
         #expect(try await target.knowledge.get(id: item.id)?.content == originalItem.content)
+        #expect(try await target.knowledge.searchCandidates(tokens: ["destination"], limit: 1).map(\.id) == [item.id])
+        #expect(try await target.knowledge.searchCandidates(tokens: ["archived"], limit: 1).isEmpty)
         #expect(try await target.sessions.fetch(id: session.id) == nil)
         #expect(try await WorkspaceProjectStore(databaseQueue: target.queue, space: .work).project(workspaceID: restoredContext.workspaceID) == nil)
         #expect(!FileManager.default.fileExists(atPath: restoredReport))
@@ -164,6 +167,7 @@ struct CompleteBackupWorkflowTests {
         do { _ = try await target.backup.restore(from: zip); Issue.record("Restore should fail") }
         catch let error as BackupError { guard case .rolledBack = error else { Issue.record("Expected complete rollback: \(error)"); return } }
         #expect(try await target.knowledge.get(id: item.id)?.content == "before")
+        #expect(try await target.knowledge.searchCandidates(tokens: ["before"], limit: 1).map(\.id) == [item.id])
         #expect(try await target.apps.backup(id: note.id, space: .work).fingerprint == original.fingerprint)
         #expect(try await target.sessions.getAll().isEmpty)
         #expect(try await target.backup.restorePoints().isEmpty)

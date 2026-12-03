@@ -3,9 +3,10 @@ import GRDB
 
 /// 记忆服务：绑定单一空间库
 public final class MemoryService: @unchecked Sendable {
-    private let databaseQueue: DatabaseQueue
+    private static let terms = SQLiteTermIndex(tableName: "memory_terms", ownerColumn: "memoryID")
+    private let databaseQueue: any DatabaseWriter
 
-    public init(databaseQueue: DatabaseQueue) {
+    public init(databaseQueue: any DatabaseWriter) {
         self.databaseQueue = databaseQueue
         self.access = .management
     }
@@ -46,7 +47,7 @@ public final class MemoryService: @unchecked Sendable {
     private enum Access: Sendable { case management, run(UUID?) }
     private let access: Access
 
-    private init(queue: DatabaseQueue, access: Access) {
+    private init(queue: any DatabaseWriter, access: Access) {
         self.databaseQueue = queue
         self.access = access
     }
@@ -85,11 +86,6 @@ public final class MemoryService: @unchecked Sendable {
             CREATE INDEX memory_recent ON memories(isEnabled, createdAt DESC, id);
             CREATE INDEX memory_pinned ON memories(workspaceID, createdAt DESC, id) WHERE alwaysInclude = 1 AND category = 'preference';
             CREATE INDEX memory_unindexed ON memories(id) WHERE normalizedContent IS NULL;
-            CREATE TABLE memory_terms (
-                term TEXT NOT NULL, memoryID TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-                PRIMARY KEY(term, memoryID)
-            ) WITHOUT ROWID;
-            CREATE INDEX memory_terms_by_item ON memory_terms(memoryID);
             CREATE TRIGGER memory_text_changed AFTER UPDATE OF content ON memories WHEN OLD.content != NEW.content BEGIN
                 UPDATE memories SET normalizedContent = NULL WHERE id = NEW.id;
             END;
@@ -98,16 +94,20 @@ public final class MemoryService: @unchecked Sendable {
                 DELETE FROM memory_extraction_progress WHERE sessionID = OLD.id;
             END;
             """)
+        try terms.create(in: db, referencing: "memories")
         try rebuildPendingIndex(db)
     }
 
     /// Keep legacy and out-of-band writes searchable. Normal service writes index in the same transaction.
     private static func rebuildPendingIndex(_ db: Database) throws {
-        while true {
-            let batch = try Row.fetchAll(db, sql: "SELECT id, content FROM memories WHERE normalizedContent IS NULL LIMIT 128")
-            if batch.isEmpty { return }
-            for row in batch { try index(db, id: row["id"], content: row["content"]) }
+        try terms.rebuild(in: db, pending: "SELECT id, content FROM memories WHERE normalizedContent IS NULL") { row in
+            try index(db, id: row["id"], content: row["content"])
         }
+    }
+
+    static func rebuildMultilingualTerms(_ db: Database) throws {
+        try db.execute(sql: "UPDATE memories SET normalizedContent=NULL")
+        try rebuildPendingIndex(db)
     }
 
     private static func normalized(_ value: String) -> String {
@@ -115,12 +115,8 @@ public final class MemoryService: @unchecked Sendable {
     }
 
     private static func index(_ db: Database, id: String, content: String) throws {
-        try db.execute(sql: "DELETE FROM memory_terms WHERE memoryID = ?", arguments: [id])
         let key = normalized(content)
-        let insert = try db.cachedStatement(sql: "INSERT INTO memory_terms(term, memoryID) VALUES (?, ?)")
-        for term in KnowledgeRanker.tokenize(key) {
-            try insert.execute(arguments: [term, id])
-        }
+        try terms.synchronize(owner: id, text: key, in: db)
         try db.execute(sql: "UPDATE memories SET normalizedContent = ? WHERE id = ?", arguments: [key, id])
     }
 
@@ -240,12 +236,8 @@ public final class MemoryService: @unchecked Sendable {
             var arguments = StatementArguments(words)
             var sql: String
             if !words.isEmpty {
-                let slots = Array(repeating: "?", count: words.count).joined(separator: ",")
                 sql = """
-                    WITH hits AS (
-                        SELECT memoryID, SUM(MIN(12, length(term))) AS score FROM memory_terms
-                        WHERE term IN (\(slots)) GROUP BY memoryID
-                    ), candidates AS (
+                    WITH hits AS (\(Self.terms.hits(termCount: words.count))), candidates AS (
                         SELECT m.*, h.score FROM hits h JOIN memories m ON m.id = h.memoryID
                     """
                 if includePinned {

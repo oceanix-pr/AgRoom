@@ -62,7 +62,7 @@ struct MemoryScopePicker: View {
 
 /// 管理当前空间的长期记忆，可按类别筛选、逐条启用或停用。
 public struct MemoryView: View {
-    let hub: Hub
+    private let spaceScope: SpaceScope
     private let space: AppSpace
     private let sourceID: UUID?
     /// 工具栏搜索使用与聊天相同的本地记忆索引。
@@ -85,8 +85,12 @@ public struct MemoryView: View {
     @State private var showErrorAlert = false
 
     public init(hub: Hub, sourceID: UUID? = nil) {
-        self.space = hub.spaceStore.current; self.sourceID = sourceID
-        self.hub = hub
+        self.init(scope: hub.scope(for: hub.spaceStore.current), sourceID: sourceID)
+    }
+
+    public init(scope spaceScope: SpaceScope, sourceID: UUID? = nil) {
+        self.space = spaceScope.space; self.sourceID = sourceID
+        self.spaceScope = spaceScope
     }
 
     public var body: some View {
@@ -220,8 +224,8 @@ public struct MemoryView: View {
         .task(id: sourceID) {
             workspaces = WorkspaceRegistry.shared.workspaces(for: space)
             guard let sourceID else { return }
-            let target = try? await hub.makeMemoryService(for: space)?.fetch(id: sourceID)
-            guard !Task.isCancelled, hub.spaceStore.current == space else { return }
+            let target = try? await spaceScope.makeMemoryService()?.fetch(id: sourceID)
+            guard !Task.isCancelled, spaceScope.isCurrent else { return }
             if let target { categoryFilter = nil; editingMemory = target }
             else { errorMessage = L.errorDescription(SpaceSearchError.missing); showErrorAlert = true }
         }
@@ -235,13 +239,13 @@ public struct MemoryView: View {
         .task(id: newCategory == .auto ? providerVersion : nil) {
             classificationProvider = nil
             guard newCategory == .auto else { return }
-            let provider = try? await hub.makeActiveProvider(for: space, source: "memory-classification")
-            guard !Task.isCancelled, newCategory == .auto, hub.spaceStore.current == space else { return }
+            let provider = try? await spaceScope.makeActiveProvider(source: "memory-classification")
+            guard !Task.isCancelled, newCategory == .auto, spaceScope.isCurrent else { return }
             classificationProvider = provider
         }
         .sheet(item: $editingMemory) { memory in
-            if let service = hub.makeMemoryService(for: space) {
-                MemoryEditorSheet(memory: memory, service: service, sessionService: hub.makeSessionService(for: space), workspaces: workspaces) { Task { await load() } }
+            if let service = spaceScope.makeMemoryService() {
+                MemoryEditorSheet(memory: memory, service: service, sessionService: spaceScope.makeSessionService(), workspaces: workspaces) { Task { await load() } }
             }
         }
         .confirmationDialog(
@@ -268,7 +272,7 @@ public struct MemoryView: View {
     }
 
     private func load() async {
-        guard let service = hub.makeMemoryService(for: space) else {
+        guard let service = spaceScope.makeMemoryService() else {
             errorMessage = L.string("error.actionable.memory_load")
             showErrorAlert = true
             return
@@ -277,10 +281,10 @@ public struct MemoryView: View {
             let query = searchText
             let loaded = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? try await service.getAll() : try await service.search(query, limit: Int.max, includeDisabled: true)
-            guard !Task.isCancelled, hub.spaceStore.current == space, query == searchText else { return }
+            guard !Task.isCancelled, spaceScope.isCurrent, query == searchText else { return }
             memories = loaded
         } catch {
-            if !Task.isCancelled, hub.spaceStore.current == space {
+            if !Task.isCancelled, spaceScope.isCurrent {
                 errorMessage = L.actionableError(error, fallbackKey: "error.actionable.memory_load")
                 showErrorAlert = true
             }
@@ -298,13 +302,13 @@ public struct MemoryView: View {
         Task {
             defer { isAddingMemory = false }
             do {
-                guard let service = hub.makeMemoryService(for: space) else {
+                guard let service = spaceScope.makeMemoryService() else {
                     errorMessage = L.string("error.actionable.memory_change")
                     showErrorAlert = true
                     return
                 }
                 guard let category = await choice.category(for: content, recipient: recipient) else { return }
-                guard !Task.isCancelled, hub.spaceStore.current == space else { return }
+                guard !Task.isCancelled, spaceScope.isCurrent else { return }
                 var item = MemoryItem(content: content, category: category)
                 item.workspaceID = scope
                 try await service.save(item)
@@ -313,7 +317,7 @@ public struct MemoryView: View {
                 }
                 await load()
             } catch {
-                if hub.spaceStore.current == space {
+                if spaceScope.isCurrent {
                     errorMessage = L.actionableError(error, fallbackKey: "error.actionable.memory_change")
                     showErrorAlert = true
                 }
@@ -322,8 +326,8 @@ public struct MemoryView: View {
     }
 
     private func toggleEnabled(_ memory: MemoryItem) {
-        guard hub.spaceStore.current == space else { return }
-        guard let service = hub.makeMemoryService(for: space) else {
+        guard spaceScope.isCurrent else { return }
+        guard let service = spaceScope.makeMemoryService() else {
             errorMessage = L.string("error.actionable.memory_change")
             showErrorAlert = true
             return
@@ -335,7 +339,7 @@ public struct MemoryView: View {
                 try await service.setEnabled(id: memory.id, enabled: !memory.isEnabled)
                 await load()
             } catch {
-                if hub.spaceStore.current == space {
+                if spaceScope.isCurrent {
                     errorMessage = L.actionableError(error, fallbackKey: "error.actionable.memory_change")
                     showErrorAlert = true
                 }
@@ -344,7 +348,7 @@ public struct MemoryView: View {
     }
 
     private func delete(_ memory: MemoryItem) {
-        let service = hub.makeMemoryService(for: space)
+        let service = spaceScope.makeMemoryService()
         Task {
             do {
                 guard let service else {
@@ -355,7 +359,7 @@ public struct MemoryView: View {
                 try await service.delete(id: memory.id)
                 await load()
             } catch {
-                if hub.spaceStore.current == space {
+                if spaceScope.isCurrent {
                     errorMessage = L.actionableError(error, fallbackKey: "error.actionable.memory_change")
                     showErrorAlert = true
                 }

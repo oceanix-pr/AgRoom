@@ -1,4 +1,6 @@
 import AppKit
+import AVFoundation
+import MeetingDetailKit
 import SwiftUI
 import Foundation
 import Testing
@@ -7,8 +9,284 @@ import Synchronization
 @testable import AgRoomCore
 @testable import AgRoomUI
 
+private final class EntryFixtureBundle {}
+
 @MainActor
 struct NotesPresentationTests {
+    /// Coordinates are in points in the same 1480 × 900 host as the comparison images.
+    private func click(_ window: NSWindow, x: CGFloat, fromTop: CGFloat) throws {
+        let view = try #require(window.contentView)
+        view.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        let location = view.convert(NSPoint(x: x, y: view.isFlipped ? fromTop : view.bounds.height - fromTop), to: nil)
+        try window.sendTestClick(at: location)
+    }
+
+    @Test func captureAndExplicitBodyEditing() async throws {
+        let queue = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(queue)
+        let model = NotesModel(hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue)), space: .work)
+        let store = try #require(model.store)
+        model.captureDraft = QuickNoteCapture(text: " \n ")
+        #expect(!(await model.create(try #require(model.captureDraft))))
+        #expect(try await store.list().isEmpty)
+        let text = "\n  \n" + String(repeating: "春", count: 32) + "\n第二行"
+        #expect(await model.create(.init(text: text)))
+        let original = try #require(model.draft)
+        #expect(original.title == String(repeating: "春", count: 30) + "…")
+        #expect(original.text == text && model.bodyEdit == nil)
+        model.beginBodyEdit()
+        model.bodyEdit?.text = "取消的草稿"
+        _ = await model.save() // navigation / lifecycle autosave must never see this edit
+        model.bodyEdit = nil
+        #expect(try await store.get(id: original.id) == original)
+        model.beginBodyEdit()
+        model.bodyEdit?.text = "保存的正文"
+        #expect(await model.saveCurrentEdits())
+        let saved = try #require(try await store.get(id: original.id))
+        #expect(saved.text == "保存的正文" && saved.title == original.title && model.bodyEdit == nil)
+        var imageOnly = QuickNoteCapture()
+        let tiff = try #require(NSImage(systemSymbolName: "photo", accessibilityDescription: nil)?.tiffRepresentation)
+        #expect(imageOnly.setImage(tiff, name: "image.tiff") && imageOnly.canCreate)
+        #expect(await model.create(imageOnly))
+        let image = try #require(model.draft)
+        #expect(image.id != original.id && image.text.isEmpty && model.media.map(\.name) == ["image.tiff"])
+    }
+
+    @Test func textSummaryPreviewUsesThisSpaceWithoutOpeningASpeechProvider() async throws {
+        let queue = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(queue)
+        let hub = Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue))
+        let model = NotesModel(hub: hub, space: .work)
+        #expect(await model.create(.init(text: "整理会议议程")))
+        model.cloudTranscription = true
+        model.summarize()
+        let deadline = ContinuousClock.now + .seconds(4)
+        while model.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let plan = try #require(model.pendingWorkflow)
+        #expect(plan.steps == [.summary] && model.error == nil)
+        let store = try #require(model.store)
+        let job = try await store.enqueueWorkflow(note: plan.note, mediaID: nil, settings: .init(), summaryPrompt: "", steps: [.summary])
+        let other = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(other)
+        let unrelated = NoteStore(databaseQueue: other)
+        await #expect(throws: NoteStoreError.missing) {
+            try await NoteWorkflowExecution.execute(hub: hub, space: .work, job: job, store: unrelated)
+        }
+    }
+
+    @Test func newButtonCapturesBeforePublishingAndOpensReader() async throws {
+        let queue = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(queue)
+        let model = NotesModel(hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue)), space: .work)
+        let store = try #require(model.store)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1480, height: 900), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = NSHostingView(rootView: NotesView(model: model))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(200))
+        let host = try #require(window.contentView)
+        func buttons(in view: NSView) -> [NSButton] { (view as? NSButton).map { [$0] } ?? view.subviews.flatMap { buttons(in: $0) } }
+        let actions = buttons(in: host).filter { button in
+            let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: host)
+            let top = host.isFlipped ? center.y : host.bounds.height - center.y
+            return (0..<50).contains(top) && center.x < 320 && !(button is NSPopUpButton)
+        }
+        let new = try #require(actions.first)
+        let center = new.convert(NSPoint(x: new.bounds.midX, y: new.bounds.midY), to: nil)
+        try window.sendTestClick(at: center)
+        let deadline = ContinuousClock.now + .seconds(4)
+        while window.attachedSheet == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let sheet = try #require(window.attachedSheet)
+        try await Task.sleep(for: .milliseconds(200))
+        let content = try #require(sheet.contentView)
+        let target = ProcessInfo.processInfo.environment["AGROOM_ENTRY_SNAPSHOT_DIR"]
+        if let target { try capture(content, name: "capture-empty", directory: target) }
+        let confirm = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber, context: nil,
+            characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        _ = sheet.performKeyEquivalent(with: confirm)
+        #expect(window.attachedSheet === sheet && model.draft == nil)
+        #expect(try await store.list().isEmpty)
+        func editor(in view: NSView) -> NSTextView? {
+            if let text = view as? NSTextView, text.isEditable { return text }
+            for child in view.subviews { if let found = editor(in: child) { return found } }
+            return nil
+        }
+        let input = try #require(sheet.contentView.flatMap { editor(in: $0) })
+        input.insertText("采集第一行\n第二行文字", replacementRange: NSRange(location: 0, length: 0))
+        try await Task.sleep(for: .milliseconds(150))
+        if let target { try capture(content, name: "capture-ready", directory: target) }
+        try click(sheet, x: content.bounds.width - 48, fromTop: content.bounds.height - 30)
+        let finish = ContinuousClock.now + .seconds(4)
+        while model.draft == nil, ContinuousClock.now < finish { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(model.draft?.title == "采集第一行" && model.bodyEdit == nil)
+        #expect(try await store.list().map(\.text) == ["采集第一行\n第二行文字"])
+    }
+
+    /// The same six-second source and window are used for both sides of the UI comparison.
+    private func recordingFixture(in directory: URL) throws -> URL {
+        let url = directory.appendingPathComponent("晨光计划.wav")
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 96_000))
+        buffer.frameLength = buffer.frameCapacity
+        let samples = try #require(buffer.floatChannelData?[0])
+        for i in 0..<Int(buffer.frameLength) {
+            let time = Double(i) / format.sampleRate
+            samples[i] = Float(sin(2 * .pi * 220 * time) * (0.25 + 0.2 * cos(5 * time)))
+        }
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        try file.write(from: buffer)
+        return url
+    }
+
+    @Test func selectingRecordingPreparesPausedTimelineAndTimestampPlaysSameSource() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(queue)
+        let model = NotesModel(hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue)), space: .work)
+        defer { model.stopPlayback() }
+        let store = try #require(model.store)
+        var note = try await store.importRecording(from: recordingFixture(in: root))
+        note.segments = [.init(timestamp: 2, endTimestamp: 4, text: "回听这一段")]
+        note = try await store.save(note)
+        await model.select(note)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1480, height: 900), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = NSHostingView(rootView: NotesView(model: model))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        let deadline = ContinuousClock.now + .seconds(8)
+        while model.waveform.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let player = try #require(model.player)
+        player.isMuted = true
+        #expect(model.waveform.contains { $0 > 0 } && abs(model.playbackDuration - 6) < 0.01)
+        #expect(player.rate == 0 && model.playbackTime == 0)
+        window.contentView?.layoutSubtreeIfNeeded()
+        try click(window, x: 547, fromTop: 240)
+        let seekDeadline = ContinuousClock.now + .seconds(5)
+        while (player.currentTime().seconds < 2 || player.rate == 0) && ContinuousClock.now < seekDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.player === player && (2..<4).contains(player.currentTime().seconds) && player.rate > 0)
+        #expect(player.currentItem?.forwardPlaybackEndTime.seconds == 4)
+        #expect(MeetingSection.availableTabs(professional: false, hasVideoAttachment: true) == [.transcript, .summary])
+        #expect(MeetingSection.availableTabs(professional: true, hasVideoAttachment: false) == [.transcript, .summary])
+        #expect(MeetingSection.availableTabs(professional: true, hasVideoAttachment: true) == [.transcript, .visual, .summary])
+    }
+
+    @Test func listKindsPreviewsDurationsAndRetainedVisuals() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(queue)
+        let model = NotesModel(hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue)), space: .work)
+        defer { model.stopPlayback() }
+        let store = try #require(model.store)
+        let text = try await store.createQuickNote(text: "未命名笔记\n周五核对欢迎页", image: nil, imageName: "", imageTitle: "")
+        let tiff = try #require(NSImage(systemSymbolName: "photo", accessibilityDescription: nil)?.tiffRepresentation)
+        let photo = try await store.createQuickNote(text: "", image: tiff, imageName: "白板.tiff", imageTitle: "未命名笔记")
+        let audio = try await store.save(WorkNote(title: "晨光计划 · 产品周会", entryType: .audio))
+        try await store.addMedia(noteID: audio.id, name: "晨光计划.wav", data: Data(contentsOf: recordingFixture(in: root)))
+        #if SWIFT_PACKAGE
+        let bundle = Bundle.module
+        #else
+        let bundle = Bundle(for: EntryFixtureBundle.self)
+        #endif
+        let fixture = try #require(bundle.url(forResource: "EntryVideo", withExtension: "mp4", subdirectory: "Fixtures"))
+        let video = try await store.importRecording(from: fixture)
+        await model.reload()
+        await model.loadListDurations()
+        func row(_ item: WorkNote, number: Int? = nil) -> NoteRowPresentation {
+            let files = model.attachments(for: item)
+            return .init(note: item, files: files, recording: model.primaryMedia(files), number: number)
+        }
+        #expect(row(text, number: 1).disambiguator != row(photo, number: 2).disambiguator)
+        #expect(row(text).icon == "note.text" && row(text).preview == "周五核对欢迎页")
+        #expect(row(photo).icon == "photo" && row(photo).preview == "白板.tiff")
+        #expect(row(audio).icon == "waveform" && row(audio).duration == Duration.seconds(6).formatted(.time(pattern: .minuteSecond)))
+        #expect(row(video).icon == "film" && row(video).duration == Duration.seconds(2).formatted(.time(pattern: .minuteSecond)))
+        #expect(Set([row(text).typeKey, row(photo).typeKey, row(audio).typeKey, row(video).typeKey]).count == 4)
+        #expect(try await store.media(noteID: audio.id).first?.duration == 6)
+        await model.select(video)
+        #expect(model.hasVideoAttachment && !model.professionalMode)
+        await model.select(audio)
+        #expect(!model.hasVideoAttachment)
+        model.draft?.visualNotes = "历史保留的关键画面"
+        #expect(model.hasVideoAttachment)
+        if let path = ProcessInfo.processInfo.environment["AGROOM_ENTRY_SNAPSHOT_DIR"] {
+            let previous = LanguageManager.shared.currentLanguage
+            defer { LanguageManager.shared.currentLanguage = previous }
+            LanguageManager.shared.currentLanguage = .simplifiedChinese
+            await model.select(text)
+            try await snapshot(model: model, tab: "notes.text", name: "list", directory: path)
+        }
+    }
+
+    @Test func entryDetailComparison() async throws {
+        guard let path = ProcessInfo.processInfo.environment["AGROOM_ENTRY_SNAPSHOT_DIR"] else { return }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(queue)
+        let model = NotesModel(hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue), captureDirectoryRoot: root), space: .work)
+        let store = try #require(model.store)
+        let stamp = Date(timeIntervalSince1970: 1_794_623_400)
+        var written = WorkNote(title: "晨光计划 · 预览安排")
+        written.createdAt = stamp
+        written.text = written.title + "\n周五前完成首次使用流程，下周一收集反馈。"
+        let note = try await store.save(written)
+        var meeting = try await store.importRecording(from: recordingFixture(in: root))
+        meeting.createdAt = stamp.addingTimeInterval(300)
+        meeting.title = "晨光计划 · 产品周会"
+        meeting.segments = [.init(timestamp: 0, endTimestamp: 2, speaker: "周宁 · 产品", text: "今天讨论晨光计划的预览范围。"),
+                            .init(timestamp: 2, endTimestamp: 6, speaker: "林悦 · 设计", text: "首版欢迎页已经完成，下周一收集反馈。")]
+        meeting.transcript = meeting.segments.map(\.text).joined(separator: "\n")
+        meeting.summaries = [.init(text: "首版欢迎页已完成。团队将在下周一收集预览反馈。")]
+        meeting.summaries[0].date = stamp
+        meeting.todos = [.init(title: "下周一收集预览反馈")]
+        let recording = try await store.save(meeting)
+        let previous = LanguageManager.shared.currentLanguage
+        defer { LanguageManager.shared.currentLanguage = previous }
+        LanguageManager.shared.currentLanguage = .simplifiedChinese
+        for (name, item, tab) in [("note", note, "notes.text"), ("recording", recording, "notes.transcript"),
+                                 ("summary", recording, "notes.summary")] {
+            await model.select(item)
+            try await snapshot(model: model, tab: tab, name: name, directory: path)
+        }
+    }
+
+    private func snapshot(model: NotesModel, tab: String, name: String, directory: String) async throws {
+        let view = NotesView(model: model, initialTab: tab).background(Color(nsColor: .windowBackgroundColor))
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1480, height: 900), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = host
+        defer { window.close() }
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(700))
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        try capture(host, name: name, directory: directory)
+    }
+
+    private func capture(_ view: NSView, name: String, directory: String) throws {
+        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        // A native sheet draws its material in the window behind the content view.
+        if let graphics = NSGraphicsContext(bitmapImageRep: bitmap) {
+            let context = graphics.cgContext
+            context.setBlendMode(.destinationOver)
+            context.setFillColor(NSColor.windowBackgroundColor.cgColor)
+            context.fill(CGRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
+        }
+        let png = try #require(bitmap.representation(using: .png, properties: [:]))
+        try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))
+    }
+
     private func pauseReads(on queue: DatabaseQueue) async -> DispatchSemaphore {
         let release = DispatchSemaphore(value: 0)
         await withCheckedContinuation { entered in
@@ -131,7 +409,7 @@ struct NotesPresentationTests {
     @Test func quittingStalledOperationHasDeadlineAndReleasesModelAfterCompletion() async throws {
         let queue = try DatabaseQueue(); try DatabaseBootstrap.prepareSpace(queue)
         var model: NotesModel? = NotesModel(hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue)), space: .work)
-        let hub = try #require(model?.hub)
+        let scope = try #require(model?.spaceScope)
         weak var weakModel = model
         var resume: CheckedContinuation<Void, Never>?
         model?.run { await withCheckedContinuation { resume = $0 } }
@@ -141,10 +419,10 @@ struct NotesPresentationTests {
         #expect(await model?.prepareForTermination(timeout: .milliseconds(40)) == false)
         #expect(model?.busy == true)
         model = nil
-        #expect(NotesLifecycle.retained(space: .work, hub: hub) === weakModel)
+        #expect(NotesLifecycle.retained(space: .work, spaceScope: scope) === weakModel)
         signal.resume()
         while weakModel != nil && .now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        #expect(weakModel == nil && NotesLifecycle.retained(space: .work, hub: hub) == nil)
+        #expect(weakModel == nil && NotesLifecycle.retained(space: .work, spaceScope: scope) == nil)
     }
 
     @Test func deniedOperationAndCancellationReleaseBusyStateWithoutChangingDraft() async throws {
@@ -345,6 +623,7 @@ struct NotesPresentationTests {
         var note = WorkNote(title: "Synthetic meeting / 合成会议")
         note.text = "Decisions, actions and open questions."
         note.transcript = "Synthetic transcript"
+        note.segments = [.init(timestamp: 0, endTimestamp: 1, speaker: "A", text: note.transcript)]
         note.summaries = [NoteSummary(text: "## Decisions\n\n- Review next week")]
         var todo = NoteTodo(title: "Review synthetic draft"); todo.dueDate = Date(timeIntervalSince1970: 1_800_000_000)
         note.todos = [todo]
@@ -354,11 +633,14 @@ struct NotesPresentationTests {
         let snapshotDirectory = ProcessInfo.processInfo.environment["AGROOM_NOTES_SNAPSHOT_DIR"]
         for language in [AppLanguage.simplifiedChinese, .traditionalChinese, .english] {
             LanguageManager.shared.currentLanguage = language
-            for tab in ["notes.text", "notes.summary", "notes.todos", "tools", "models", "archive", "workflow", "speech", "import"] + NotesSettingsView.Page.allCases.map({ "settings-" + $0.rawValue }) {
+            for tab in ["empty", "notes.text", "notes.transcript", "notes.summary", "notes.todos", "tools", "models", "archive", "workflow", "speech", "import"] + NotesSettingsView.Page.allCases.map({ "settings-" + $0.rawValue }) {
                 let model = NotesModel(hub: hub, space: .work)
                 model.draft = saved; model.notes = [saved]
                 let view: AnyView
                 switch tab {
+                case "empty":
+                    model.draft = nil
+                    view = AnyView(NotesView(model: model))
                 case let value where value.hasPrefix("settings-"):
                     view = AnyView(NotesSettingsView(model: model, page: NotesSettingsView.Page(rawValue: String(value.dropFirst(9))) ?? .transcription))
                 case "tools": view = AnyView(NotesToolsView(model: model))

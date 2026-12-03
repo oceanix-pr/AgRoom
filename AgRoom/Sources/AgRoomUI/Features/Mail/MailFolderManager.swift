@@ -44,7 +44,7 @@ final class MailFolderManagerModel: Identifiable {
     let id = UUID()
     let accountID: UUID
     let space: AppSpace
-    private let hub: Hub
+    private let spaceScope: SpaceScope
     private let externalBusy: @MainActor () -> Bool
     private let onChanged: @MainActor () async -> Void
     private let initialAction: MailFolderManagerAction
@@ -73,11 +73,27 @@ final class MailFolderManagerModel: Identifiable {
     var query = "" { didSet { if let selectedID, !filteredFolders.contains(where: { $0.id == selectedID }) { self.selectedID = nil } } }
     var resetAcknowledged = false
 
-    init(hub: Hub, space: AppSpace, accountID: UUID, folderID: UUID? = nil, initialAction: MailFolderManagerAction = .manage,
+    convenience init(hub: Hub,
+         space: AppSpace,
+         accountID: UUID,
+         folderID: UUID? = nil,
+         initialAction: MailFolderManagerAction = .manage,
+         externalBusy: @escaping @MainActor () -> Bool = { false },
+         onChanged: @escaping @MainActor () async -> Void = {}) {
+        self.init(spaceScope: hub.scope(for: space),
+                  space: space,
+                  accountID: accountID,
+                  folderID: folderID,
+                  initialAction: initialAction,
+                  externalBusy: externalBusy,
+                  onChanged: onChanged)
+    }
+
+    init(spaceScope: SpaceScope, space: AppSpace, accountID: UUID, folderID: UUID? = nil, initialAction: MailFolderManagerAction = .manage,
          externalBusy: @escaping @MainActor () -> Bool = { false }, onChanged: @escaping @MainActor () async -> Void = {}) {
-        self.hub = hub; self.space = space; self.accountID = accountID; selectedID = folderID; self.initialAction = initialAction
+        self.spaceScope = spaceScope; self.space = space; self.accountID = accountID; selectedID = folderID; self.initialAction = initialAction
         self.externalBusy = externalBusy; self.onChanged = onChanged
-        makeOperations = { hub.makeMailSyncService(for: space)?.folderOperations() }
+        makeOperations = { spaceScope.makeMailSyncService()?.folderOperations() }
     }
 
     var accountTitle: String { account.map { $0.displayName.isEmpty ? ($0.emailAddress.isEmpty ? $0.username : $0.emailAddress) : $0.displayName } ?? "" }
@@ -112,7 +128,7 @@ final class MailFolderManagerModel: Identifiable {
         let ticket = UUID(); loadTicket = ticket; isLoading = true
         defer { if loadTicket == ticket { isLoading = false } }
         do {
-            guard let accounts = hub.makeMailAccountService(for: space), let mail = hub.makeMailService(for: space),
+            guard let accounts = spaceScope.makeMailAccountService(), let mail = spaceScope.makeMailService(),
                   let loadedAccount = try await accounts.account(id: accountID) else { throw MailFolderMutationError.unavailable }
             let loadedFolders = try await mail.folders(accountId: accountID), prefs = try await mail.folderPreferences()
             guard isActive, loadTicket == ticket, !Task.isCancelled else { return }
@@ -204,7 +220,7 @@ final class MailFolderManagerModel: Identifiable {
         let targets = folders.filter { paths.contains($0.path) && !$0.isContainer }
         guard !targets.isEmpty else { return }
         run(editorID: editor?.id, activity: "mail.folder.edit.refreshing", changesData: true) { _, progress in
-            guard let service = self.hub.makeMailSyncService(for: self.space) else { throw MailFolderMutationError.unavailable }
+            guard let service = self.spaceScope.makeMailSyncService() else { throw MailFolderMutationError.unavailable }
             for (index, folder) in targets.enumerated() {
                 try Task.checkCancellation()
                 _ = try await service.syncFolder(accountId: self.accountID, folderId: folder.id)
@@ -215,13 +231,13 @@ final class MailFolderManagerModel: Identifiable {
     }
     func setHidden(_ hidden: Bool, folderID: UUID) {
         run(activity: "mail.folder.edit.saving", changesData: true) { _, _ in
-            guard let mail = self.hub.makeMailService(for: self.space) else { throw MailFolderMutationError.unavailable }
+            guard let mail = self.spaceScope.makeMailService() else { throw MailFolderMutationError.unavailable }
             try await mail.setFolderHidden(hidden, folderID: folderID); return .reloaded
         }
     }
     func setFavorite(_ favorite: Bool, folderID: UUID) {
         run(activity: "mail.folder.edit.saving", changesData: true) { _, _ in
-            guard let mail = self.hub.makeMailService(for: self.space) else { throw MailFolderMutationError.unavailable }
+            guard let mail = self.spaceScope.makeMailService() else { throw MailFolderMutationError.unavailable }
             try await mail.setFolderFavorite(favorite, folderID: folderID); return .reloaded
         }
     }

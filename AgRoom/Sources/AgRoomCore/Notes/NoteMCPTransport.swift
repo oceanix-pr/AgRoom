@@ -6,14 +6,15 @@ import NIOHTTP1
 
 /// NIO 解析 HTTP；没有自制 HTTP/JSON-RPC 解析器。监听地址固定为 IPv4 回环。
 actor NoteMCPLoopbackListener {
-    private var group: MultiThreadedEventLoopGroup?
+    private var generation: UUID?
     private var channel: (any Channel)?
 
     func start(port: Int, handler: @escaping @Sendable (NoteMCPHTTPRequest) async -> NoteMCPHTTPReply) async throws -> Int {
-        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-        self.group = group
+        guard generation == nil else { throw ListenerError.alreadyStarted }
+        let token = UUID()
+        generation = token
         do {
-            let channel = try await ServerBootstrap(group: group)
+            let channel = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
                 .serverChannelOption(ChannelOptions.backlog, value: 16)
                 .childChannelInitializer { channel in
                     channel.pipeline.configureHTTPServerPipeline(withPipeliningAssistance: false).flatMap {
@@ -22,23 +23,28 @@ actor NoteMCPLoopbackListener {
                         }
                     }
                 }.bind(host: "127.0.0.1", port: port).get()
+            guard generation == token, !Task.isCancelled else {
+                try await channel.close()
+                throw CancellationError()
+            }
             self.channel = channel
             return channel.localAddress?.port ?? port
         } catch {
-            try await group.shutdownGracefully()
-            self.group = nil
+            if generation == token { generation = nil }
             throw error
         }
     }
 
     func stop() async throws {
-        let channel = channel
-        let group = group
-        self.channel = nil
-        self.group = nil
-        try await channel?.close()
-        try await group?.shutdownGracefully()
+        generation = nil
+        let closing = channel
+        channel = nil
+        if let closing, closing.isActive { try await closing.close() }
     }
+
+    deinit { channel?.close(promise: nil) }
+
+    private enum ListenerError: Error { case alreadyStarted }
 }
 
 /// 此 handler 的可变状态只由 NIO 的同一 event loop 访问。异步任务仅捕获 Sendable

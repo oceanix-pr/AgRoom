@@ -167,10 +167,23 @@ struct ProductTaskCenterHostTests {
             jobs: JobCenter(historyFileURL: root.appendingPathComponent("history.json")))
     }
 
+    private final class HostWindow: NSWindow {
+        override func close() {
+            // Closing a retained window alone keeps its SwiftUI tasks and progress
+            // animations alive across tests. Unmount them before closing the host.
+            if let hosting = contentView as? NSHostingView<AnyView> {
+                hosting.rootView = AnyView(EmptyView())
+                hosting.layoutSubtreeIfNeeded()
+            }
+            contentView = nil
+            super.close()
+        }
+    }
+
     private func mount<Content: View>(_ content: Content, width: Double = 720, height: Double = 640) -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
+        let window = HostWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: content.background(Color(nsColor: .windowBackgroundColor)))
+        window.contentView = NSHostingView(rootView: AnyView(content.background(Color(nsColor: .windowBackgroundColor))))
         window.orderFront(nil)
         return window
     }
@@ -517,7 +530,7 @@ struct ProductTaskCenterHostTests {
             if let route = note.object as? ProductRoute { routed.withLock { $0 = route } }
         }
         defer { NotificationCenter.default.removeObserver(observer) }
-        let window = mount(TaskCenterPanel(hub: host.hub, model: host.model, jobCenter: host.jobs, daemonSnapshot: { _ in ([], [], [:]) }))
+        let window = mount(TaskCenterPanel(model: host.model, jobCenter: host.jobs, daemonSnapshot: { _ in ([], [], [:]) }))
         defer { window.close() }
         try await wait(window) { texts(window.contentView).contains(answer.content) }
         try await pressButton(L.string("product.tasks.open_source"), in: window)
@@ -551,7 +564,7 @@ struct ProductTaskCenterHostTests {
             if let route = note.object as? ProductRoute { routed.withLock { $0 = route } }
         }
         defer { NotificationCenter.default.removeObserver(observer) }
-        let window = mount(TaskCenterPanel(hub: host.hub, model: host.model, jobCenter: host.jobs, daemonSnapshot: { _ in ([], [], [:]) }))
+        let window = mount(TaskCenterPanel(model: host.model, jobCenter: host.jobs, daemonSnapshot: { _ in ([], [], [:]) }))
         defer { window.attachedSheet?.close(); window.close() }
         try await wait(window) { texts(window.contentView).contains("NATIVE REUSABLE RESULT 2048") }
         try await pressButton(L.string("product.tasks.details"), in: window)
@@ -590,7 +603,7 @@ struct ProductTaskCenterHostTests {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
         var followUp: String?
-        let window = mount(ProductTaskDetailView(hub: host.hub, model: host.model, item: item, job: nil, jobCenter: host.jobs,
+        let window = mount(ProductTaskDetailView(model: host.model, item: item, job: nil, jobCenter: host.jobs,
             copyResult: { pasteboard.clearContents(); pasteboard.setString($0, forType: .string) },
             onOpen: {}, onReuse: { _ in }, onContinue: { _, _ in }, onContinueSnapshot: { _, _, _ in }, onFollowUp: { followUp = $0 }))
         defer { window.close() }
@@ -741,7 +754,7 @@ struct ProductTaskCenterHostTests {
             .page(source: .team, search: "Requested older collaboration").items.first)
         let route = ProductRoute.source(item, space: .work)
         #expect(route.taskID == id)
-        let window = mount(TeamTasksView(hub: host.hub, source: route), width: 1150, height: 720)
+        let window = mount(TeamTasksView(spaceScope: host.model.spaceScope, source: route), width: 1150, height: 720)
         defer { window.close() }
         try await wait(window) { texts(window.contentView).contains("Requested older collaboration") }
         #expect(try await store.task(id: id)?.status == .completed)
@@ -768,7 +781,7 @@ struct ProductTaskCenterHostTests {
             .page(source: .scheduled, search: "SAVED HISTORICAL RESULT 4812").items.first)
         let route = ProductRoute.source(item, space: .work)
         #expect(route.taskID == task.id && route.runID == requested.id)
-        let window = mount(ScheduledTasksView(hub: host.hub, source: route, observeHostServices: false), width: 1150, height: 720)
+        let window = mount(ScheduledTasksView(spaceScope: host.model.spaceScope, source: route, observeHostServices: false), width: 1150, height: 720)
         defer { window.close() }
         _ = try await waitRendered(window, containing: "SAVED HISTORICAL RESULT 4812")
         #expect(try await runStore.runs(taskID: task.id, limit: 100).count == 56)
@@ -796,7 +809,7 @@ struct ProductTaskCenterHostTests {
                 runStatus: .succeeded, taskRun: .init(startedAt: Date(timeIntervalSince1970: Double(index + 2))))]
             try await service.save(session)
         }
-        let window = mount(TaskCenterPanel(hub: host.hub, model: host.model, jobCenter: host.jobs, daemonSnapshot: { _ in ([], [], [:]) }))
+        let window = mount(TaskCenterPanel(model: host.model, jobCenter: host.jobs, daemonSnapshot: { _ in ([], [], [:]) }))
         defer { window.close() }
         try await wait(window) { texts(window.contentView).contains("Saved result 44") }
         #expect(!texts(window.contentView).contains("Awaiting user choice"))
@@ -823,7 +836,7 @@ struct ProductTaskCenterHostTests {
         var failed = BackgroundJob(name: "Failed export", kind: "export", space: .work)
         failed.state = .failed
         try jobs.saveCompleted([failed])
-        let panel = TaskCenterPanel(hub: host.hub, model: host.model, jobCenter: host.jobs,
+        let panel = TaskCenterPanel(model: host.model, jobCenter: host.jobs,
             handoffStore: DaemonHandoffStore(baseDirectory: host.root), daemonSnapshot: { _ in ([], [], [:]) })
         let window = mount(panel)
         defer { window.attachedSheet?.close(); window.close() }
@@ -874,7 +887,7 @@ struct ProductTaskCenterHostTests {
         let jobs = host.jobs.snapshot(space: .work)
         let page = try await host.hub.makeTaskCenterStore(for: .work)?.page(jobs: jobs)
         let item = try #require(page?.items.first { $0.sourceID == id })
-        let view = ProductTaskDetailView(hub: host.hub, model: host.model, item: item,
+        let view = ProductTaskDetailView(model: host.model, item: item,
             job: jobs.first { $0.id == id }, jobCenter: host.jobs, onOpen: {}, onReuse: { _ in }, onContinue: { _, _ in }, onContinueSnapshot: { _, _, _ in }, onFollowUp: { _ in })
         let window = mount(view, width: 700, height: 650)
         defer { window.close() }
@@ -911,7 +924,7 @@ struct ProductTaskCenterHostTests {
             routed.withLock { $0 = note.object as? ProductRoute }
         }
         defer { NotificationCenter.default.removeObserver(observer) }
-        let window = mount(TaskCenterPanel(hub: host.hub, model: host.model, jobCenter: host.jobs,
+        let window = mount(TaskCenterPanel(model: host.model, jobCenter: host.jobs,
             handoffStore: DaemonHandoffStore(baseDirectory: host.root), daemonSnapshot: { _ in ([], [], [:]) }))
         defer { window.close() }
         _ = try await waitRendered(window, containing: L.string("jobs.history.handle"))
@@ -961,7 +974,7 @@ struct ProductTaskCenterHostTests {
         let page = try await ProductTaskCenterStore(databaseQueue: host.queue, space: .work).page(jobs: jobs)
         let item = try #require(page.items.first { $0.sourceID == id })
         #expect(item.origin == "knowledge" && item.status == .running)
-        let detail = mount(ProductTaskDetailView(hub: host.hub, model: host.model, item: item,
+        let detail = mount(ProductTaskDetailView(model: host.model, item: item,
             job: jobs.first { $0.id == id }, jobCenter: host.jobs, onOpen: {}, onReuse: { _ in },
             onContinue: { _, _ in }, onContinueSnapshot: { _, _, _ in }, onFollowUp: { _ in }), width: 700, height: 650)
         defer { detail.close() }
@@ -1226,7 +1239,7 @@ struct ProductTaskCenterHostTests {
             store.directory.appendingPathComponent("run-\(UUID().uuidString).json"))
         #expect(!store.unattributedLegacyEvidence().isEmpty)
 
-        let panel = TaskCenterPanel(hub: host.hub, model: host.model,
+        let panel = TaskCenterPanel(model: host.model,
             jobCenter: host.jobs, handoffStore: store,
             daemonSnapshot: { _ in ([], [], [:]) })
         let taskWindow = mount(panel, width: 820, height: 620)
@@ -1282,7 +1295,7 @@ struct ProductTaskCenterHostTests {
         session.messages = [.init(role: .user, content: "Produce the fixture"), .init(role: .assistant, content: "Saved historical result", trace: [.init(toolName: "python_execute",
             argumentsPreview: "", resultPreview: "", artifacts: [artifact], duration: 1, succeeded: true)], runStatus: .succeeded, taskRun: run)]
         try await service.save(session); try FileManager.default.removeItem(at: file)
-        let window = mount(TaskCenterPanel(hub: host.hub, model: host.model, jobCenter: host.jobs, daemonSnapshot: { _ in ([], [], [:]) }))
+        let window = mount(TaskCenterPanel(model: host.model, jobCenter: host.jobs, daemonSnapshot: { _ in ([], [], [:]) }))
         defer { window.attachedSheet?.close(); window.close() }
         try await wait(window) { texts(window.contentView).contains("Saved historical result") }
         try await pressButton(L.string("product.tasks.details"), in: window)
@@ -1548,7 +1561,7 @@ struct ProductTaskCenterHostTests {
             catch { return .failure(error) }
         }, isCurrentSpace: { host.hub.spaceStore.current == .work })
         var requested: FirstTaskRequest?
-        let setupWindow = mount(OnboardingView(hub: host.hub, setup: setup, onFinish: { requested = $0 }), width: 720, height: 720)
+        let setupWindow = mount(OnboardingView(scope: host.model.spaceScope, setup: setup, onFinish: { requested = $0 }), width: 720, height: 720)
         defer { setupWindow.close() }
         try await wait(setupWindow) { setup.isLoaded }
         try await pressButton(L.string("product.setup.test"), in: setupWindow)
@@ -1736,11 +1749,15 @@ struct ProductTaskCenterHostTests {
         try await wait(window) { window.attachedSheet == nil }
         let versions = try await imports.revisions(itemID: item.id)
         #expect(versions.count == 2 && versions.contains { $0.item.content == "ORIGINAL KNOWLEDGE 2048" })
+        let latest = try #require(versions.first { $0.item.content == "UPDATED KNOWLEDGE 4096" })
+        let versionDate = latest.createdAt.formatted(.dateTime.year().month().day().hour().minute().second())
         try await pressButton(L.string("knowledge.source.title"), in: window)
-        _ = try await waitRendered(window, containing: L.string("knowledge.source.version.latest"))
-        try await pressButton(L.string("knowledge.source.version.latest"), in: window)
+        _ = try await waitRendered(window, containing: L.string("knowledge.source.versions"))
+        try await pressButton(versionDate, in: window)
         try await wait(window) { window.attachedSheet != nil }
         let version = try #require(window.attachedSheet)
+        _ = try await waitRendered(version, containing: L.string("knowledge.history.title"))
+        try await pressButton(L.string("knowledge.history.version"), in: version)
         _ = try await waitRendered(version, containing: "UPDATED KNOWLEDGE 4096")
         try await pressButton(L.string("common.close"), in: version)
     }
@@ -1828,7 +1845,7 @@ struct ProductTaskCenterHostTests {
         let hit = try #require(try await search.search("NATIVE SEARCH OLDER JOB", kind: .job).hits.first)
         let route = SpaceSearchRoutes.source(try await search.preview(hit))
         #expect(route.showTasks && route.runID == oldest.id)
-        let window = mount(TaskCenterPanel(hub: host.hub, model: host.model, jobCenter: host.jobs,
+        let window = mount(TaskCenterPanel(model: host.model, jobCenter: host.jobs,
             initialJobID: route.runID, daemonSnapshot: { _ in ([], [], [:]) }))
         defer { window.attachedSheet?.close(); window.close() }
         try await wait(window) { window.attachedSheet != nil }
@@ -1886,7 +1903,7 @@ struct ProductTaskCenterHostTests {
         let routed = try #require(route.withLock { $0 })
         #expect(routed.scheduledDraft?.id == draft.id && routed.space == .work && routed.page == "scheduled")
         #expect(try await host.hub.makeScheduledTaskStore(for: .work)?.all().isEmpty == true)
-        let window = mount(ScheduledTasksView(hub: host.hub, source: routed, observeHostServices: false).frame(width: 1120, height: 800), width: 1120, height: 800)
+        let window = mount(ScheduledTasksView(spaceScope: host.model.spaceScope, source: routed, observeHostServices: false).frame(width: 1120, height: 800), width: 1120, height: 800)
         defer { window.attachedSheet?.close(); window.close() }
         try await wait(window) { window.attachedSheet != nil }
         let editor = try #require(window.attachedSheet)
@@ -1933,7 +1950,7 @@ struct ProductTaskCenterHostTests {
         #expect(policy.receipts(in: failed, space: .work, workspaceID: workspace.id, sessionID: sessionID).isEmpty)
 
         let initial = policy.currentOrigin(receiptID: receiptID, sessionID: sessionID, messageID: messageID,
-            space: .work, hub: host.hub, model: host.model)
+            space: .work, spaceScope: host.model.spaceScope, model: host.model)
         guard case .valid(let opened) = initial else {
             Issue.record("Original terminal answer should offer its own folder request")
             return
@@ -1947,7 +1964,7 @@ struct ProductTaskCenterHostTests {
             for language in [AppLanguage.simplifiedChinese, .traditionalChinese, .english] {
                 LanguageManager.shared.currentLanguage = language
                 let window = mount(WorkspaceFolderDraftCards(
-                    message: message, session: session, hub: host.hub, model: host.model
+                    message: message, session: session, spaceScope: host.model.spaceScope, model: host.model
                 ).padding(), width: 480, height: 360)
                 window.appearance = NSAppearance(named: .darkAqua)
                 window.contentView?.layoutSubtreeIfNeeded()
@@ -1979,7 +1996,7 @@ struct ProductTaskCenterHostTests {
         host.model.activeSessionId = UUID()
         host.model.activeSessionId = sessionID
         let afterRoundTrip = policy.currentOrigin(receiptID: receiptID, sessionID: sessionID,
-            messageID: messageID, space: .work, hub: host.hub, model: host.model)
+            messageID: messageID, space: .work, spaceScope: host.model.spaceScope, model: host.model)
         #expect(policy.completionDenial(opened, current: afterRoundTrip) == .leftContext)
 
         let afterReturn: WorkspaceFolderDraftCardPolicy.Origin
@@ -1987,7 +2004,7 @@ struct ProductTaskCenterHostTests {
         else { Issue.record("The original message should remain available after returning"); return }
         host.model.sessions[0].messages[0].activeVariationIndex = 1
         let switchedAnswer = policy.currentOrigin(receiptID: receiptID, sessionID: sessionID,
-            messageID: messageID, space: .work, hub: host.hub, model: host.model)
+            messageID: messageID, space: .work, spaceScope: host.model.spaceScope, model: host.model)
         #expect(policy.completionDenial(afterReturn, current: switchedAnswer) == .changed)
 
         host.model.sessions[0].messages[0].activeVariationIndex = 0
@@ -1995,14 +2012,14 @@ struct ProductTaskCenterHostTests {
             messageId: messageID, toolName: "files_write", argumentsDisplay: "{}"
         )
         let blocked = policy.currentOrigin(receiptID: receiptID, sessionID: sessionID,
-            messageID: messageID, space: .work, hub: host.hub, model: host.model)
+            messageID: messageID, space: .work, spaceScope: host.model.spaceScope, model: host.model)
         if case .denied(let reason) = blocked { #expect(reason == .blocked) }
         else { Issue.record("A waiting task must block changing folder references") }
 
         host.model.sessions[0].pendingConfirmation = nil
         host.model.sessions[0].messages.removeAll()
         let deleted = policy.currentOrigin(receiptID: receiptID, sessionID: sessionID,
-            messageID: messageID, space: .work, hub: host.hub, model: host.model)
+            messageID: messageID, space: .work, spaceScope: host.model.spaceScope, model: host.model)
         if case .denied(let reason) = deleted { #expect(reason == .changed) }
         else { Issue.record("A removed source message must invalidate its picker") }
         #expect(host.registry.defaultWorkspace(for: .work)?.referencedFolders.isEmpty == true)
@@ -2137,7 +2154,7 @@ struct ProductTaskCenterHostTests {
         let probe = FolderPickerProbe()
         let card = mount(WorkspaceFolderDraftCard(
             receipt: receipt, sessionID: sessionID, messageID: messageID,
-            answerVersion: 0, runID: runID, hub: host.hub, model: model,
+            answerVersion: 0, runID: runID, spaceScope: model.spaceScope, model: model,
             chooseFolder: { _ in await probe.choose() }
         ).padding(), width: 620, height: 340)
         defer { probe.complete(nil); card.close() }
@@ -2253,7 +2270,7 @@ struct ProductTaskCenterHostTests {
         var details = ScheduledRunExperience(budget: .init()); details.usageKnown = known; details.providerID = providerID; details.model = "fixture"
         details.budgetSpentTokens = known ? 0 : 500
         let run = ScheduledRun(taskID: UUID(), taskName: "Usage fixture", trigger: .manual, scheduledFor: nil, status: .succeeded, experience: details)
-        let window = mount(ScheduledRunInfoView(hub: host.hub, space: .work, run: run).padding(), width: 760, height: 380)
+        let window = mount(ScheduledRunInfoView(spaceScope: host.model.spaceScope, space: .work, run: run).padding(), width: 760, height: 380)
         defer { window.close() }
         let expected = known ? "USD 0.0000" : L.string("scheduled.price.unknown")
         let rendered = try await waitRendered(window, containing: expected)
@@ -2290,7 +2307,7 @@ struct ProductTaskCenterHostTests {
             catch { return .failure(error) }
         }, fetchMailSources: { try await mail.localSourceSummary() }, isCurrentSpace: { true })
         var requested: FirstTaskRequest?
-        let setupWindow = mount(OnboardingView(hub: host.hub, setup: setup, onFinish: { requested = $0 }), width: 720, height: 720)
+        let setupWindow = mount(OnboardingView(scope: host.model.spaceScope, setup: setup, onFinish: { requested = $0 }), width: 720, height: 720)
         defer { setupWindow.close() }
         try await wait(setupWindow) { setup.isLoaded && !setup.loadingMail }
         if scenario != "mail" { setup.selectFiles(sources) }
@@ -2303,10 +2320,11 @@ struct ProductTaskCenterHostTests {
         setupWindow.close()
         let artifactStore = try #require(host.hub.makeArtifactStore(for: .work))
         let fileName = scenario == "mail" ? "mail-digest.md" : scenario == "compare" ? "comparison-report.md" : "source-report.md"
+        let attachmentStore = ConversationAttachmentStore(archive: host.root.appendingPathComponent("attachments"), audio: host.root.appendingPathComponent("audio"))
         let model = ChatViewModel(hub: host.hub, workspaceRegistry: host.registry, observeHostServices: false, draftDefaults: nil,
             makeEngine: { context in
                 let root = URL(fileURLWithPath: context.settings.workspacePath)
-                let files = FileAreaService(baseDirectory: host.root.appendingPathComponent("files"), scopedRoots: [root])
+                let files = try attachmentStore.mounting(runID: context.runID, on: FileAreaService(baseDirectory: host.root.appendingPathComponent("files"), scopedRoots: [root]))
                 let policy = FileAreaPolicy(service: files, space: .work, defaultWriteRoots: [root])
                 let sync = MailSyncService(accountService: accountService, mail: mail, space: .work,
                     attachmentDirectory: host.root.appendingPathComponent("mail-attachments"), passwordProvider: { _ in nil })
@@ -2317,12 +2335,12 @@ struct ProductTaskCenterHostTests {
                     tools: tools + [FilesWriteTool(service: files, space: .work)], systemPrompt: "Read the supplied sources before writing the requested report.",
                     fileAreaPolicy: policy, executionContext: .init(space: .work, sessionID: context.sessionID, runID: context.runID,
                         permissionPolicy: PermissionPolicy(mode: context.settings.permissionMode, fileAreaPolicy: policy)), artifactStore: artifactStore)
-            }, importAttachment: { url,_ in try AttachmentService.importFile(at: url, destinationDirectory: host.root.appendingPathComponent("attachments")) },
+            }, attachmentStore: attachmentStore, importAttachment: { url,_ in try AttachmentService.importFile(at: url, destinationDirectory: host.root.appendingPathComponent("attachments")) },
             selectProvider: { _ in })
         await model.load(); model.preferredPermissionMode = .workspaceWrite; model.inputText = "KEEP SCENARIO DRAFT"
         #expect(await model.startFirstTask(request))
         let sessionID = try #require(model.activeSessionId)
-        let chat = mount(ChatView(hub: host.hub, viewModel: model), width: 1220, height: 800)
+        let chat = mount(ChatView(spaceScope: host.model.spaceScope, viewModel: model), width: 1220, height: 800)
         defer { chat.close() }
         try await wait(chat) { model.pendingConfirmation != nil || (!model.isRunningHere && model.session(id: sessionID)?.messages.last?.runStatus == .failed) }
         let pending = try #require(model.pendingConfirmation, "\(model.session(id: sessionID)?.messages.last?.content ?? "No result")")
@@ -2473,19 +2491,31 @@ struct ProductTaskCenterHostTests {
         let knowledge = try #require(hub.makeKnowledgeService(for: .work))
         let base = KnowledgeBase(name: "PROJECT EVIDENCE 7412")
         try await knowledge.saveBase(base)
+        let defaultWorkspace = try #require(host.registry.defaultWorkspace(for: .work))
+        let workspace = confirm ? try host.registry.createWorkspace(named: "Research", for: .work) : defaultWorkspace
+        let folders = workspace.folderURLs
         let model = ChatViewModel(hub: hub, workspaceRegistry: host.registry, observeHostServices: false, draftDefaults: nil)
         await model.load()
-        let workspace = try #require(host.registry.defaultWorkspace(for: .work)), folders = workspace.folderURLs
+        model.preferredWorkspaceId = workspace.id
+        if confirm {
+            let projects = try #require(hub.makeWorkspaceProjectStore(for: .work))
+            try await projects.save(.init(knowledgeBaseIDs: []), workspaceID: workspace.id, expectedRevision: nil)
+        }
         let attachment = host.root.appendingPathComponent("ORIGINAL-ATTACHMENT.txt")
         try FileManager.default.createDirectory(at: host.root, withIntermediateDirectories: true)
         try Data("Keep original input".utf8).write(to: attachment)
         model.inputText = "ORIGINAL UNSENT DRAFT 7412"; model.pendingAttachments = [attachment]
-        let window = mount(ChatView(hub: hub, viewModel: model).frame(width: 1360, height: 930), width: 1360, height: 930)
+        let window = mount(ChatView(spaceScope: model.spaceScope, viewModel: model).frame(width: 1360, height: 930), width: 1360, height: 930)
         defer { window.attachedSheet?.close(); window.close() }
         try await pressButton(L.string("chat.composer.advanced"), in: window, identifier: "chat.composer.advanced")
         try await pressButton(L.string("project.memory.exclude"), in: window)
         try await wait(window) { model.excludesMemoryForNextTurn }
-        try await pressButton(L.string("project.title"), in: window)
+        if confirm {
+            try await pressButton(L.string("chat.composer.less"), in: window, identifier: "chat.composer.advanced")
+            try await pressButton(L.string("project.knowledge.none"), in: window, identifier: "chat.project.knowledge")
+        } else {
+            try await pressButton(L.string("project.title"), in: window)
+        }
         try await wait(window) { window.attachedSheet != nil }
         let editor = try #require(window.attachedSheet)
         _ = try await waitRendered(editor, containing: L.string("project.knowledge.all"))
@@ -2496,7 +2526,7 @@ struct ProductTaskCenterHostTests {
         }
         let field = try #require(textEditor(editor.contentView))
         field.string = "NATIVE PROJECT RULES 7412"; field.didChangeText()
-        try await pressButton(L.string("project.knowledge.all"), in: editor)
+        if !confirm { try await pressButton(L.string("project.knowledge.all"), in: editor) }
         try await pressButton(base.name, in: editor)
         if let directory = ProcessInfo.processInfo.environment["AGROOM_PRODUCT_SNAPSHOT_DIR"] {
             try snapshot(editor, to: URL(fileURLWithPath: directory).appendingPathComponent("workspace-project-\(confirm).png"))
@@ -2507,9 +2537,10 @@ struct ProductTaskCenterHostTests {
         if confirm {
             #expect(stored?.configuration.instructions == "NATIVE PROJECT RULES 7412")
             #expect(stored?.configuration.knowledgeBaseIDs == [base.id])
+            _ = try await waitRendered(window, containing: L.format("project.knowledge.count", 1))
         } else { #expect(stored == nil) }
         #expect(model.excludesMemoryForNextTurn && model.inputText == "ORIGINAL UNSENT DRAFT 7412" && model.pendingAttachments == [attachment])
-        #expect(host.registry.defaultWorkspace(for: .work)?.folderURLs == folders)
+        #expect(host.registry.workspace(id: workspace.id, in: .work)?.folderURLs == folders)
         #expect(try String(contentsOf: attachment, encoding: .utf8) == "Keep original input")
     }
 }

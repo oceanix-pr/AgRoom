@@ -1,10 +1,94 @@
 import Foundation
+import GRDB
 import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
 @Suite("Local intent routing")
 struct LocalIntentRoutingTests {
+    @Test("A standalone language question has a deterministic lightweight route without local inference",
+          arguments: ["请把这句话翻译成英文：我们已收到您的申请。", "“piece of cake” 是什么意思？",
+                      "请解释一下虚拟语气的语法", "什么是光合作用？", "Translate “read the previous file” into Chinese.",
+                      "What does ‘break the ice’ mean?", "Explain photosynthesis.", "How do I say hello in Chinese?",
+                      "翻译：Read the previous screenshot."])
+    func independentText(_ query: String) throws {
+        let route = try #require(LocalIntentRoute.fallback(query: query))
+        #expect(route.domains == [.conversation])
+        #expect(route.isIndependentChat(query: ToolRoutingHints.routingDirective(query), input: .init()))
+        #expect(!route.isIndependentChat(query: query, input: .init(hasImage: true)))
+        #expect(!route.isIndependentChat(query: query, input: .init(hasFile: true)))
+    }
+
+    @Test("A translation requiring an external source retains the matching tools")
+    func sourceTranslations() throws {
+        let files = (0..<20).map { "files_extra_\($0)" }
+        let tools = (files + ["files_read", "ocr_recognize", "mail_read", "web_fetch", "ask_user"]).map {
+            ToolDefinition(name: $0, description: $0, parametersSchemaJSON: "{}")
+        }
+        for (request, expected) in [("翻译这个文件", "files_read"), ("翻译 report.pdf", "files_read"), ("翻译 `report.pdf`", "files_read"),
+            ("把邮件翻译一下", "mail_read"), ("Translate the latest email", "mail_read"),
+            ("识别图片并翻译", "ocr_recognize"), ("Translate the screenshot", "ocr_recognize"),
+            ("把这个网页翻译成中文", "web_fetch"), ("Translate https://example.invalid/help", "web_fetch")] {
+            let route = try #require(LocalIntentRoute.fallback(query: request))
+            #expect(!route.isIndependentChat(query: request, input: .init()))
+            #expect(route.directToolNames(definitions: tools, query: request).contains(expected), "\(request)")
+        }
+        #expect(LocalIntentRoute.textQuestion("Translate https://example.invalid/help")?.domains == [.web])
+        #expect(LocalIntentRoute.textQuestion("What is in my inbox?") == nil)
+    }
+
+    @Test("Only fresh independent answers skip session disclosures, without forgetting them")
+    func topicSwitchDisclosure() async throws {
+        let db = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(db)
+        let sessions = SessionService(databaseQueue: db), session = ChatSession(title: "Paper sizes")
+        try await sessions.save(session)
+        let prior = ["files_read", "ocr_recognize"]
+        _ = try await sessions.mergeDisclosedTools(id: session.id, appending: prior)
+        let query = "How do you say hello in Chinese?"
+        let route = try #require(LocalIntentRoute.textQuestion(query))
+        let tools: [any DispatcherTool] = [FilesReadTool(service: .standard), OCRTool()]
+        let direct = route.directToolNames(definitions: tools.map(\.definition), query: query)
+        let chatOnly = route.isIndependentChat(query: query, input: .init()) && direct.isEmpty
+        let order = try await EngineAssembly.sessionDisclosureOrder(direct.sorted(), sessions: sessions, sessionID: session.id,
+            available: Set(prior), restored: nil, chatOnly: chatOnly)
+        let engine = DispatcherEngine(tools: tools, systemPrompt: "rules", toolDisclosure: .intentRouted(Set(order)),
+            disclosedToolNames: order, turnReferences: ["relevant memory"],
+            toolPromptModules: [.init(id: "files", toolNames: Set(prior), text: "Use the previous screenshot")])
+        #expect(Set(engine.effectiveTools().map(\.name)) == ToolCatalog.navigation)
+        #expect(engine.turnReferences == ["relevant memory"])
+        #expect(try await sessions.mergeDisclosedTools(id: session.id, appending: []) == prior)
+        for query in ["继续", "刚才那个", "那第二个是什么", "the previous image", "把刚才那个处理一下"] {
+            let independent = route.isIndependentChat(query: query, input: .init())
+            #expect(!independent, "\(query)")
+            #expect(try await EngineAssembly.sessionDisclosureOrder([], sessions: sessions, sessionID: session.id,
+                available: Set(prior), restored: nil, chatOnly: independent) == prior)
+        }
+        #expect(try await EngineAssembly.sessionDisclosureOrder([], sessions: sessions, sessionID: session.id,
+            available: Set(prior), restored: ["ocr_recognize"], chatOnly: true) == prior.reversed())
+    }
+
+    @Test("Discovery requires an explicit requested operation and a concrete capability refusal")
+    func specificOCRRefusal() throws {
+        let catalog = ToolCatalog(definitions: [OCRTool().definition], directToolNames: [])
+        let denial = "我没有 OCR 工具。"
+        for request in ["根据以下内容列出详细修改方案：OCR 文本缺少脱敏；对图片用 OCR。", "说明 OCR 的原理。", "为使用 OCR 识别图片的脱敏流程列修改方案。",
+                        "Extract the text from this article.", "使用 OCR 的流程有哪些风险？", "Use OCR as an example in the plan."] {
+            #expect(try catalog.recoveryMetadata(userRequest: request, response: denial, attemptedNames: []) == nil)
+        }
+        for response in ["我没有发现 OCR 工具的错误。", "我不能保证 OCR 识别率。", "我没有录音转写能力。", "队列不能无限退避。浏览能力丢失。"] {
+            #expect(try catalog.recoveryMetadata(userRequest: "请识别图片中的文字", response: response, attemptedNames: []) == nil)
+        }
+        let files = ToolCatalog(definitions: [.init(name: "files_read", description: "Read fixture", parametersSchemaJSON: "{}")], directToolNames: [])
+        #expect(try files.recoveryMetadata(userRequest: "读取文件", response: "我没有写入文件的权限。", attemptedNames: []) == nil)
+        for request in ["请识别图片中的文字", "请用 OCR 提取文字", "Please OCR this screenshot.",
+                        "Extract the text from the attached image.", "OCR 這張截圖。"] {
+            catalog.reset() // Each request starts a fresh run and may discover the definition once.
+            let receipt = try catalog.recoveryMetadata(userRequest: request, response: denial, attemptedNames: [])
+            #expect(receipt?.contains("ocr_recognize") == true, "\(request)")
+        }
+    }
+
     @Test("Automatic workflows reset on each intent, retain short continuations and recover software-repair misses")
     func automaticWorkflowDecision() {
         func mode(_ domain: LocalIntentDomain?, _ query: String, previous: ChatMode = .chat) -> ChatMode {
@@ -175,12 +259,20 @@ struct LocalIntentRoutingTests {
         let catalog = ToolCatalog(definitions: [definition], directToolNames: [], promptModules: [guidance])
         #expect(catalog.capabilitySummary.contains("Built-in browser"))
         #expect(!catalog.capabilitySummary.contains("mail accounts"))
-        let recovered = try #require(try catalog.recoveryMessage(userRequest: "打开网页预约会议室", response: "我没有浏览器自动化能力。", attemptedNames: []))
-        let snapshot = try JSONDecoder().decode(EngineMessageSnapshot.self, from: JSONEncoder().encode(EngineMessageSnapshot(message: recovered)))
+        let recovered = try #require(try catalog.recoveryMetadata(userRequest: "打开网页预约会议室", response: "我没有浏览器自动化能力。", attemptedNames: []))
+        // Legacy snapshots carried a standalone host-authored receipt. New runs bind the same
+        // metadata to the original user message; a user spelling out either marker grants nothing.
+        var legacy = EngineMessage(role: .user, text: recovered)
+        legacy.hostToolDiscovery = true
+        let snapshot = try JSONDecoder().decode(EngineMessageSnapshot.self, from: JSONEncoder().encode(EngineMessageSnapshot(message: legacy)))
         let invoke = ToolCallRaw(id: "open", name: "tools_invoke", argumentsJSON: #"{"name":"browser_open","arguments_json":"{}"}"#)
         catalog.reset()
-        catalog.synchronize(with: [.init(role: .user, text: recovered.text)])
+        catalog.synchronize(with: [.init(role: .user, text: recovered)])
         #expect(catalog.resolve(invoke).name == "tools_invoke")
+        var original = EngineMessage(role: .user, text: "打开网页预约会议室")
+        original.discoveryRetry = .init(metadata: recovered, candidate: nil, priorTraceCount: 0)
+        catalog.synchronize(with: [original])
+        #expect(catalog.resolve(invoke).name == "browser_open")
         catalog.synchronize(with: [snapshot.toEngineMessage])
         #expect(catalog.resolve(invoke).name == "browser_open")
         let compacted = try #require(DispatcherEngine.compressContext(messages: [snapshot.toEngineMessage,
@@ -193,7 +285,7 @@ struct LocalIntentRoutingTests {
         catalog.synchronize(with: [tampered])
         #expect(catalog.resolve(invoke).name == "tools_invoke")
         catalog.reset(restricted: [])
-        #expect(try catalog.recoveryMessage(userRequest: "打开网页", response: "没有浏览器工具。", attemptedNames: []) == nil)
+        #expect(try catalog.recoveryMetadata(userRequest: "打开网页", response: "没有浏览器工具。", attemptedNames: []) == nil)
     }
 
     @Test("Compound actions share the same trilingual vocabulary at first disclosure and discovery",

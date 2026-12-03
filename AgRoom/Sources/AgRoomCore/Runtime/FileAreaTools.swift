@@ -255,7 +255,7 @@ public struct FilesReadTool: DispatcherTool {
         ToolDefinition(
             name: "files_read",
             description: "Read a UTF-8 text file within the allowed roots: "
-                + service.managedRoots.map(\.path).joined(separator: ", ") + ". Other workspaces are not implicitly accessible. "
+                + service.readableRoots.map(\.path).joined(separator: ", ") + ". Other workspaces are not implicitly accessible. "
                 + "Streams UTF-8 files up to 32 MiB and returns a bounded JSON page with content, the complete file sha256, offset, total_characters and next_cursor. Continue using next_cursor until absent; it also accepts read_cursor from repo_search or next_cursor from files_read_range to start near a long-line match. If the file changes restart the read. Pages fit the model result budget, including JSON escaping. Use sha256 with files_edit for files up to 16 MiB. Binary or oversized files are rejected; do not retry the same read through Shell.",
             parametersSchemaJSON: #"{"type":"object","properties":{"path":{"type":"string","description":"Absolute file path inside the managed roots"},"cursor":{"type":"string","description":"Opaque next_cursor from the previous page; omit for first page"},"max_chars":{"type":"integer","minimum":1,"maximum":4000,"description":"Maximum content characters, default 3500; may be reduced to fit the result budget"}},"required":["path"]}"#
         )

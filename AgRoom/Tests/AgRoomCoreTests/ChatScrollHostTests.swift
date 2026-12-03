@@ -9,6 +9,42 @@ import Testing
 @MainActor
 @Suite("Chat scroll host integration")
 struct ChatScrollHostTests {
+    @Test("上翻到图片后保留视口，图片高度变化仅补偿实际增量")
+    func clippedReplyAfterScrollingToImage() async throws {
+        let model = ChatScrollProbeModel()
+        model.items = (1...2).map(ChatScrollProbeModel.Item.init(number:))
+        let question = model.items[0].id, reply = model.items[1].id
+        model.rowHeights = [question: 230, reply: 693]
+        let hosting = NSHostingView(rootView: ChatScrollProbeView(model: model))
+        let window = makeWindow(hosting: hosting)
+        defer { window.contentView = nil; window.close() }
+        window.setContentSize(.init(width: 720, height: 823))
+        try await waitForBottomMessage(host: hosting, window: window)
+
+        model.readerTarget = question
+        try await waitUntil(host: hosting, window: window, timeout: 5) {
+            guard let first = model.snapshot.readerFrame, let last = model.snapshot.lastItemFrame,
+                  let viewport = model.snapshot.viewportFrame else { return false }
+            return model.snapshot.paused && viewport.contains(first) && last.maxY > viewport.maxY
+                && (model.distanceFromBottom ?? 0) > ChatScrollState.pauseDistance
+        }
+        let position = try #require(model.snapshot.lastItemFrame?.minY)
+        model.readerTarget = nil
+        try await waitUntil(host: hosting, window: window, timeout: 5) { model.scrollState.hasReadingAnchor }
+        // 等停手后的延迟滚动执行完，再验证屏幕坐标。
+        try await Task.sleep(for: .milliseconds(150))
+        measureRows(in: hosting)
+        let settled = try #require(model.snapshot.lastItemFrame?.minY)
+        #expect(abs(settled - position) <= 2)
+
+        let previousHeight = try #require(model.snapshot.contentHeight)
+        model.rowHeights[question] = 260
+        try await waitUntil(host: hosting, window: window, timeout: 5) {
+            guard let last = model.snapshot.lastItemFrame, let height = model.snapshot.contentHeight else { return false }
+            return abs(height - previousHeight - 30) <= 2 && abs(last.minY - position) <= 2 && model.snapshot.paused
+        }
+    }
+
     @Test("追加消息后跟随到底部锚点")
     func appendedMessagesConvergeToBottom() async throws {
         let model = ChatScrollProbeModel()
@@ -224,6 +260,7 @@ final class ChatScrollProbeModel {
         let number: Int
     }
     var items = (1...3).map(Item.init(number:))
+    var rowHeights: [UUID: CGFloat] = [:]
     /// 最后一条消息在首轮排版后异步长出的正文高度（模拟 Markdown / 图片解析完成）
     var detailHeight: CGFloat = 0
     var distanceFromBottom: CGFloat?
@@ -274,6 +311,7 @@ private struct ChatScrollProbeView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(8)
+                        .frame(height: model.rowHeights[id], alignment: .top)
                         .background(Color.gray.opacity(0.12))
                         .background(ChatScrollRowMarker(id: id))
                         .id(id)
@@ -330,7 +368,12 @@ private struct ChatScrollProbeView: View {
                 }
             }
             .onChange(of: model.readerTarget) { _, item in
-                guard let item else { return }
+                guard let item else {
+                    scrollState.endUserInteraction()
+                    scrollState.settle()
+                    scheduleFlush(proxy)
+                    return
+                }
                 scrollState.beginUserInteraction()
                 scrollPosition.scrollTo(id: item, anchor: .center)
             }
@@ -349,7 +392,7 @@ private struct ChatScrollProbeView: View {
             scrollState.endFlush()
             guard scrollState.isCurrent(sessionID: model.sessionID, generation: generation) else { return }
             if let target = scrollState.readingReflowTarget() {
-                proxy.scrollTo(target.id, anchor: UnitPoint(x: 0, y: target.anchor))
+                target.restore(using: proxy, position: $scrollPosition)
                 return
             }
             guard let request = scrollState.takePendingRequest(),

@@ -134,7 +134,7 @@ public struct NativeAppCapabilityBridge: Sendable {
             return .init(values: ["count": .number(Double(rows.count)), "next-offset": .number(page.hasMore ? offset + Double(rows.count) : -1)],
                 table: .init(columns: ["name"], rows: rows, hasMore: page.hasMore, isComplete: offset == 0 && !page.hasMore))
         case "web.fetch":
-            return .init(values: ["text": .string(try await WebFetchTool().fetchForApplication(inputs["url"]?.string ?? ""))])
+            return .init(values: ["text": .string(try await WebFetchTool(space: space).fetchForApplication(inputs["url"]?.string ?? ""))])
         default:
             guard name == "clipboard.writeText", let platform else { throw NativeAppError(.unavailable) }
             return try await platform(name, inputs)

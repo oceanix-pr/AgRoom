@@ -18,13 +18,13 @@ public struct NoteContentCipher: Sendable {
         .init(key: try KeychainService.loadOrCreateSigningKey(account: "notes.encryption." + space.rawValue, createIfMissing: createIfMissing), scope: space.rawValue)
     }
     /// Isolated hosts use explicit test keys; only the real space files use the user's vault.
-    static func database(_ queue: DatabaseQueue, space: String) throws -> Self {
+    static func database(_ queue: any DatabaseWriter, space: String) throws -> Self {
         guard let owner = AppSpace(rawValue: space), let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
               URL(fileURLWithPath: queue.path).standardizedFileURL == support.appendingPathComponent("AgRoom").appendingPathComponent(owner.databaseFileName).standardizedFileURL else { return .plaintext }
         return try loadForMount(queue) { try production(space: owner, createIfMissing: $0) }
     }
 
-    static func loadForMount(_ queue: DatabaseQueue, key: (_ createIfMissing: Bool) throws -> Self) throws -> Self {
+    static func loadForMount(_ queue: any DatabaseWriter, key: (_ createIfMissing: Bool) throws -> Self) throws -> Self {
         do { return try key(false) }
         catch KeychainService.KeychainError.unexpectedStatus(let status) where status == errSecItemNotFound {
             // Only an empty or entirely legacy database may acquire a first key. A damaged marker still fails closed.
@@ -54,7 +54,7 @@ public struct NoteContentCipher: Sendable {
     func decode<T: Decodable>(_ type: T.Type, from data: Data, table: String) throws -> T { try JSONDecoder().decode(type, from: open(data, table: table)) }
 
     /// One atomic conversion. Failed authentication rolls back every row. No Keychain I/O in SQLite.
-    static func protect(_ queue: DatabaseQueue, cipher: Self) throws {
+    static func protect(_ queue: any DatabaseWriter, cipher: Self) throws {
         guard cipher.enabled else { return }
         let cleanup = try queue.write { db -> String? in
             try db.execute(sql: "PRAGMA secure_delete = ON")

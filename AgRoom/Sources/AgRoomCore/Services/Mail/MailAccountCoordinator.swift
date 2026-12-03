@@ -1,101 +1,68 @@
 import Foundation
 
-/// Process-local account leases. No services, connections or private content are cached here.
+/// Process-local ownership per space/account, including callers parked between UID batches.
 public actor MailAccountCoordinator {
     public static let shared = MailAccountCoordinator()
-    private struct Waiter {
-        let id: UUID
-        let background: Bool
-        let continuation: CheckedContinuation<Void, Error>
-    }
     @TaskLocal private static var tickets: [String: UUID] = [:]
-    private var busy: Set<String> = []
-    private var owners: [String: UUID] = [:]
-    private var waiters: [String: [Waiter]] = [:]
-    private var generations: [String: UInt] = [:]
-    private var activeCancellation: [String: @Sendable () -> Void] = [:]
+    private final class Account {
+        let gate = AsyncFairGate()
+        var users = 0
+        var generation: UInt = 0
+        var active: (id: UUID, lease: AsyncFairGate.GateLease, cancel: @Sendable () -> Void)?
+    }
+    private var accounts: [String: Account] = [:]
     public init() {}
-    var waitingCount: Int { waiters.values.reduce(0) { $0 + $1.count } }
+    var waitingCount: Int { accounts.values.reduce(0) { $0 + $1.gate.waitingCount } }
 
     public func withLease<T: Sendable>(space: AppSpace, accountId: UUID, background: Bool = false,
                                        maintenanceKey: String? = nil,
                                        operation: @escaping @Sendable () async throws -> T) async throws -> T {
-        // Covers the whole network operation, including queued callers. Restore
-        // cannot overtake a request that will later publish an older mail snapshot.
         let maintenance: ResourceMaintenance.Lease?
         if let maintenanceKey, !ResourceMaintenance.owned.contains(maintenanceKey) {
             maintenance = try ResourceMaintenance.Lease(key: maintenanceKey, exclusive: false)
         } else { maintenance = nil }
         defer { withExtendedLifetime(maintenance) {} }
         let key = "\(space.rawValue)|\(accountId.uuidString)"
-        let generation = generations[key, default: 0]
+        let account = accounts[key] ?? Account()
+        accounts[key] = account
+        account.users += 1
+        defer {
+            account.users -= 1
+            if account.users == 0 { accounts[key] = nil }
+        }
+        let generation = account.generation
+        let lease = try await account.gate.acquire(background: background)
         let id = UUID()
-        try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                if busy.insert(key).inserted { owners[key] = id; continuation.resume() }
-                else { waiters[key, default: []].append(Waiter(id: id, background: background, continuation: continuation)) }
-            }
-        } onCancel: { Task { await self.cancelWaiting(key: key, id: id) } }
-        defer { release(key, id: id) }
+        defer {
+            if account.active?.id == id { account.active?.lease.release(); account.active = nil }
+            lease.release()
+        }
+        guard generation == account.generation else { throw CancellationError() }
         try Task.checkCancellation()
-        guard generations[key, default: 0] == generation else { throw CancellationError() }
         var tickets = Self.tickets
         tickets[key] = id
-        let ownedTickets = tickets
-        let task = Task { try await Self.$tickets.withValue(ownedTickets) { try await operation() } }
-        activeCancellation[key] = { task.cancel() }
+        let owned = tickets
+        let task = Task { try await Self.$tickets.withValue(owned) { try await operation() } }
+        account.active = (id, lease, { task.cancel() })
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
-    /// Deletion revokes in-flight work, then obtains the lease before deleting rows.
     public func invalidate(space: AppSpace, accountId: UUID) {
-        let key = "\(space.rawValue)|\(accountId.uuidString)"
-        if busy.contains(key) { generations[key, default: 0] &+= 1 }
-        activeCancellation[key]?()
-        let removed = waiters.removeValue(forKey: key) ?? []
-        for waiter in removed { waiter.continuation.resume(throwing: CancellationError()) }
+        guard let account = accounts["\(space.rawValue)|\(accountId.uuidString)"] else { return }
+        account.generation &+= 1
+        account.active?.cancel()
+        account.gate.cancelWaiting()
     }
 
-    /// A background sync retains its connection but yields ownership between UID batches.
     public func yieldLease(space: AppSpace, accountId: UUID) async throws {
         let key = "\(space.rawValue)|\(accountId.uuidString)"
-        guard let id = Self.tickets[key], owners[key] == id else { throw CancellationError() }
-        let cancellation = activeCancellation[key]
-        let generation = generations[key, default: 0]
-        release(key, id: id)
+        guard let account = accounts[key], let active = account.active, Self.tickets[key] == active.id else { throw CancellationError() }
+        let generation = account.generation
+        account.active = nil
+        active.lease.release()
         await Task.yield()
-        try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                if busy.insert(key).inserted { owners[key] = id; continuation.resume() }
-                else { waiters[key, default: []].append(Waiter(id: id, background: true, continuation: continuation)) }
-            }
-        } onCancel: { Task { await self.cancelWaiting(key: key, id: id) } }
-        activeCancellation[key] = cancellation
-        try Task.checkCancellation()
-        guard generations[key, default: 0] == generation else { throw CancellationError() }
-    }
-
-    private func cancelWaiting(key: String, id: UUID) {
-        guard let index = waiters[key]?.firstIndex(where: { $0.id == id }),
-              let waiter = waiters[key]?.remove(at: index) else { return }
-        if waiters[key]?.isEmpty == true { waiters[key] = nil }
-        waiter.continuation.resume(throwing: CancellationError())
-    }
-    private func release(_ key: String, id: UUID) {
-        guard owners[key] == id else { return }
-        owners[key] = nil
-        activeCancellation[key] = nil
-        if var queue = waiters[key], !queue.isEmpty {
-            let index = queue.firstIndex(where: { !$0.background }) ?? 0
-            let next = queue.remove(at: index)
-            waiters[key] = queue.isEmpty ? nil : queue
-            owners[key] = next.id
-            next.continuation.resume()
-        } else {
-            busy.remove(key)
-            generations[key] = nil
-        }
+        let lease = try await account.gate.acquire(background: true)
+        guard account.generation == generation, !Task.isCancelled else { lease.release(); throw CancellationError() }
+        account.active = (active.id, lease, active.cancel)
     }
 }

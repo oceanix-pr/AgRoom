@@ -17,7 +17,10 @@ public struct NativeAppScriptArtifact: Sendable, Identifiable {
     public let id: UUID
     public let name: String
     public let data: Data
-    public var sha256: String { NativeAppDisk.digest(data) }
+    public let sha256: String
+    public init(id: UUID, name: String, data: Data) {
+        self.id = id; self.name = name; self.data = data; sha256 = NativeAppDisk.digest(data)
+    }
 }
 
 public struct NativeAppScriptResult: Sendable {
@@ -194,7 +197,7 @@ public actor NativeAppScriptService {
     private func versionCommand(tool: any DispatcherTool, arguments: String) -> NativeAppScriptVersionCommand {
         let policy = PermissionPolicy(mode: .workspaceWrite, fileAreaPolicy: nil)
         let context = ExecutionContext(space: workspace.space, permissionPolicy: policy, deadline: Date().addingTimeInterval(300))
-        return .init(engine: DispatcherEngine(tools: [tool], systemPrompt: "", permissionPolicy: policy, executionContext: context),
+        return .init(engine: RuntimeProfile.nativeCommand(tool: tool, policy: policy, context: context),
                      call: ToolCallRaw(id: UUID().uuidString, name: tool.definition.name, argumentsJSON: arguments))
     }
 
@@ -212,7 +215,7 @@ public actor NativeAppScriptService {
 
     public func prepare(definition: NativeAppDefinition, actionID: String, inputs: [String: NativeAppValue],
                         records: [String: NativeAppScriptRecordQuery], files: [String: UUID],
-                        datasets: [String: HostDataTable] = [:]) async throws -> NativeAppScriptCommand {
+                        datasets: [String: HostDataTable] = [:], fileGroups: [String: [UUID]] = [:]) async throws -> NativeAppScriptCommand {
         try definition.validate()
         try await workspace.validateScriptInstallation(definition)
         guard let action = definition.actions[actionID], action.type == .runPython,
@@ -220,7 +223,9 @@ public actor NativeAppScriptService {
               Set(inputs.keys) == Set(script.inputTypes.keys),
               inputs.allSatisfy({ script.inputTypes[$0.key] == $0.value.valueType && $0.value.isBounded }),
               Set(records.keys) == Set((action.recordInputs ?? [:]).keys),
-              Set(files.keys) == Set((action.fileInputs ?? [:]).keys),
+              Set(files.keys).isDisjoint(with: fileGroups.keys),
+              Set(files.keys).union(fileGroups.keys) == Set((action.fileInputs ?? [:]).keys),
+              definition.manifest.dslVersion >= 6 || fileGroups.isEmpty,
               Set(datasets.keys) == Set((action.dataInputs ?? [:]).keys) else { throw NativeAppError(.invalidDefinition) }
         for dataset in datasets.values {
             try dataset.validate()
@@ -233,10 +238,10 @@ public actor NativeAppScriptService {
             }
         }
         guard executor.runtimeStatus.pythonPath != nil else { throw NativeAppScriptError(.noRuntime) }
-        var snapshot = try await workspace.scriptInputs(values: inputs, records: records, files: files)
+        var snapshot = try await workspace.scriptInputs(values: inputs, records: records, files: files, fileGroups: fileGroups)
         if !datasets.isEmpty {
             let old = try JSONDecoder().decode(NativeAppScriptInputs.Payload.self, from: snapshot.payload)
-            let payload = NativeAppScriptInputs.Payload(inputs: old.inputs, records: old.records, files: old.files, data: datasets)
+            let payload = NativeAppScriptInputs.Payload(inputs: old.inputs, records: old.records, files: old.files, data: datasets, fileGroups: old.fileGroups)
             let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
             let bytes = try encoder.encode(payload)
             guard bytes.count <= 5 * 1024 * 1024 else { throw NativeAppError(.tooLarge) }
@@ -265,7 +270,7 @@ public actor NativeAppScriptService {
             grantCommand = versionCommand(tool: grantTool, arguments: arguments)
         }
         return NativeAppScriptCommand(
-            engine: DispatcherEngine(tools: [tool], systemPrompt: "", permissionPolicy: policy, executionContext: context),
+            engine: RuntimeProfile.nativeCommand(tool: tool, policy: policy, context: context),
             call: ToolCallRaw(id: invocation.runID.uuidString, name: "nativeapp_python_run", argumentsJSON: arguments),
             receipt: receipt, source: script.source, inputsJSON: String(decoding: snapshot.payload, as: UTF8.self),
             presentation: presentation, authorizationState: reviewReceipt?.state ?? .required,

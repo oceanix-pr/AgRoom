@@ -1621,6 +1621,14 @@ public final class AutoReviewAuditLog: @unchecked Sendable {
         return []
     }
 
+    public func loadAuditSnapshot() async -> LoadResult {
+        await withCheckedContinuation { continuation in
+            Self.ioQueue.async { [self] in
+                continuation.resume(returning: withFileLock { readLocked() } ?? .unavailable)
+            }
+        }
+    }
+
     public func loadResult() -> LoadResult {
         Self.ioQueue.sync { withFileLock { readLocked() } ?? .unavailable }
     }

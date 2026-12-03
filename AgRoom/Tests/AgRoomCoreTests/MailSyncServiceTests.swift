@@ -313,7 +313,9 @@ actor MockMailClient: MailProtocolClient {
         }
     }
 
+    private(set) var inventoryRequests = 0
     func allUIDs(path: String) async throws -> [UInt32] {
+        inventoryRequests += 1
         if searchUnreadable {
             throw MailProtocolError.invalidResponse("unreadable search response")
         }
@@ -838,6 +840,9 @@ struct MailSyncServiceTests {
         try await stack.accounts.save(account, password: nil)
 
         _ = try await stack.service.syncAccount(accountId: account.id)
+        #expect(await mock.inventoryRequests == 1)
+        _ = try await stack.service.syncAccount(accountId: account.id)
+        #expect(await mock.inventoryRequests == 1)
         // 服务器新增一封（UID 4），并推进 UIDNEXT
         await mock.configure(
             statuses: ["INBOX": RemoteFolderStatus(uidValidity: 10, uidNext: 5, messageCount: 4, unreadCount: 2)],
@@ -846,12 +851,18 @@ struct MailSyncServiceTests {
         let second = try await stack.service.syncAccount(accountId: account.id)
 
         #expect(second.messageCount == 1)
+        #expect(await mock.inventoryRequests == 1)
         let requests = await mock.fetchRequests
         #expect(requests.last?.sinceUID == 3)
 
         let folders = try await stack.mail.folders(accountId: account.id)
         let messages = try await stack.mail.messages(folderId: try #require(folders.first).id)
         #expect(messages.count == 4)
+        await mock.configure(statuses: ["INBOX": .init(uidValidity: 10, uidNext: 5, messageCount: 3, unreadCount: 1)],
+            summaries: ["INBOX": [1, 3, 4].map { remoteSummary(uid: UInt32($0)) }])
+        _ = try await stack.service.syncAccount(accountId: account.id)
+        #expect(await mock.inventoryRequests == 2)
+        #expect(try await stack.mail.messages(folderId: try #require(folders.first).id).map(\.uid).sorted() == [1, 3, 4])
     }
 
     @Test("UIDVALIDITY 变更：清空本地该文件夹后全量重建")
@@ -1628,6 +1639,8 @@ struct MailWriteOperationTests {
             _ = try await stack.service.send(draft: draft)
         }
 
+        let sentFolder = try #require(try await stack.mail.folders(accountId: account.id).first { $0.role == .sent })
+        #expect(try await stack.mail.messages(folderId: sentFolder.id).allSatisfy { $0.uid < MailService.localUIDFloor })
         // 投递确实发生了
         #expect(await sender.sent.count == 1)
         // 草稿被保留，且带上投递凭证：界面据此提示「已发出，不要重发」

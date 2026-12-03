@@ -1547,7 +1547,7 @@ struct TeamTaskStoreTests {
         #expect(!check.contains("content: Contract done"))
     }
 
-    @Test("technical failures rerun the same plan and a durable write prevents replay even without an artifact")
+    @Test("technical verification failures preserve the plan with reusable outputs; durable writes still prevent replay")
     func retryChecksSource() async throws {
         let queue = try DatabaseQueue()
         try DatabaseBootstrap.prepareSpace(queue)
@@ -1557,7 +1557,10 @@ struct TeamTaskStoreTests {
                                                          issues: ["The independent verification call did not complete."]))
         let report = try await TeamRunTool(factory: EchoFactory(), store: store, verifier: verifier)
             .run(plan: plan, parentTaskID: nil)
-        #expect(try await store.planForRetry(id: report.taskID, expectedPlan: plan, revisionTitle: nil) == plan)
+        var continuation = try await store.planForRetry(id: report.taskID, expectedPlan: plan, revisionTitle: nil)
+        #expect(continuation.reuseCheckpoint?.sourceTaskID == report.taskID)
+        continuation.reuseCheckpoint = nil
+        #expect(continuation == plan)
         _ = try await TeamWriteStore(databaseQueue: queue).record(taskID: report.taskID, space: "work",
             rootPath: "/fixture", path: "draft.txt", oldContent: nil, newContent: "pending")
         await #expect(throws: TeamError.retryUnavailable) {

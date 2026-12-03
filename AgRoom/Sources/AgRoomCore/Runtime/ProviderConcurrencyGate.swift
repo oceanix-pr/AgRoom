@@ -31,6 +31,11 @@ public actor ProviderConcurrencyGate {
     public static let defaultQueueTimeout: TimeInterval = 120
 
     private let limit: Int
+    private let recoverySuccesses: Int
+    private let recoveryDelay: TimeInterval
+    private let now: @Sendable () -> Date
+    private struct Health { var limit: Int; var successes: Int; var limitedAt: Date }
+    private var health: [String: Health] = [:]
     private var active: [String: Int] = [:]
     private struct Waiter {
         let id: UUID
@@ -40,8 +45,36 @@ public actor ProviderConcurrencyGate {
     private var activeTickets: [UUID: String] = [:]
     private var timeoutTasks: [UUID: Task<Void, Never>] = [:]
 
-    public init(limit: Int = 4) {
+    public init(limit: Int = 4, recoverySuccesses: Int = 8, recoveryDelay: TimeInterval = 30,
+                now: @escaping @Sendable () -> Date = Date.init) {
         self.limit = max(1, limit)
+        self.recoverySuccesses = max(1, recoverySuccesses)
+        self.recoveryDelay = max(0, recoveryDelay)
+        self.now = now
+    }
+
+    public func effectiveLimit(_ key: String) -> Int { health[key]?.limit ?? limit }
+
+    /// Existing requests keep their tickets; new requests wait until active work
+    /// falls below the reduced ceiling. No in-flight request is replayed here.
+    public func recordRateLimit(_ key: String) {
+        if health.count >= 256, health[key] == nil,
+           let expired = health.keys.first(where: { active[$0, default: 0] == 0 && (waiters[$0]?.isEmpty ?? true) }) {
+            health[expired] = nil
+        }
+        health[key] = Health(limit: max(1, effectiveLimit(key) / 2), successes: 0, limitedAt: now())
+    }
+
+    public func recordSuccess(_ key: String) {
+        guard var state = health[key] else { return }
+        state.successes += 1
+        if state.successes >= recoverySuccesses, now().timeIntervalSince(state.limitedAt) >= recoveryDelay {
+            state.limit = min(limit, state.limit + 1)
+            state.successes = 0
+            state.limitedAt = now()
+        }
+        health[key] = state.limit == limit ? nil : state
+        drain(key)
     }
 
     public func acquire(
@@ -66,16 +99,19 @@ public actor ProviderConcurrencyGate {
     public func release(_ ticket: ProviderGateTicket) {
         guard activeTickets[ticket.id] == ticket.key else { return }
         activeTickets[ticket.id] = nil
-        if var queue = waiters[ticket.key], !queue.isEmpty {
+        let remaining = max(0, active[ticket.key, default: 0] - 1)
+        active[ticket.key] = remaining == 0 ? nil : remaining
+        drain(ticket.key)
+    }
+
+    private func drain(_ key: String) {
+        while active[key, default: 0] < effectiveLimit(key), var queue = waiters[key], !queue.isEmpty {
             let next = queue.removeFirst()
-            waiters[ticket.key] = queue.isEmpty ? nil : queue
+            waiters[key] = queue.isEmpty ? nil : queue
             timeoutTasks.removeValue(forKey: next.id)?.cancel()
-            activeTickets[next.id] = ticket.key
-            // 直接把槽位交给下一个等待者，active 不变。
-            next.continuation.resume(returning: ProviderGateTicket(key: ticket.key, id: next.id))
-        } else {
-            let remaining = max(0, active[ticket.key, default: 0] - 1)
-            active[ticket.key] = remaining == 0 ? nil : remaining
+            active[key, default: 0] += 1
+            activeTickets[next.id] = key
+            next.continuation.resume(returning: ProviderGateTicket(key: key, id: next.id))
         }
     }
 
@@ -100,17 +136,12 @@ public actor ProviderConcurrencyGate {
             continuation.resume(throwing: ProviderGateError.cancelled)
             return
         }
-        let current = active[key, default: 0]
-        if current < limit {
-            active[key] = current + 1
-            activeTickets[id] = key
-            continuation.resume(returning: ProviderGateTicket(key: key, id: id))
-            return
-        }
         waiters[key, default: []].append(Waiter(id: id, continuation: continuation))
-        if let timeout, timeout > 0 {
+        drain(key)
+        guard activeTickets[id] == nil else { return }
+        if let timeout, timeout.isFinite, timeout > 0 {
             timeoutTasks[id] = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(min(timeout, 86_400) * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 await self?.timeoutWaiting(key: key, id: id)
             }

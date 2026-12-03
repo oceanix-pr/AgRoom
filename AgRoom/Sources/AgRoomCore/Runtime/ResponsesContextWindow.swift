@@ -22,7 +22,9 @@ enum ResponsesContextWindow {
         let rules = prefix.filter { $0.role == .system }
         let userMessages: [EngineMessage]
         if let pinnedUserDigest, let request = prefix.last(where: { $0.role == .user && digest($0.text) == pinnedUserDigest }) {
-            userMessages = [request]
+            // Signed providers may attach the current retry to a separate continuation after the pinned task.
+            let retry = prefix.last { $0.role == .user && $0.discoveryRetry != nil && $0.chatMessageID == nil }
+            userMessages = [request] + (retry.flatMap { $0.text == request.text ? nil : [$0] } ?? [])
         } else {
             // Legacy snapshots did not identify the current request. Preserve all user data.
             userMessages = prefix.filter { $0.role == .user }

@@ -51,10 +51,10 @@ extension MailImportReader {
 /// session on dismissal or source replacement. It is never serialized.
 public actor MailImportSourceAccess {
     public nonisolated let id = UUID()
-    private struct Root { let directory: AppDirectory; let url: URL }
+    private struct Root { let directory: SafeDirectoryHandle; let url: URL }
     private struct DirectoryIdentity: Equatable {
         let device: Int64, inode: UInt64
-        init(_ directory: AppDirectory) throws {
+        init(_ directory: SafeDirectoryHandle) throws {
             var info = stat()
             guard fstat(directory.fd, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw MailImportError.changed }
             device = Int64(info.st_dev); inode = UInt64(info.st_ino)
@@ -118,7 +118,7 @@ public actor MailImportSourceAccess {
                 guard records.count + failures.count < MailImportReader.maximumItems else { throw MailImportError.capacity }
                 failures.append(.init(id: UUID(), source: source, subject: "", status: .failed, error: error))
             }
-            func root(_ directory: AppDirectory) throws -> UUID {
+            func root(_ directory: SafeDirectoryHandle) throws -> UUID {
                 let url = try directory.kernelURL(), key = Data(url.path.utf8)
                 if let id = rootPaths[key] { return id }
                 // Keep a bounded number of pinned roots, never one descriptor
@@ -127,7 +127,7 @@ public actor MailImportSourceAccess {
                 let id = UUID(); roots[id] = .init(directory: directory, url: url); rootPaths[key] = id
                 return id
             }
-            func discover(_ directory: AppDirectory, name: String, source: String, folder: String, rootID: UUID, components: [String], chain: [DirectoryIdentity]) throws {
+            func discover(_ directory: SafeDirectoryHandle, name: String, source: String, folder: String, rootID: UUID, components: [String], chain: [DirectoryIdentity]) throws {
                 let ext = (name as NSString).pathExtension.lowercased()
                 guard ext == "eml" || ext == "mbox" || name.lowercased() == "mbox" else { try failed(source, .unsupported); return }
                 let file = try MailImportSourceFile(parent: directory, name: name)
@@ -140,7 +140,7 @@ public actor MailImportSourceAccess {
                 inventory.append(id); total = next.partialValue
                 progress(.init(phase: .scanning, discoveredFiles: inventory.count, completedFiles: 0, records: 0, readBytes: 0, totalBytes: nil))
             }
-            func walk(_ directory: AppDirectory, source: String, rootID: UUID, components: [String], chain: [DirectoryIdentity], depth: Int) throws {
+            func walk(_ directory: SafeDirectoryHandle, source: String, rootID: UUID, components: [String], chain: [DirectoryIdentity], depth: Int) throws {
                 try Task.checkCancellation()
                 guard depth <= 12 else { try failed(source, .capacity); return }
                 let names = try directory.names(limit: MailImportReader.maximumItems)
@@ -170,7 +170,7 @@ public actor MailImportSourceAccess {
                 try Task.checkCancellation()
                 guard url.isFileURL else { try failed(url.lastPathComponent, .unreadable); continue }
                 do {
-                    let parent = try AppDirectory(url: url.deletingLastPathComponent(), create: false), name = url.lastPathComponent
+                    let parent = try SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: false), name = url.lastPathComponent
                     var info = stat()
                     guard fstatat(parent.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw MailImportError.unreadable }
                     if info.st_mode & S_IFMT == S_IFDIR {

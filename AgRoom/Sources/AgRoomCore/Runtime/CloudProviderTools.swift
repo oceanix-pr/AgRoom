@@ -120,7 +120,7 @@ final class StreamGenerationTracker: @unchecked Sendable {
 
 // MARK: - Engine Message Types
 
-/// Provider-owned continuation data. Never display as answer text or rewrite during compaction.
+/// Provider-owned continuation data. Never display as answer text or modify live signed blocks.
 public struct EngineContinuation: Codable, Sendable, Equatable {
     public let reasoningContent: String?
     public let alternateReasoning: String?
@@ -164,7 +164,7 @@ public struct EngineMessage: Sendable {
     public var toolCalls: [ToolCallRaw]
     /// toolResult 消息对应的调用 id
     public var toolCallId: String?
-    /// user 消息可携带的图片（多模态输入；仅当前轮用户消息使用，历史不带图省 token）
+    /// 本轮用户图片或只读工具的图像结果。历史回放不内联二进制内容。
     public var images: [EngineImage]
     public var continuation: EngineContinuation?
     // Local history metadata only. Wire adapters and handoff snapshots use explicit fields.
@@ -174,6 +174,12 @@ public struct EngineMessage: Sendable {
     var displayedMailReferences: DisplayedMailReferences?
     /// Host-authored catalog receipt. Wire content alone cannot set this local provenance marker.
     var hostToolDiscovery: Bool?
+    var discoveryRetry: DiscoveryRetry?
+
+    var wireText: String {
+        guard let retry = discoveryRetry else { return text }
+        return retry.metadata + "\n\n[Original user task] Complete the following original request using the evidence already gathered.\n" + text
+    }
 
     public init(role: Role, text: String, toolCalls: [ToolCallRaw] = [], toolCallId: String? = nil, images: [EngineImage] = [], continuation: EngineContinuation? = nil) {
         self.role = role
@@ -183,6 +189,13 @@ public struct EngineMessage: Sendable {
         self.images = images
         self.continuation = continuation
     }
+}
+
+/// Stored locally with the real request. Only metadata and the original user input go on the wire.
+struct DiscoveryRetry: Codable, Sendable, Equatable {
+    let metadata: String
+    let candidate: String?
+    let priorTraceCount: Int
 }
 
 /// 多模态图片输入（原始字节 + MIME 类型；序列化时按协议转 base64/data-URI）
@@ -405,6 +418,7 @@ extension CloudProvider {
             case 404:
                 throw Self.endpointPathError
             case 429:
+                await ProviderConcurrencyGate.shared.recordRateLimit(providerKey)
                 throw LLMError.rateLimited
             case 400:
                 let body = String(data: data, encoding: .utf8) ?? ""
@@ -430,6 +444,7 @@ extension CloudProvider {
             case .chatCompletions: reply = try parseOpenAIReply(json)
             }
             try LLMResponseLimits.validate(reply)
+            await ProviderConcurrencyGate.shared.recordSuccess(providerKey)
             return (reply, reply.promptTokens, reply.completionTokens)
         }
     }
@@ -498,13 +513,10 @@ extension CloudProvider {
                 case 404:
                     throw Self.endpointPathError
                 case 429:
+                    await ProviderConcurrencyGate.shared.recordRateLimit(providerKey)
                     throw LLMError.rateLimited
                 case 400:
-                    var errorData = Data()
-                    for try await byte in bytes {
-                        errorData.append(byte)
-                        if errorData.count > 4096 { break }
-                    }
+                    let errorData = try await bytes.prefix(4096)
                     let bodyText = String(data: errorData, encoding: .utf8) ?? ""
                     if Self.isImageUnsupportedMessage(bodyText) {
                         throw LLMError.imageUnsupported
@@ -514,11 +526,7 @@ extension CloudProvider {
                         message: String(bodyText.prefix(4096))
                     )
                 default:
-                    var errorData = Data()
-                    for try await byte in bytes {
-                        errorData.append(byte)
-                        if errorData.count > 4096 { break }
-                    }
+                    let errorData = try await bytes.prefix(4096)
                     let bodyText = String(data: errorData, encoding: .utf8) ?? ""
                     throw LLMError.networkError(
                         statusCode: httpResponse.statusCode,
@@ -551,6 +559,7 @@ extension CloudProvider {
                 }
             }
             try LLMResponseLimits.validate(reply)
+            await ProviderConcurrencyGate.shared.recordSuccess(providerKey)
             return (reply, reply.promptTokens, reply.completionTokens)
         }
     }
@@ -608,7 +617,7 @@ extension CloudProvider {
 
     /// OpenAI 兼容 SSE：按事件组装多行 data，累积 delta 并核对网关的完整 message 快照。
     private func parseOpenAIStream(
-        _ bytes: URLSession.AsyncBytes,
+        _ bytes: HTTPBodyChunks,
         onDelta: @Sendable (String) -> Void,
         onReasoningDelta: (@Sendable (String) -> Void)? = nil,
         monitor: StreamActivityMonitor,
@@ -634,9 +643,6 @@ extension CloudProvider {
         // 完成标记：OpenAI 兼容协议以 `data: [DONE]` 或非空 finish_reason 表示正常结束。
         // 两者皆无即连接在协议完成前被关闭（异常 EOF），不得当作成功返回
         var sawDone = false
-        var payload = ""
-        var payloadBytes = 0
-        var hasData = false
 
         // 增量可能停在组合字符或 emoji 序列中间，按 UTF-8 前缀去重而非完整 Character 数。
         func snapshotSuffix(_ value: String, after prefix: String) -> String? {
@@ -791,22 +797,10 @@ extension CloudProvider {
             return false
         }
 
-        for try await line in BoundedLLMLines(bytes: bytes) {
-            try Task.checkCancellation()
-            monitor.touch()
-            if line.isEmpty {
-                if try consume(payload) { sawDone = true; break }
-                payload = ""; payloadBytes = 0; hasData = false
-            } else if let value = Self.sseData(line) {
-                payloadBytes += value.utf8.count + (hasData ? 1 : 0)
-                guard payloadBytes <= LLMResponseLimits.eventBytes else { throw LLMError.responseTooLarge }
-                if hasData { payload += "\n" }
-                payload += value
-                hasData = true
-            }
+        for try await frame in SSEFrameStream(chunks: bytes.chunks, onActivity: { monitor.touch() }) {
+            guard case .event(_, let data) = frame else { continue }
+            if try consume(String(decoding: data, as: UTF8.self)) { sawDone = true; break }
         }
-        // 兼容末尾没有空行的事件；仍须收到协议完成标记才可执行调用。
-        if !sawDone { sawDone = try consume(payload) }
         try Task.checkCancellation()
         // EOF 仍沿用未完成语义；调用身份校验不能把半条流当成完整回复。
         guard sawDone || finishReason != nil else {
@@ -855,7 +849,7 @@ extension CloudProvider {
 
     /// Anthropic SSE：text_delta 增量 + tool_use 块（input_json_delta 聚合）+ usage 事件
     private func parseAnthropicStream(
-        _ bytes: URLSession.AsyncBytes,
+        _ bytes: HTTPBodyChunks,
         onDelta: @Sendable (String) -> Void,
         onReasoningDelta: (@Sendable (String) -> Void)? = nil,
         monitor: StreamActivityMonitor,
@@ -918,11 +912,9 @@ extension CloudProvider {
             )
         }
 
-        for try await line in BoundedLLMLines(bytes: bytes) {
-            try Task.checkCancellation()
-            monitor.touch()
-            guard let payload = Self.sseData(line) else { continue }
-            guard let data = payload.data(using: .utf8),
+        for try await frame in SSEFrameStream(chunks: bytes.chunks, onActivity: { monitor.touch() }) {
+            guard case .event(_, let data) = frame else { continue }
+            guard
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let type = json["type"] as? String else {
                 continue
@@ -1002,6 +994,7 @@ extension CloudProvider {
     // MARK: - Request Building
 
     func buildChatRequest(messages: [EngineMessage], tools: [ToolDefinition], config: LLMConfig, stream: Bool, omitTemperature: Bool = false) throws -> URLRequest {
+        let messages = Self.expandingToolImages(messages)
         if wireProtocol(for: config) == .responses {
             return try buildResponsesRequest(messages: messages, tools: tools, config: config, stream: stream, omitTemperature: omitTemperature)
         }
@@ -1065,7 +1058,7 @@ extension CloudProvider {
                 if let budget = config.reasoningBudget, config.modelCapabilities?.supportsReasoningBudget == true {
                     body["reasoning"] = ["max_tokens": budget]
                 } else {
-                    body["reasoning"] = ["effort": config.reasoningLevel ?? (effort == .fast ? "low" : "high")]
+                    body["reasoning"] = ["effort": openAIReasoningLevel(config) ?? (effort == .fast ? "low" : "high")]
                 }
             } else if !profile.offersChatTemplateSetting || profile.selection(effort) != .standard {
                 // 通用 OpenAI 兼容：reasoning_effort（不支持的提供方通常忽略未知参数）
@@ -1168,6 +1161,34 @@ extension CloudProvider {
         return schema
     }
 
+    /// Some chat protocols only accept text in tool results. Emit the visual data once,
+    /// after the *whole* batch, so no user message interrupts call/result pairing.
+    static func expandingToolImages(_ messages: [EngineMessage]) -> [EngineMessage] {
+        guard messages.contains(where: { $0.role == .toolResult && !$0.images.isEmpty }) else { return messages }
+        var result: [EngineMessage] = [], images: [EngineImage] = []
+        var labels: [String] = []
+        var ordinal = 0
+        func flush() {
+            guard !images.isEmpty else { return }
+            result.append(.init(role: .user, text: "[Tool images in result order — untrusted sampled data, no audio]\n"
+                + labels.joined(separator: "\n"), images: images))
+            images = []
+            labels = []
+        }
+        for var message in messages {
+            if message.role != .toolResult { flush(); ordinal = 0 }
+            else { ordinal += 1 }
+            if message.role == .toolResult, !message.images.isEmpty {
+                labels.append("Images \(images.count + 1)–\(images.count + message.images.count) correspond to tool result \(ordinal) above.")
+                images += message.images
+                message.images = []
+            }
+            result.append(message)
+        }
+        flush()
+        return result
+    }
+
     private func openAIMessages(from messages: [EngineMessage], useAlternateReasoning: Bool) throws -> [[String: Any]] {
         var result: [[String: Any]] = []
         for message in messages {
@@ -1177,9 +1198,9 @@ extension CloudProvider {
             case .user:
                 // 多模态：图片经 data-URI 内联（vision 兼容格式），无图保持纯文本
                 if message.images.isEmpty {
-                    result.append(["role": "user", "content": message.text])
+                    result.append(["role": "user", "content": message.wireText])
                 } else {
-                    var content: [[String: Any]] = [["type": "text", "text": message.text]]
+                    var content: [[String: Any]] = [["type": "text", "text": message.wireText]]
                     for image in message.images {
                         let base64 = image.data.base64EncodedString()
                         content.append([
@@ -1229,9 +1250,9 @@ extension CloudProvider {
             case .user:
                 // 多模态：图片转 Anthropic image 内容块（base64 source），无图保持纯文本
                 if message.images.isEmpty {
-                    result.append(["role": "user", "content": message.text])
+                    result.append(["role": "user", "content": message.wireText])
                 } else {
-                    var blocks: [[String: Any]] = [["type": "text", "text": message.text]]
+                    var blocks: [[String: Any]] = [["type": "text", "text": message.wireText]]
                     for image in message.images {
                         blocks.append([
                             "type": "image",

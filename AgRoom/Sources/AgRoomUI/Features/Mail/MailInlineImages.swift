@@ -109,7 +109,7 @@ private actor MailInlineImageDecoder {
 final class MailInlineImageSource {
     let id = UUID()
     let messageID: UUID
-    private let hub: Hub
+    private let spaceScope: SpaceScope
     private let space: AppSpace
     private let downloadMissing: Bool
     private(set) var revision = UUID()
@@ -137,17 +137,31 @@ final class MailInlineImageSource {
     var refreshAttachments: @MainActor (MailMessage) async throws -> Void
     var onAttachmentsRefreshed: @MainActor ([MailAttachment]) -> Void = { _ in }
 
-    init(hub: Hub, space: AppSpace, messageID: UUID, downloadMissing: Bool = true, exportReview: MailExportReview? = nil,
+    convenience init(hub: Hub,
+         space: AppSpace,
+         messageID: UUID,
+         downloadMissing: Bool = true,
+         exportReview: MailExportReview? = nil,
          syncService: MailSyncService? = nil) {
-        self.hub = hub; self.space = space; self.messageID = messageID; self.downloadMissing = downloadMissing
+        self.init(spaceScope: hub.scope(for: space),
+                  space: space,
+                  messageID: messageID,
+                  downloadMissing: downloadMissing,
+                  exportReview: exportReview,
+                  syncService: syncService)
+    }
+
+    init(spaceScope: SpaceScope, space: AppSpace, messageID: UUID, downloadMissing: Bool = true, exportReview: MailExportReview? = nil,
+         syncService: MailSyncService? = nil) {
+        self.spaceScope = spaceScope; self.space = space; self.messageID = messageID; self.downloadMissing = downloadMissing
         self.readAttachment = { messageID, attachmentID, download in
-            guard let sync = syncService ?? hub.makeMailSyncService(for: space) else { throw MailInlineImageError.unavailable }
+            guard let sync = syncService ?? spaceScope.makeMailSyncService() else { throw MailInlineImageError.unavailable }
             let url = try await sync.downloadAttachment(messageId: messageID, attachmentID: attachmentID, downloadIfNeeded: download, maxBytes: 5 * 1024 * 1024, exportReview: exportReview)
             let read = Task.detached { try MailAttachmentFile.read(url, maxBytes: 5 * 1024 * 1024) }
             return try await withTaskCancellationHandler { try await read.value } onCancel: { read.cancel() }
         }
         self.refreshAttachments = { expected in
-            guard let sync = syncService ?? hub.makeMailSyncService(for: space) else { throw MailInlineImageError.unavailable }
+            guard let sync = syncService ?? spaceScope.makeMailSyncService() else { throw MailInlineImageError.unavailable }
             try await sync.refreshInlineImageAttachments(messageId: messageID, downloadIfNeeded: downloadMissing,
                 exportReview: exportReview, expectedMessage: expected)
         }
@@ -241,7 +255,7 @@ final class MailInlineImageSource {
         try await acquireSlot(slot)
         defer { releaseSlot(slot) }
         try Task.checkCancellation()
-        guard let mail = hub.makeMailService(for: space), let message = try await mail.message(id: messageID) else { throw MailInlineImageError.unavailable }
+        guard let mail = spaceScope.makeMailService(), let message = try await mail.message(id: messageID) else { throw MailInlineImageError.unavailable }
         var candidates = try await mail.attachments(messageId: messageID).filter { $0.contentId.flatMap(Self.contentID) == key }
         if candidates.isEmpty {
             // Coalesce repair across different CID requests. Retrying explicitly

@@ -18,9 +18,9 @@ struct NotesToolsView: View {
                 Section(L.string("notes.pipeline")) {
                     Text(L.string("notes.pipeline.hint")).foregroundStyle(.secondary)
                     Text(L.string("notes.batch.hint")).font(.caption)
-                    Button(String(format: L.string("notes.batch.enqueue"), model.batchSelection.count)) { model.enqueueBatch() }.disabled(model.batchSelection.isEmpty || model.busy || model.recording)
+                    Button(String(format: L.string("notes.batch.enqueue"), model.batchSelection.count)) { model.enqueueBatch() }.disabled(!model.notes.contains { model.batchSelection.contains($0.id) && model.state(for: $0).canProcess } || model.busy || model.recording)
                     Button(L.string("notes.batch.resume")) { model.resumeBatch() }.disabled(model.busy || model.recording || !model.workflows.contains(where: { !$0.finished }))
-                    Button(L.string("notes.pipeline.text")) { model.enqueueWorkflow(mediaID: nil) }.disabled(model.draft == nil || model.busy || model.recording)
+                    Button(L.string("notes.pipeline.text")) { model.enqueueWorkflow(mediaID: nil) }.disabled(model.selectedState?.canProcess != true || model.busy || model.recording)
                     ForEach(model.workflows.filter { !$0.finished }) { job in
                         HStack {
                             Text(job.noteID == model.draft?.id ? (model.draft?.title ?? "") : String(job.noteID.uuidString.prefix(8)))
@@ -86,10 +86,15 @@ struct NotesToolsView: View {
                     Button(L.string("notes.protected.import")) { archiveMode = true }.disabled(model.busy || model.recording)
                     Text(L.string("notes.package.hint")).font(.caption).foregroundStyle(.secondary)
                     Button(L.string("notes.package.export")) { if !embedded { dismiss() }; model.exportPackage() }.disabled(model.draft == nil || model.busy || model.recording)
-                    Button(L.string("notes.package.import")) { if !embedded { dismiss() }; model.previewImport(legacy: false) }.disabled(model.busy || model.recording)
-                    Button(L.string("notes.legacy.import")) { if !embedded { dismiss() }; model.previewImport(legacy: true) }.disabled(model.busy || model.recording)
-                    Button(L.string("notes.legacy.collection")) { if !embedded { dismiss() }; model.previewLegacyCollection() }.disabled(model.busy || model.recording)
+                    Button(L.string("notes.package.import")) { model.previewImport(legacy: false) }.disabled(model.busy || model.recording)
+                    Button(L.string("notes.legacy.import")) { model.previewImport(legacy: true) }.disabled(model.busy || model.recording)
+                    Button(L.string("notes.legacy.collection")) { model.previewLegacyCollection() }.disabled(model.busy || model.recording)
                     Text(L.string("notes.legacy.hint")).font(.caption).foregroundStyle(.secondary)
+                    if !model.importFailures.isEmpty && model.pendingFileImport == nil {
+                        DisclosureGroup(L.format("notes.import.failures", model.importFailures.count)) {
+                            Text(model.importFailures.joined(separator: "\n")).textSelection(.enabled)
+                        }
+                    }
                 }
                 }
             }.formStyle(.grouped)
@@ -97,6 +102,9 @@ struct NotesToolsView: View {
             if let error = model.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
         }.padding(embedded ? 0 : 20).frame(width: embedded ? nil : 620, height: embedded ? nil : 620)
         .sheet(isPresented: Binding(get: { archiveMode != nil }, set: { if !$0 { archiveMode = nil } })) { NotesArchivePasswordView(model: model, importing: archiveMode ?? false) }
+        .sheet(item: $model.pendingFileImport, onDismiss: {
+            if model.pendingFileImport == nil { model.closeFileImport(keepReport: true) }
+        }) { package in NoteFileImportPreview(model: model, package: package) }
         .sheet(item: Binding(get: { embedded ? model.pendingImport : nil }, set: { model.pendingImport = $0 })) { package in NoteImportPreview(model: model, package: package) }
         .task { await model.loadTranscriptionSettings(); model.loadCaptureRecovery(); await model.loadWorkflows(); await model.loadCaptureReports(); await loadStorageSummary() }
         .onChange(of: model.pendingImport?.id) { if model.pendingImport != nil && !embedded { dismiss() } }

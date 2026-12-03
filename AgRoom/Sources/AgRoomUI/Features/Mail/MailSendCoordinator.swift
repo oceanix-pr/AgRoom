@@ -53,8 +53,8 @@ final class MailSendCoordinator {
     func isSending(draftID: UUID) -> Bool { inFlightDraftIds.contains(draftID) }
 
     /// 发送草稿：成功后刷新邮箱页列表；失败按四态返回，绝不把「已投递」报成失败。
-    func send(_ draft: MailDraft, space: AppSpace, hub: Hub) async -> MailSendOutcome {
-        guard let syncService = hub.makeMailSyncService(for: space) else {
+    func send(_ draft: MailDraft, space: AppSpace, spaceScope: SpaceScope) async -> MailSendOutcome {
+        guard let syncService = spaceScope.makeMailSyncService() else {
             return .failed(L.string("mail.error.serviceUnavailable"))
         }
         inFlightDraftIds.insert(draft.id)

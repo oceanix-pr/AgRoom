@@ -46,14 +46,14 @@ public struct SpaceSearchPreview: Sendable {
 /// packages, never the legacy skills table or another space's service.
 public struct SpaceSearchService: Sendable {
     public let space: AppSpace
-    private let queue: DatabaseQueue
+    private let queue: any DatabaseWriter
     private let catalogDirectory: URL?
     private let timeout: TimeInterval
 
-    public init(databaseQueue: DatabaseQueue, space: AppSpace, catalogDirectory: URL? = nil) {
+    public init(databaseQueue: any DatabaseWriter, space: AppSpace, catalogDirectory: URL? = nil) {
         self.init(databaseQueue: databaseQueue, space: space, catalogDirectory: catalogDirectory, timeout: 3)
     }
-    init(databaseQueue: DatabaseQueue, space: AppSpace, catalogDirectory: URL? = nil, timeout: TimeInterval) {
+    init(databaseQueue: any DatabaseWriter, space: AppSpace, catalogDirectory: URL? = nil, timeout: TimeInterval) {
         queue = databaseQueue; self.space = space; self.catalogDirectory = catalogDirectory; self.timeout = timeout
     }
 
@@ -164,6 +164,31 @@ public struct SpaceSearchService: Sendable {
         }
     }
 
+    private static let matchOptions: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+
+    static func installSearchFunctions(_ db: Database) {
+        db.add(function: DatabaseFunction("agroom_contains_folded", argumentCount: 2, pure: true) { values in
+            guard let text = String.fromDatabaseValue(values[0]), let word = String.fromDatabaseValue(values[1]) else { return false }
+            return text.range(of: word, options: matchOptions) != nil
+        })
+        db.add(function: DatabaseFunction("agroom_match_position", argumentCount: 2, pure: true) { values in
+            guard let text = String.fromDatabaseValue(values[0]), let word = String.fromDatabaseValue(values[1]),
+                  let range = text.range(of: word, options: matchOptions) else { return 0 }
+            // SQLite substr offsets count Unicode scalars, including combining marks.
+            return text.unicodeScalars.distance(from: text.startIndex, to: range.lowerBound) + 1
+        })
+        db.add(function: DatabaseFunction("agroom_title_rank", argumentCount: 2, pure: true) { values in
+            guard let title = String.fromDatabaseValue(values[0]), let word = String.fromDatabaseValue(values[1]) else { return 0 }
+            return titleRank(title, query: word)
+        })
+    }
+
+    private static func titleRank(_ title: String, query: String) -> Int {
+        guard let range = title.range(of: query, options: matchOptions) else { return 0 }
+        if range.lowerBound != title.startIndex { return 1 }
+        return range.upperBound == title.endIndex ? 3 : 2
+    }
+
     private func databaseHits(_ query: String, kind: SpaceSearchKind?, before: SpaceSearchHit?, limit: Int, includeHidden: Bool) async throws -> [SpaceSearchHit] {
         let kinds = SpaceSearchKind.allCases.filter { $0 != .skill && $0 != .app && (kind == nil || kind == $0) }
         guard !kinds.isEmpty else { return [] }
@@ -183,12 +208,11 @@ public struct SpaceSearchService: Sendable {
                     return try Row.fetchAll(db, sql: """
                         WITH needle(q) AS (VALUES(?)), source AS (\(sql)), matches AS (
                           SELECT kind,id,substr(title,1,240) AS title,
-                            substr(body,max(1,instr(lower(body),lower(q))-100),480) AS snippet,
+                            substr(body,max(1,agroom_match_position(body,q)-100),480) AS snippet,
                             modifiedAt,parentID,secondaryID,isEnabled,kind || ':' || id AS itemKey,
-                            instr(lower(body),lower(q))>0 AS bodyMatches,
-                            CASE WHEN lower(title)=lower(q) THEN 3 WHEN instr(lower(title),lower(q))=1 THEN 2
-                              WHEN instr(lower(title),lower(q))>0 THEN 1 ELSE 0 END AS rank
-                          FROM source,needle WHERE instr(lower(title),lower(q))>0 OR instr(lower(body),lower(q))>0
+                            agroom_contains_folded(body,q) AS bodyMatches,
+                            agroom_title_rank(title,q) AS rank
+                          FROM source,needle WHERE agroom_contains_folded(title,q) OR agroom_contains_folded(body,q)
                         ), grouped AS (
                           SELECT *,row_number() OVER (
                             PARTITION BY CASE WHEN kind='conversation' AND bodyMatches=0
@@ -216,16 +240,15 @@ public struct SpaceSearchService: Sendable {
     }
 
     private func makeHit(_ document: Document, query: String) -> SpaceSearchHit {
-        let rank = document.title.caseInsensitiveCompare(query) == .orderedSame ? 3 :
-            (document.title.lowercased().hasPrefix(query.lowercased()) ? 2 : (document.title.localizedCaseInsensitiveContains(query) ? 1 : 0))
-        let range = document.body.range(of: query, options: .caseInsensitive)
+        let rank = Self.titleRank(document.title, query: query)
+        let range = document.body.range(of: query, options: Self.matchOptions)
         let start = range.map { document.body.index($0.lowerBound, offsetBy: -100, limitedBy: document.body.startIndex) ?? document.body.startIndex } ?? document.body.startIndex
         return .init(space: space, kind: document.kind, sourceID: document.id, title: String(document.title.prefix(240)),
             snippet: String(document.body[start...].prefix(480)), modifiedAt: Date.fromDatabaseValue(document.modifiedAt.databaseValue) ?? document.modifiedAt, parentID: document.parentID,
             secondaryID: document.secondaryID, isEnabled: document.isEnabled, query: query, rank: rank)
     }
     private func matches(_ document: Document, query: String) -> Bool {
-        document.title.localizedCaseInsensitiveContains(query) || document.body.localizedCaseInsensitiveContains(query)
+        Self.titleRank(document.title, query: query) > 0 || document.body.range(of: query, options: Self.matchOptions) != nil
     }
     private static func precedes(_ lhs: SpaceSearchHit, _ rhs: SpaceSearchHit) -> Bool {
         if lhs.rank != rhs.rank { return lhs.rank > rhs.rank }
@@ -241,9 +264,9 @@ public struct SpaceSearchService: Sendable {
         }
         switch kind {
         case .conversation:
-            return select("CASE WHEN json_valid(m.payload) THEN json_extract(m.payload,'$.id') END", "s.title", "CASE WHEN json_valid(m.payload) THEN json_extract(m.payload,'$.content') END", "s.updatedAt",
+            return select("m.messageId", "s.title", "m.searchContent", "s.updatedAt",
                 from: "chat_messages m JOIN chat_sessions s ON s.id=m.sessionId", parent: "s.id",
-                condition: "\(visible) AND json_valid(m.payload) AND CASE WHEN json_valid(m.payload) THEN json_extract(m.payload,'$.id') END IS NOT NULL")
+                condition: "\(visible) AND m.messageId IS NOT NULL AND m.searchContent IS NOT NULL")
         case .knowledge:
             return select("id", "title", "content", "updatedAt", from: "knowledge_items", parent: "baseId", secondary: "folderId")
         case .memory:
@@ -277,7 +300,7 @@ public struct SpaceSearchService: Sendable {
             var result = Catalog()
             if kind == nil || kind == .skill {
                 do {
-                    let directory = try AppDirectory(url: root.appendingPathComponent("skills"), create: false)
+                    let directory = try SafeDirectoryHandle(url: root.appendingPathComponent("skills"), create: false)
                     let names = try directory.names(limit: 1_024).filter { $0.range(of: "^[a-z0-9]+(-[a-z0-9]+)*$", options: .regularExpression) != nil }.sorted()
                     var bytes = 0
                     for name in names where selectedID == nil || selectedID == name {
@@ -299,7 +322,7 @@ public struct SpaceSearchService: Sendable {
                         } catch is CancellationError { throw CancellationError() }
                         catch { result.unavailable.insert(.skill) }
                     }
-                } catch let error as NativeAppError where error.code == .missing {}
+                } catch SafeFileError.missing {}
                 catch is CancellationError { throw CancellationError() }
                 catch { result.unavailable.insert(.skill) }
             }

@@ -13,7 +13,7 @@ public struct MailFolderOperationReview: Sendable, Identifiable {
 public struct MailFolderRecoveryReview: Sendable, Identifiable {
     public enum Disposition: String, Sendable { case keepOriginal, applyObserved, resetCache, unavailable }
     public var id: UUID { record.id }
-    fileprivate let originQueue: DatabaseQueue
+    fileprivate let originQueue: any DatabaseWriter
     public let record: MailFolderMutationRecord
     public let disposition: Disposition
     public let resolvedAfter: [MailFolder]?

@@ -43,11 +43,11 @@ public enum NoteSystemSpeech {
                 }
             } onCancel: { Task { await analyzer.cancelAndFinishNow() } }
             let segments = await collector.snapshot()
-            await NoteInferenceGate.shared.release(ticket)
+            ticket.release()
             return .init(text: segments.map(\.text).joined(separator: "\n"), segments: segments)
         } catch {
             await analyzer.cancelAndFinishNow()
-            await NoteInferenceGate.shared.release(ticket)
+            ticket.release()
             throw error
         }
     }

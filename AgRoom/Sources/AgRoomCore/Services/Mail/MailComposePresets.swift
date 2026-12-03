@@ -4,7 +4,7 @@ import GRDB
 public enum MailComposePresetError: String, Error, Sendable { case invalid, capacity, duplicateName, changed }
 
 public struct MailSignatureSource: Identifiable, Sendable {
-    let database: DatabaseQueue
+    let database: any DatabaseWriter
     let account: MailAccount
     let folder: RemoteMailFolder
     let uidValidity: UInt32
@@ -17,19 +17,25 @@ public enum MailSignatureImportError: String, Error { case noText, changed }
 
 public struct MailSignaturePreview: Sendable, Equatable {
     public let text: String
+    public let styles: [MailStyleSpan]
+    public let attachments: [RemoteAttachment]
     public let suggestedRange: NSRange?
 
     init(body: RemoteMessageBody) throws {
         let plain = body.textBody?.trimmingCharacters(in: .newlines) ?? ""
+        let rawHTML = body.htmlBody ?? (MailFoundationAdapter.looksLikeHTML(plain) ? plain : nil)
+        let rich = try rawHTML.flatMap { $0.isEmpty ? nil : try MailRichText.html($0, includeImages: true) }
         let usePlain = !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !MailFoundationAdapter.looksLikeHTML(plain)
-        guard let readable = usePlain ? plain : MailAIContextService.htmlToText(body.htmlBody ?? plain), !readable.isEmpty else {
+        guard let readable = rich?.text ?? (usePlain ? plain : MailAIContextService.htmlToText(body.htmlBody ?? plain)), !readable.isEmpty else {
             throw MailSignatureImportError.noText
         }
-        text = readable.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        text = rich?.text ?? readable.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        styles = rich?.styles ?? []
+        attachments = body.attachments
         // Preselect only a delimited signature in the author's unquoted part.
         // With an unmarked corporate footer the user selects the exact lines.
         // Converting an HTML blockquote to text loses its quote depth.
-        guard usePlain else { suggestedRange = nil; return }
+        guard usePlain, rich == nil else { suggestedRange = nil; return }
         let quote = text.range(of: #"(?im)^[ \t]*(?:>|On [^\n]+ wrote:\s*$|在[^\n]+(?:写道|寫道)[：:]|-{2,}\s*(?:Original Message|Forwarded message|原始邮件|转发邮件|原始郵件|轉寄郵件)\s*-{2,}|(?:From|发件人|寄件者)[：:])"#, options: .regularExpression)
         let authored = text[..<(quote?.lowerBound ?? text.endIndex)]
         if let delimiter = authored.range(of: #"(?m)^--[ \t]*\n"#, options: .regularExpression),
@@ -52,8 +58,18 @@ public struct MailComposePreset: Codable, Sendable, Equatable, Identifiable {
     public var kind: Kind
     public var name: String
     public var body: String
-    public init(id: UUID = UUID(), kind: Kind, name: String, body: String) {
-        self.id = id; self.kind = kind; self.name = name; self.body = body
+    public var bodyStyles: [MailStyleSpan]
+    public var attachments: [MailDraftAttachment]
+    public init(id: UUID = UUID(), kind: Kind, name: String, body: String, bodyStyles: [MailStyleSpan] = [], attachments: [MailDraftAttachment] = []) {
+        self.id = id; self.kind = kind; self.name = name; self.body = body; self.bodyStyles = bodyStyles; self.attachments = attachments
+    }
+    private enum CodingKeys: String, CodingKey { case id, kind, name, body, bodyStyles, attachments }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(id: try c.decode(UUID.self, forKey: .id), kind: try c.decode(Kind.self, forKey: .kind),
+            name: try c.decode(String.self, forKey: .name), body: try c.decode(String.self, forKey: .body),
+            bodyStyles: try c.decodeIfPresent([MailStyleSpan].self, forKey: .bodyStyles) ?? [],
+            attachments: try c.decodeIfPresent([MailDraftAttachment].self, forKey: .attachments) ?? [])
     }
 }
 
@@ -70,8 +86,13 @@ public struct MailComposePresets: Codable, Sendable, Equatable {
                   item.name.rangeOfCharacter(from: .controlCharacters) == nil, !item.body.contains("\0"),
                   !item.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MailComposePresetError.invalid }
             guard item.body.utf8.count <= 32 * 1024 else { throw MailComposePresetError.capacity }
+            try MailStyleSpan.validate(item.bodyStyles, text: item.body)
+            try MailDraftAttachment.validate(item.attachments)
+            try MailRichText(text: item.body, styles: item.bodyStyles).validateImages(item.attachments)
             bytes += item.name.utf8.count + item.body.utf8.count
-            guard bytes <= 1024 * 1024 else { throw MailComposePresetError.capacity }
+            bytes += item.attachments.reduce(0) { $0 + $1.data.count }
+            bytes += try JSONEncoder().encode(item.bodyStyles).count
+            guard bytes <= 6 * 1024 * 1024 else { throw MailComposePresetError.capacity }
             let key = item.kind.rawValue + ":" + item.name.folding(options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
             guard names.insert(key).inserted else { throw MailComposePresetError.duplicateName }
         }

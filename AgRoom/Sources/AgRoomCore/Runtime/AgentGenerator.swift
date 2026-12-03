@@ -109,20 +109,13 @@ public struct AgentGenerator: Sendable {
 
     /// 容错链：剥思考标签/围栏 → 双重编码解包 → 多候选平衡花括号截取 → 枚举校验收敛
     static func decode(_ raw: String) throws -> AgentDraft {
-        var text = SkillGenerator.stripReasoningBlocks(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("```") {
-            text = text
-                .replacingOccurrences(of: "```json", with: "")
-                .replacingOccurrences(of: "```JSON", with: "")
-                .replacingOccurrences(of: "```", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        var text = StructuredModelOutput.cleaned(raw)
         // 双重编码：整体是一个 JSON 字符串字面量 → 解一层再走常规链
         if text.hasPrefix("\""), let data = text.data(using: .utf8),
            let inner = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? String {
             text = inner.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let candidates = SkillGenerator.extractTopLevelJSONCandidates(from: text)
+        let candidates = StructuredModelOutput.extractTopLevelJSONCandidates(from: text)
         for candidate in candidates {
             if let draft = Self.parseCandidate(candidate) {
                 return draft

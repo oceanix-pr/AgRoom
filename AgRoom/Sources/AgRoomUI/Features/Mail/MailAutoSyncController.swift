@@ -17,7 +17,7 @@ private final class MailForegroundNotifications: NSObject, UNUserNotificationCen
 @MainActor @Observable
 final class MailAutoSyncController {
     private static var monitorOwners: [ObjectIdentifier: UUID] = [:]
-    private let hub: Hub
+    private let spaceScope: SpaceScope
     private let space: AppSpace
     private(set) var settings = MailAutoSyncSettings()
     private(set) var isSaving = false
@@ -34,14 +34,18 @@ final class MailAutoSyncController {
     var makeSyncService: @MainActor () -> MailSyncService?
     var notificationSink: (@MainActor (Int) async -> Void)?
 
-    init(hub: Hub, space: AppSpace) {
-        self.hub = hub; self.space = space; makeSyncService = { hub.makeMailSyncService(for: space) }
+    convenience init(hub: Hub, space: AppSpace) {
+        self.init(spaceScope: hub.scope(for: space), space: space)
+    }
+
+    init(spaceScope: SpaceScope, space: AppSpace) {
+        self.spaceScope = spaceScope; self.space = space; makeSyncService = { spaceScope.makeMailSyncService() }
     }
 
     func load() async {
         let revision = settingsRevision
         do {
-            let value = try await hub.makeProductPreferencesService(for: space)?.load(MailAutoSyncSettings.self, key: "mail.autoSync") ?? .init()
+            let value = try await spaceScope.makeProductPreferencesService()?.load(MailAutoSyncSettings.self, key: "mail.autoSync") ?? .init()
             try value.validate()
             guard settingsRevision == revision else { return }
             if value != settings {
@@ -70,8 +74,8 @@ final class MailAutoSyncController {
                 let allowed = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
                 if !allowed { updated.notifications = false; error = L.string("mail.autoSync.notificationDenied") }
             }
-            guard hub.spaceStore.current == space, !Task.isCancelled else { return }
-            guard let prefs = hub.makeProductPreferencesService(for: space) else { throw MailSearchError.unavailable }
+            guard spaceScope.isCurrent && spaceScope.space == space, !Task.isCancelled else { return }
+            guard let prefs = spaceScope.makeProductPreferencesService() else { throw MailSearchError.unavailable }
             if updated.enabled && !old.enabled { try await prefs.save(MailAutoSyncBaseline(), key: "mail.autoSync.baseline") }
             try await prefs.save(updated, key: "mail.autoSync")
             generation = UUID(); transfer?.cancel(); transfer = nil; isSyncing = false
@@ -82,24 +86,24 @@ final class MailAutoSyncController {
     /// Owned by the main window, rather than the mailbox page. Every pass builds
     /// fresh services for this fixed space and uses the existing account leases.
     func monitor() async {
-        while monitorID != nil, !Task.isCancelled, hub.spaceStore.current == space {
+        while monitorID != nil, !Task.isCancelled, spaceScope.isCurrent && spaceScope.space == space {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
         }
-        guard !Task.isCancelled, hub.spaceStore.current == space else { return }
+        guard !Task.isCancelled, spaceScope.isCurrent && spaceScope.space == space else { return }
         let id = UUID(); monitorID = id
-        guard let queue = hub.spaceStore.queue(for: space) else { monitorID = nil; return }
+        guard let queue = spaceScope.database else { monitorID = nil; return }
         let owner = ObjectIdentifier(queue)
         defer {
             if Self.monitorOwners[owner] == id { Self.monitorOwners[owner] = nil }
             if monitorID == id { stop(); monitorID = nil }
         }
-        while Self.monitorOwners[owner] != nil, !Task.isCancelled, hub.spaceStore.current == space {
+        while Self.monitorOwners[owner] != nil, !Task.isCancelled, spaceScope.isCurrent && spaceScope.space == space {
             do { try await Task.sleep(for: .seconds(10)) } catch { return }
         }
-        guard !Task.isCancelled, hub.spaceStore.current == space else { return }
+        guard !Task.isCancelled, spaceScope.isCurrent && spaceScope.space == space else { return }
         Self.monitorOwners[owner] = id
         await load()
-        while !Task.isCancelled, hub.spaceStore.current == space, monitorID == id {
+        while !Task.isCancelled, spaceScope.isCurrent && spaceScope.space == space, monitorID == id {
             await load()
             if settingsValid, settings.enabled, !isSaving, !isSyncing, (nextAttempt ?? .distantPast) <= Date() {
                 let epoch = generation
@@ -117,8 +121,8 @@ final class MailAutoSyncController {
         isSyncing = true; failures = [:]
         defer { if generation == epoch { isSyncing = false } }
         do {
-            guard let prefs = hub.makeProductPreferencesService(for: space), let accounts = hub.makeMailAccountService(for: space),
-                  let mail = hub.makeMailService(for: space) else { throw MailSearchError.unavailable }
+            guard let prefs = spaceScope.makeProductPreferencesService(), let accounts = spaceScope.makeMailAccountService(),
+                  let mail = spaceScope.makeMailService() else { throw MailSearchError.unavailable }
             let owners = try await accounts.getAll().filter { !$0.isLocalArchive && $0.isEnabled }
             var baseline = try await prefs.load(MailAutoSyncBaseline.self, key: "mail.autoSync.baseline") ?? .init()
             guard baseline.stamps.count <= 10_000 else { throw MailSearchError.capacity }
@@ -127,7 +131,7 @@ final class MailAutoSyncController {
             var newUnread = 0
             for account in owners {
                 try Task.checkCancellation()
-                guard generation == epoch, hub.spaceStore.current == space, settings.enabled else { return }
+                guard generation == epoch, spaceScope.isCurrent && spaceScope.space == space, settings.enabled else { return }
                 do {
                     let fingerprint = try Self.fingerprint(account)
                     let old = try await mail.observeInbox(accountID: account.id, since: [:])
@@ -154,12 +158,12 @@ final class MailAutoSyncController {
                 catch { if generation == epoch { failures[account.id] = MailErrorText.message(for: error) } }
             }
             try Task.checkCancellation()
-            guard generation == epoch, hub.spaceStore.current == space else { return }
+            guard generation == epoch, spaceScope.isCurrent && spaceScope.space == space else { return }
             guard baseline.stamps.count <= 10_000 else { throw MailSearchError.capacity }
             // Save watermarks before notifying: a transient notification failure
             // must not repeatedly announce the same already observed mail.
             try await prefs.save(baseline, key: "mail.autoSync.baseline")
-            guard generation == epoch, hub.spaceStore.current == space, !Task.isCancelled else { return }
+            guard generation == epoch, spaceScope.isCurrent && spaceScope.space == space, !Task.isCancelled else { return }
             lastSynced = Date(); nextAttempt = Date().addingTimeInterval(Double(settings.intervalMinutes * 60))
             NotificationCenter.default.post(name: .mailDataChanged, object: nil)
             if newUnread > 0, settings.notifications { await notify(newUnread, epoch: epoch) }
@@ -173,14 +177,14 @@ final class MailAutoSyncController {
     }
 
     private func notify(_ count: Int, epoch: UUID) async {
-        guard generation == epoch, settings.notifications, hub.spaceStore.current == space, !Task.isCancelled else { return }
+        guard generation == epoch, settings.notifications, spaceScope.isCurrent && spaceScope.space == space, !Task.isCancelled else { return }
         if let notificationSink { await notificationSink(count); return }
         let center = UNUserNotificationCenter.current()
         let authorization = await center.notificationSettings().authorizationStatus
         guard authorization == .authorized || authorization == .provisional else {
             if generation == epoch { error = L.string("mail.autoSync.notificationDenied") }; return
         }
-        guard generation == epoch, settings.notifications, hub.spaceStore.current == space, !Task.isCancelled else { return }
+        guard generation == epoch, settings.notifications, spaceScope.isCurrent && spaceScope.space == space, !Task.isCancelled else { return }
         let content = UNMutableNotificationContent()
         content.title = L.string("mail.autoSync.notificationTitle")
         content.subtitle = L.string(space.nameKey)

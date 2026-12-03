@@ -64,6 +64,9 @@ struct ThoughtSection: View {
 struct MessageBubble: View {
     let message: ChatMessage
     let space: AppSpace
+    var streamingBuffer: StreamingMessageBuffer? = nil
+    private var visibleText: String { streamingBuffer?.content ?? message.content }
+    private var visibleThoughts: String? { streamingBuffer?.thoughts ?? message.thoughts }
     var isRunning: Bool = false
     /// 流式输出使用同一 Markdown 解析链路，后台解析完整累计快照
     var isStreaming: Bool = false
@@ -92,7 +95,7 @@ struct MessageBubble: View {
 
     /// 问句气泡实际显示文本（覆盖优先，与复制行为一致）
     private var displayedQuestion: String {
-        questionOverride ?? message.content
+        questionOverride ?? visibleText
     }
 
     /// 图片浏览器当前展示的附件
@@ -132,14 +135,22 @@ struct MessageBubble: View {
     }
 
     /// 时间戳格式化缓存（主线程访问）：key = 消息 id
-    private static nonisolated(unsafe) var timestampCache: [UUID: (Date, String)] = [:]
+    @MainActor private static var timestampCache: [UUID: (Date, String)] = [:]
+
+    @MainActor private static var timestampOrder: [UUID] = []
 
     @MainActor private static func cachedTimestamp(_ id: UUID, _ date: Date) -> String {
         if let cached = timestampCache[id], cached.0 == date {
             return cached.1
         }
         let text = AppDate.string(from: date)
-        if timestampCache.count > 512 { timestampCache.removeAll() }
+        if timestampCache[id] == nil {
+            if timestampOrder.count >= 512 {
+                for old in timestampOrder.prefix(256) { timestampCache.removeValue(forKey: old) }
+                timestampOrder.removeFirst(256)
+            }
+            timestampOrder.append(id)
+        }
         timestampCache[id] = (date, text)
         return text
     }
@@ -150,11 +161,11 @@ struct MessageBubble: View {
     /// 思维链区块独立于气泡主体，照常显示
     private var shouldShowBubble: Bool {
         // 调度中占位（旋转指示器）需要气泡
-        if isRunning && message.content.isEmpty { return true }
+        if isRunning && visibleText.isEmpty { return true }
         if message.role == .user {
             return !displayedQuestion.isEmpty || !(message.attachments ?? []).isEmpty
         }
-        return !message.content.isEmpty || !(message.attachments ?? []).isEmpty
+        return !visibleText.isEmpty || !(message.attachments ?? []).isEmpty
     }
 
     @ViewBuilder
@@ -164,7 +175,7 @@ struct MessageBubble: View {
         } else {
             VStack(alignment: message.role == .user ? .trailing : .leading, spacing: MeetSpacing.sm) {
                 // 模型返回的推理文本与工具轮叙述可展开；没有文本时不显示空区块。
-                if let thoughts = message.thoughts, !thoughts.isEmpty {
+                if let thoughts = visibleThoughts, !thoughts.isEmpty {
                     ThoughtSection(text: thoughts, isStreaming: isStreaming)
                 }
                 if shouldShowBubble {
@@ -172,7 +183,7 @@ struct MessageBubble: View {
                         userContent
                     } else {
                         bubbleSurface {
-                            if message.content.isEmpty && isRunning {
+                            if visibleText.isEmpty && isRunning {
                                 HStack(spacing: 6) {
                                     ProgressView()
                                         .controlSize(.small)
@@ -183,7 +194,7 @@ struct MessageBubble: View {
                                 .padding(.vertical, 2)
                             } else if message.role == .assistant {
                                 // 同一个视图身份贯穿流式与终态，保留文档上下文和测量缓存。
-                                MarkdownView(text: message.content, streaming: isStreaming, documentID: message.id.uuidString, sourceContext: markdownContext)
+                                MarkdownView(text: visibleText, streaming: isStreaming, documentID: message.id.uuidString, sourceContext: markdownContext)
                                 if let attachments = message.attachments, !attachments.isEmpty {
                                     attachmentRow(attachments)
                                 }
@@ -303,7 +314,7 @@ struct MessageBubble: View {
     }
 
     /// 参与方缓存（主线程访问，无需加锁）：key = 消息 id，value = (trace 条数, 结果)
-    private static nonisolated(unsafe) var partiesCache: [UUID: (count: Int, parties: [InvolvedParty])] = [:]
+    @MainActor private static var partiesCache: [UUID: (count: Int, parties: [InvolvedParty])] = [:]
 
     /// 参与方徽章行：最多 3 个，超出显示「+N」按钮，点击浮窗列出全部
     @ViewBuilder
@@ -375,10 +386,10 @@ struct MessageBubble: View {
     /// 无输出但带思考/轨迹的轮次（中止场景）同样显示：用量、轨迹、重试均可用
     @ViewBuilder
     private var actionBar: some View {
-        if !message.content.isEmpty
+        if !visibleText.isEmpty
             || !(message.attachments ?? []).isEmpty
             || (message.role == .assistant
-                && (!(message.thoughts ?? "").isEmpty || !(message.trace ?? []).isEmpty)) {
+                && (!(visibleThoughts ?? "").isEmpty || !(message.trace ?? []).isEmpty)) {
             HStack(spacing: 12) {
                 if message.role == .assistant {
                     variationSwitcher
@@ -414,7 +425,7 @@ struct MessageBubble: View {
                     .disabled(isBusy)
                 } else if message.role == .error {
                     variationSwitcher
-                    copyButton(message.content)
+                    copyButton(visibleText)
                     Button(action: { onRetryAnswer?(message.id) }) {
                         Label(L.string("chat.action.retry"), systemImage: "arrow.clockwise")
                     }
@@ -505,7 +516,7 @@ struct MessageBubble: View {
 
     /// 与参考入口共用普通按钮样式，复制当前回答版本的 Markdown 原文。
     private var answerCopyButton: some View {
-        copyButton(message.content)
+        copyButton(visibleText)
     }
 
     private func copyText(_ text: String) {
@@ -545,7 +556,7 @@ struct MessageBubble: View {
     }
 
     private func startEditing() {
-        editText = message.content
+        editText = visibleText
         isEditing = true
     }
 

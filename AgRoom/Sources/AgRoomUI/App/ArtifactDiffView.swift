@@ -5,20 +5,21 @@ struct ArtifactDiffView: View {
     let comparison: TaskArtifactComparison
     var height: CGFloat? = 300
     var onExpand: (() -> Void)? = nil
+    var heading: String? = nil
     @State private var sideBySide = false
     @State private var selectedHunk = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: MeetSpacing.sm) {
             HStack {
-                Text(L.string(comparison.interleaved ? "product.artifact.diff.step" : "product.artifact.diff.range"))
+                Text(heading ?? L.string(comparison.interleaved ? "product.artifact.diff.step" : "product.artifact.diff.range"))
                     .font(MeetTypography.secondary).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
                 if comparison.state == .available {
                     Picker(L.string("product.artifact.diff.layout"), selection: $sideBySide) {
                         Text(L.string("product.artifact.diff.unified")).tag(false)
                         Text(L.string("product.artifact.diff.split")).tag(true)
-                    }.pickerStyle(.segmented).frame(width: 190, height: 26)
+                    }.pickerStyle(.segmented).labelsHidden().frame(width: 190, height: 26)
                 }
                 if let onExpand {
                     Button(action: onExpand) {

@@ -7,7 +7,7 @@ public enum NotesLifecycle {
     private static var entries: [Entry] = []
     private static var active: [ObjectIdentifier:NotesModel] = [:]
     static func setActive(_ model: NotesModel, active isActive: Bool) { active[ObjectIdentifier(model)] = isActive ? model : nil }
-    static func retained(space: AppSpace, hub: Hub) -> NotesModel? { active.values.first { $0.space == space && $0.hub === hub } }
+    static func retained(space: AppSpace, spaceScope: SpaceScope) -> NotesModel? { active.values.first { $0.space == space && $0.spaceScope.namespace == spaceScope.namespace } }
     static func register(_ model: NotesModel) { entries.removeAll { $0.model == nil }; entries.append(Entry(model)) }
     public static func prepareForTermination() async -> Bool {
         entries.removeAll { $0.model == nil }

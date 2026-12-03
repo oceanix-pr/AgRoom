@@ -106,6 +106,8 @@ final class KnowledgeImportModel {
             guard accepts(ticket), let current = rows.firstIndex(where: { $0.id == id }) else { return }
             let total = rows.filter { $0.id != id }.reduce(0) { $0 + ($1.preview?.extraction.content.utf8.count ?? 0) }
             guard total + preview.extraction.content.utf8.count <= 16 * 1024 * 1024 else { throw KnowledgeImportError.tooLarge }
+            let assetBytes = rows.filter { $0.id != id }.reduce(0) { $0 + ($1.preview?.extraction.pendingAssets.reduce(0) { $0 + $1.contents.count } ?? 0) }
+            guard assetBytes + preview.extraction.pendingAssets.reduce(0, { $0 + $1.contents.count }) <= KnowledgeAsset.maximumBatchBytes else { throw KnowledgeImportError.imageLimit }
             rows[current].preview = preview; rows[current].state = .ready
             rows[current].decision = [.new, .update].contains(preview.disposition) ? .save : .skip
             try await service.setTaskState(id: id, state: .queued)
@@ -351,7 +353,15 @@ struct KnowledgeImportSheet: View {
                             }
                             VStack(alignment: .leading) {
                                 Text(L.string("knowledge.import.extractedBody")).font(.caption.bold())
-                                KnowledgeImportText(text: preview.extraction.content, identity: preview.id.uuidString)
+                                if preview.extraction.pendingAssets.isEmpty {
+                                    KnowledgeImportText(text: preview.extraction.content, identity: preview.id.uuidString)
+                                } else {
+                                    ScrollView {
+                                        MarkdownView(text: preview.extraction.content, documentID: preview.id.uuidString,
+                                            sourceContext: .scoped(to: model.service.space).includingKnowledgeAssets(
+                                                model.service.assetReader(itemID: preview.existingItem?.id ?? preview.id, pending: preview.extraction.pendingAssets)))
+                                    }
+                                }
                             }
                         }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -424,6 +434,7 @@ struct KnowledgeImportSheet: View {
         case "ocr": return page == 0 ? L.string("knowledge.import.warning.ocrImage") : L.format("knowledge.import.warning.ocr", page)
         case "blank": return L.format("knowledge.import.warning.blank", page)
         case "noTextLayer": return L.format("knowledge.import.warning.noTextLayer", page)
+        case "imageWithoutText": return L.string("knowledge.import.warning.imageWithoutText")
         default: return L.string("knowledge.import.warnings")
         }
     }

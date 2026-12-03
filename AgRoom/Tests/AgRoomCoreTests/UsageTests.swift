@@ -278,14 +278,17 @@ struct ChatReasoningUsageTests {
         var updated = initial; updated.record(280)
         model.handleReasoningUsage(updated, runID: run.id)
         model.handleReasoningUsage(initial, runID: run.id)
-        #expect(model.sessions[0].messages[0].reasoningTokenUsage == updated)
+        #expect(run.streaming.snapshot(model.sessions[0].messages[0]).reasoningTokenUsage == updated)
+        #expect(model.sessions[0].messages[0].reasoningTokenUsage == nil)
         #expect(model.sessions[1].messages[0].reasoningTokenUsage == nil)
         model.finishRun(run: run)
         model.handleReasoningUsage(updated, runID: otherRun.id)
         model.handleReasoningUsage(initial, runID: run.id)
         #expect(model.sessions[0].messages[0].reasoningTokenUsage == updated)
-        #expect(model.sessions[1].messages[0].reasoningTokenUsage == updated)
+        #expect(otherRun.streaming.snapshot(model.sessions[1].messages[0]).reasoningTokenUsage == updated)
+        #expect(model.sessions[1].messages[0].reasoningTokenUsage == nil)
         model.finishRun(run: otherRun)
+        #expect(model.sessions[1].messages[0].reasoningTokenUsage == updated)
     }
 
 }

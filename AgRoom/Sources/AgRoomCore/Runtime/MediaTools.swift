@@ -1,5 +1,72 @@
 import Foundation
 
+/// One instance per foreground run. Only bounded JPEGs go to the next model request.
+/// The tool trace contains timestamps, never base64, and no output path is accepted.
+actor VideoFramesTool: DispatcherTool {
+    nonisolated let definition = ToolDefinition(
+        name: "video_frames",
+        description: "Inspect a local MOV, MP4 or M4V recording as timestamped still images. Read-only. "
+            + "Omit seconds for an overview or give one time in seconds to inspect a specific moment. "
+            + "Use for workspace videos or for details between the samples supplied with an attachment. No audio.",
+        parametersSchemaJSON: #"{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to a readable local video"},"seconds":{"type":"number","minimum":0,"description":"Optional position before the end of the video"}},"required":["path"],"additionalProperties":false}"#
+    )
+    nonisolated let requiresConfirmation = false
+    nonisolated let sideEffectClass = ToolSideEffectClass.readOnly
+    private let files: FileAreaService
+    private let space: AppSpace
+    private let gate = AsyncFairGate()
+    private var remainingFrames = 12
+    private var remainingBytes = 8 * 1024 * 1024
+
+    init(files: FileAreaService, space: AppSpace) {
+        self.files = files
+        self.space = space
+    }
+
+    private nonisolated func arguments(_ json: String) throws -> (path: String, seconds: Double?) {
+        let args = ToolArguments.parse(json)
+        guard Set(args.keys).isSubset(of: ["path", "seconds"]), let path = args["path"] as? String,
+              !path.utf8.contains(0), let url = FileAreaService.expandHome(path),
+              !url.pathComponents.contains(".."), ["mov", "mp4", "m4v"].contains(url.pathExtension.lowercased()) else {
+            throw ToolExecutionFailure(message: "Provide the absolute path of a local MOV, MP4 or M4V file.")
+        }
+        guard let value = args["seconds"] else { return (url.path, nil) }
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite, number.doubleValue >= 0, number.doubleValue < 28_800 else {
+            throw ToolExecutionFailure(message: "seconds must be a nonnegative number within the recording.")
+        }
+        return (url.path, number.doubleValue)
+    }
+
+    nonisolated func validateArguments(argumentsJSON: String) throws { _ = try arguments(argumentsJSON) }
+    nonisolated func readTargets(argumentsJSON: String) -> [String] {
+        (try? arguments(argumentsJSON)).map { [$0.path] } ?? []
+    }
+
+    func execute(argumentsJSON: String) async throws -> String {
+        let input = try arguments(argumentsJSON)
+        guard files.scopedRoots != nil else { throw FileAreaService.AreaError.unsafePath }
+        let lease = try await gate.acquire()
+        defer { lease.release() }
+        guard remainingFrames > 0, remainingBytes > 0 else {
+            throw ToolExecutionFailure(message: "Video sample budget reached. Use the frames already provided.")
+        }
+        do {
+            let sample = try await ConversationVideo.read(path: input.path, files: files, space: space,
+                seconds: input.seconds, limit: remainingFrames, byteLimit: remainingBytes)
+            try Task.checkCancellation()
+            remainingFrames -= sample.frames.count
+            remainingBytes -= sample.byteCount
+            ToolArtifactCapture.current?.modelImages = sample.images
+            return sample.summary
+        } catch let error as FileAreaService.AreaError { throw error }
+        catch {
+            try Task.checkCancellation()
+            throw ToolExecutionFailure(message: "Could not decode the requested sample. Check the timestamp and use a readable, self-contained MOV/MP4/M4V up to 256 MiB and 8 hours.")
+        }
+    }
+}
+
 // MARK: - OCR Tool
 
 /// 调度工具：OCR 识别图片文字（系统 Vision 引擎，简体中文 + 英文，只读免确认）
@@ -27,7 +94,7 @@ public struct OCRTool: DispatcherTool {
         guard !path.isEmpty else {
             throw ToolExecutionFailure(message: "ocr_recognize requires a 'path' argument.")
         }
-        let url = try fileAreaService.resolveManaged(path)
+        let url = try fileAreaService.resolveReadable(path)
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw ToolExecutionFailure(message: "Image file not found: \(url.path)")
         }
@@ -71,7 +138,7 @@ public struct TranscribeAudioTool: DispatcherTool {
         let args = ToolArguments.parse(argumentsJSON)
         let path = ToolArguments.string(args, "path").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else { return "transcribe_audio requires a 'path' argument." }
-        let url = try fileAreaService.resolveManaged(path)
+        let url = try fileAreaService.resolveReadable(path)
         // 授权预检：未授权时系统会弹窗并阻塞识别，这里直接返回指引
         switch TranscriptionService.authorizationStatus {
         case .authorized:

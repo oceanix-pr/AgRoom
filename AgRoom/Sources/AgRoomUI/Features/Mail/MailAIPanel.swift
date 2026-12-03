@@ -360,7 +360,7 @@ struct MailAIPanel: View {
               !viewModel.isSendLocked,
               !viewModel.isBusy else { return false }
         if viewModel.activeAIKind == .polish {
-            return !viewModel.bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return !viewModel.authoredBodyForAI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         return true
     }

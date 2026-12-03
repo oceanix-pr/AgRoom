@@ -57,7 +57,7 @@ enum BrowserKnowledgeSaveOperation {
 /// 内置浏览器：多标签、持久化存储（登录态跨启动保留）、HTTP 警示、正文一键存为知识条目。
 /// 标签管理在 BrowserService：与调度 Agent 浏览器工具共用同一批标签与登录会话
 public struct BrowserView: View {
-    let hub: Hub
+    private let spaceScope: SpaceScope
     private let space: AppSpace
 
     /// 当前空间的浏览器服务（标签与登录态按空间隔离；空间切换时本视图按 .id 重建）
@@ -68,8 +68,12 @@ public struct BrowserView: View {
     @State private var saveTask: Task<Void, Never>?
 
     public init(hub: Hub) {
-        let space = hub.spaceStore.current
-        self.hub = hub
+        self.init(scope: hub.scope(for: hub.spaceStore.current))
+    }
+
+    public init(scope spaceScope: SpaceScope) {
+        let space = spaceScope.space
+        self.spaceScope = spaceScope
         self.space = space
         _service = ObservedObject(wrappedValue: BrowserService.forSpace(space))
     }
@@ -95,6 +99,7 @@ public struct BrowserView: View {
                     .padding(.top, 4)
             }
             if let tab = activeTab {
+                if tab.blockedDialog { Text(L.string("browser.dialog.blocked")).font(.caption) }
                 WebViewRepresentable(tab: tab)
                     // 切换标签必须换视图身份：makeNSView 每身份只调一次，
                     // 不加 .id 会一直显示旧标签的 WKWebView
@@ -284,13 +289,13 @@ public struct BrowserView: View {
                     originSpace: originSpace,
                     source: originURL,
                     isCurrent: {
-                        hub.spaceStore.current == originSpace &&
+                        spaceScope.isCurrent &&
                         service.activeTabId == tab.id &&
                         (tab.webView.url?.absoluteString ?? tab.urlText) == originURL
                     },
                     title: { await evaluateString(tab, script: "document.title") ?? tab.title },
                     body: { await evaluateString(tab, script: "document.body.innerText") ?? "" },
-                    service: { hub.makeKnowledgeService(for: $0) }
+                    service: { $0 == spaceScope.space ? spaceScope.makeKnowledgeService() : nil }
                 )
                 switch result {
                 case .saved(let item):

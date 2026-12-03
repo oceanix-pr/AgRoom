@@ -73,7 +73,7 @@ public enum SettingsTab: String, CaseIterable, Hashable {
 
 /// 设置页使用分类列表与单一内容表单，避免 TabView + grouped Form 的 AppKit 布局环。
 public struct SettingsView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     private let space: AppSpace
     private let productPreferences: ProductPreferencesService?
 
@@ -165,16 +165,20 @@ public struct SettingsView: View {
     static let quickPromptsLimit = ProductPreferencesService.quickPromptsLimit
 
     public init(hub: Hub, initialTab: SettingsTab? = nil) {
-        self.hub = hub
-        self._notesModel = State(initialValue: NotesModel(hub: hub, space: hub.spaceStore.current))
-        self.space = hub.spaceStore.current
-        self.productPreferences = hub.makeProductPreferencesService(for: hub.spaceStore.current)
-        self._selectedTab = State(initialValue: initialTab ?? .general)
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current), initialTab: initialTab)
     }
 
-    init(hub: Hub, notesModel: NotesModel, initialTab: SettingsTab? = nil) {
-        self.init(hub: hub, initialTab: initialTab)
+    public init(spaceScope: SpaceScope, initialTab: SettingsTab? = nil) {
+        let space = spaceScope.space
+        self.init(spaceScope: spaceScope, notesModel: NotesLifecycle.retained(space: space, spaceScope: spaceScope) ?? NotesModel(spaceScope: spaceScope), initialTab: initialTab)
+    }
+
+    init(spaceScope: SpaceScope, notesModel: NotesModel, initialTab: SettingsTab? = nil) {
+        self.spaceScope = spaceScope
         self._notesModel = State(initialValue: notesModel)
+        self.space = spaceScope.space
+        self.productPreferences = spaceScope.makeProductPreferencesService()
+        self._selectedTab = State(initialValue: initialTab ?? .general)
     }
 
     public var body: some View {
@@ -203,7 +207,7 @@ public struct SettingsView: View {
                 else { NotesToolsView(model: notesModel, page: notePanel == "mcp" ? .mcp : .data, embedded: true) }
             }.frame(width: 680, height: 680)
         }
-        .onChange(of: hub.spaceStore.current) { _, _ in notePanel = nil }
+        .onChange(of: spaceScope.selectedSpace) { _, _ in notePanel = nil }
         .task { await load() }
         .task { await observeBackupJobs() }
         .confirmationDialog(L.string("product.prompts.legacy.title"), isPresented: $showingLegacyPromptMigration, titleVisibility: .visible) {
@@ -231,34 +235,34 @@ public struct SettingsView: View {
                 }
                 .padding(16)
                 Divider()
-                PythonEnvironmentTab(hub: hub)
-                    .id(hub.spaceStore.current)
+                PythonEnvironmentTab(spaceScope: spaceScope)
+                    .id(spaceScope.selectedSpace)
             }
             .frame(minWidth: 680, idealWidth: 760, minHeight: 560, idealHeight: 680)
         }
         .sheet(item: $mcpSettingsSpace) { space in
-            MCPSettingsView(service: hub.makeMCPServerConfigService(for: space), space: space)
+            MCPSettingsView(service: spaceScope.makeMCPServerConfigService(), space: space)
         }
-        .onChange(of: hub.spaceStore.current) { _, _ in mcpSettingsSpace = nil }
+        .onChange(of: spaceScope.selectedSpace) { _, _ in mcpSettingsSpace = nil }
         .sheet(isPresented: $showingNewProvider) {
-            ProviderFormSheet(hub: hub, provider: nil) {
+            ProviderFormSheet(spaceScope: spaceScope, provider: nil) {
                 showingNewProvider = false
                 Task { await load() }
             }
         }
         .sheet(item: $editingProvider) { provider in
-            ProviderFormSheet(hub: hub, provider: provider) {
+            ProviderFormSheet(spaceScope: spaceScope, provider: provider) {
                 editingProvider = nil
                 Task { await load() }
             }
         }
         .sheet(isPresented: $showingScriptPermissions) {
-            ScriptPermissionsView(hub: hub, space: hub.spaceStore.current)
+            ScriptPermissionsView(spaceScope: spaceScope)
         }
         .sheet(isPresented: $showingGlobalLegacyRecovery) {
             GlobalLegacyRecoverySheet(store: .standard)
         }
-        .onChange(of: hub.spaceStore.current) { _, _ in showingGlobalLegacyRecovery = false }
+        .onChange(of: spaceScope.selectedSpace) { _, _ in showingGlobalLegacyRecovery = false }
         .confirmationDialog(
             L.string("settings.provider.delete_confirm.title"),
             isPresented: Binding(
@@ -285,7 +289,7 @@ public struct SettingsView: View {
     }
 
     private var currentSpaceCaption: String {
-        L.format("settings.scope.space", L.string(hub.spaceStore.current.nameKey))
+        L.format("settings.scope.space", L.string(spaceScope.space.nameKey))
     }
 
     private var categoryList: some View {
@@ -327,7 +331,7 @@ public struct SettingsView: View {
         case .providers: providersTab
         case .notes: NotesSettingsView(model: notesModel)
         case .assistant: assistantTab
-        case .knowledge: KnowledgeEmbeddingSettingsView(hub: hub)
+        case .knowledge: KnowledgeEmbeddingSettingsView(scope: spaceScope)
         case .tools: toolsTab
         case .security: securityTab
         case .data: dataTab
@@ -443,6 +447,11 @@ public struct SettingsView: View {
             // 关于
             Section(L.string("settings.about")) {
                 LabeledContent(L.string("settings.version"), value: appVersion)
+                if Bundle.main.object(forInfoDictionaryKey: "AgRoomDistribution") as? String == "unnotarized-test" {
+                    Text(L.string("settings.distribution.unnotarized"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
@@ -454,7 +463,7 @@ public struct SettingsView: View {
                 Button(L.string("notes.portability")) { notePanel = "data" }
                 Text(L.string("notes.settings.data.hint")).font(.caption).foregroundStyle(.secondary)
             }
-            ProductMetricsSection(service: productPreferences, isCurrent: { hub.spaceStore.current == space })
+            ProductMetricsSection(service: productPreferences, isCurrent: { spaceScope.isCurrent })
             Section {
                 // 自动备份（F14）：每日启动时检查，所有空间出包到文稿并轮换
                 Toggle(isOn: $autoBackupEnabled) {
@@ -548,7 +557,7 @@ public struct SettingsView: View {
         return formatter.string(from: Date())
     }
 
-    private var backupService: BackupService? { hub.makeBackupService(for: space) }
+    private var backupService: BackupService? { spaceScope.makeBackupService() }
 
     /// 导出备份：NSSavePanel 选位置 → 提交 JobCenter 后台作业（打 zip + 进度 + 结果文案）
     private func exportBackup() {
@@ -566,7 +575,7 @@ public struct SettingsView: View {
         let includeExternal = includeExternalBackupFiles
         currentBackupJobId = JobCenter.shared.submit(
             name: L.string("jobs.backup.export.name"),
-            kind: "backup-export", space: space, origin: "settings", historyStore: hub.makeJobRunStore(for: space)
+            kind: "backup-export", space: space, origin: "settings", historyStore: spaceScope.makeJobRunStore()
         ) { ctx in
             let summary: BackupSummary
             do { summary = try await service.export(to: url, includeExternalWorkspaces: includeExternal, progress: { ctx.reportProgress($0) }) }
@@ -603,7 +612,7 @@ public struct SettingsView: View {
         backupStatus = L.string("settings.backup.inspecting")
         currentBackupJobId = JobCenter.shared.submit(
             name: L.string("jobs.backup.inspect.name"),
-            kind: "backup-inspect", space: space, origin: "settings", historyStore: hub.makeJobRunStore(for: space)
+            kind: "backup-inspect", space: space, origin: "settings", historyStore: spaceScope.makeJobRunStore()
         ) { ctx in
             let plan: RestorePlan
             do { plan = try await service.inspect(from: url) }
@@ -638,7 +647,7 @@ public struct SettingsView: View {
         backupStatus = L.string("settings.backup.working")
         currentBackupJobId = JobCenter.shared.submit(
             name: L.string("jobs.backup.restore.name"),
-            kind: "backup-restore", space: space, origin: "settings", historyStore: hub.makeJobRunStore(for: space)
+            kind: "backup-restore", space: space, origin: "settings", historyStore: spaceScope.makeJobRunStore()
         ) { ctx in
             let summary: RestoreSummary
             do {
@@ -887,7 +896,7 @@ public struct SettingsView: View {
                     Text(L.format("settings.capabilities.count", skills.filter(\.isEnabled).count, skills.count))
                         .foregroundStyle(.secondary)
                     Button(L.string("settings.capabilities.manageSkills")) {
-                        ProductRoute.open(space: hub.spaceStore.current, page: HubNavItem.tools.rawValue)
+                        ProductRoute.open(space: spaceScope.space, page: HubNavItem.tools.rawValue)
                     }
                 }
             }
@@ -896,7 +905,7 @@ public struct SettingsView: View {
                     Text(L.format("settings.capabilities.count", agents.filter(\.isEnabled).count, agents.count))
                         .foregroundStyle(.secondary)
                     Button(L.string("settings.capabilities.manageAgents")) {
-                        ProductRoute.open(space: hub.spaceStore.current, page: HubNavItem.agents.rawValue)
+                        ProductRoute.open(space: spaceScope.space, page: HubNavItem.agents.rawValue)
                     }
                 }
             }
@@ -916,7 +925,7 @@ public struct SettingsView: View {
                 Text(L.string("notes.mcp.hint")).font(.caption).foregroundStyle(.secondary)
             }
             Section {
-                Button(L.string("mcp.manage")) { mcpSettingsSpace = hub.spaceStore.current }
+                Button(L.string("mcp.manage")) { mcpSettingsSpace = spaceScope.space }
                 Text(L.string("mcp.description")).font(.caption).foregroundStyle(.secondary)
             } header: {
                 Text(L.string("mcp.title"))
@@ -1112,7 +1121,7 @@ public struct SettingsView: View {
             var updated = existing
             updated.isEnabled = enable
             Task {
-                try? await hub.providerService?.save(updated, apiKey: nil)
+                try? await spaceScope.providerService?.save(updated, apiKey: nil)
                 await load()
             }
             return
@@ -1142,7 +1151,7 @@ public struct SettingsView: View {
                     }
                     config.model = selected
                 }
-                try await hub.providerService?.save(config, apiKey: key.isEmpty ? nil : key)
+                try await spaceScope.providerService?.save(config, apiKey: key.isEmpty ? nil : key)
                 presetAPIKeys[preset] = nil
                 await load()
             } catch {
@@ -1176,7 +1185,7 @@ public struct SettingsView: View {
 
     private var modelParametersSection: some View {
         Section {
-            if let service = hub.providerService?.modelParameters {
+            if let service = spaceScope.providerService?.modelParameters {
                 ModelParameterSettingsView(providers: providers, service: service)
             }
         } header: {
@@ -1291,15 +1300,15 @@ public struct SettingsView: View {
 
     private func loadProviders() async {
         guard movingProviderID == nil else { return }
-        let ticket = UUID(), space = hub.spaceStore.current
+        let ticket = UUID()
         providerLoadID = ticket
         do {
-            guard let service = hub.providerService else { throw SpaceServiceError.encodingFailed }
+            guard let service = spaceScope.providerService else { throw SpaceServiceError.encodingFailed }
             let values = try await service.getAll()
-            guard !Task.isCancelled, providerLoadID == ticket, movingProviderID == nil, hub.spaceStore.current == space else { return }
+            guard !Task.isCancelled, providerLoadID == ticket, movingProviderID == nil, spaceScope.isCurrent else { return }
             if providers != values { providers = values }
         } catch {
-            guard !Task.isCancelled, providerLoadID == ticket, hub.spaceStore.current == space else { return }
+            guard !Task.isCancelled, providerLoadID == ticket, spaceScope.isCurrent else { return }
             errorMessage = L.string("error.database")
             showErrorAlert = true
         }
@@ -1309,25 +1318,25 @@ public struct SettingsView: View {
         guard movingProviderID == nil else { return }
         movingProviderID = provider.id
         providerLoadID = UUID() // Discard any read that started before the move.
-        let service = hub.providerService, space = hub.spaceStore.current
+        let service = spaceScope.providerService
         Task {
             defer { movingProviderID = nil }
             do {
                 guard let service else { throw SpaceServiceError.encodingFailed }
                 let values = try await service.move(id: provider.id, direction: direction)
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent else { return }
                 providers = values
             } catch {
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent else { return }
                 var messageKey = error is ProviderConfigService.OrderingError ? "settings.provider.order.changed" : "settings.provider.order.failed"
                 do {
                     if let service {
                         let values = try await service.getAll()
-                        guard hub.spaceStore.current == space else { return }
+                        guard spaceScope.isCurrent else { return }
                         providers = values
                     }
                 } catch { messageKey = "settings.provider.order.failed" }
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent else { return }
                 errorMessage = L.string(messageKey)
                 showErrorAlert = true
             }
@@ -1336,8 +1345,8 @@ public struct SettingsView: View {
 
     /// 当前空间的能力摘要使用后台快照，避免在主线程扫描技能目录。
     private func loadSkills() async {
-        guard let store = hub.makeSkillStore() else { skills = []; return }
-        skills = await store.listSnapshot()
+        guard let store = spaceScope.makeSkillStore() else { skills = []; return }
+        skills = await store.metadataSnapshot()
     }
 
     /// 自定义人设 AI 展开：一句话期望 → 完整人设描述（语气/格式/边界），覆盖原文本
@@ -1349,7 +1358,7 @@ public struct SettingsView: View {
         Task { @MainActor in
             defer { isExpandingPersona = false }
             do {
-                guard let provider = try await hub.makeActiveProvider(for: originSpace, source: "settings-assist") else {
+                guard let provider = try await spaceScope.makeActiveProvider(source: "settings-assist") else {
                     throw LLMError.providerUnavailable
                 }
                 let expanded = try await AIAssistGenerator(provider: provider).text(
@@ -1362,10 +1371,10 @@ public struct SettingsView: View {
                     """,
                     user: requirement
                 )
-                guard hub.spaceStore.current == originSpace, !Task.isCancelled else { return }
+                guard spaceScope.selectedSpace == originSpace, !Task.isCancelled else { return }
                 personaCustomText = expanded
             } catch {
-                if hub.spaceStore.current == originSpace {
+                if spaceScope.selectedSpace == originSpace {
                     errorMessage = L.actionableError(error, fallbackKey: "error.actionable.provider_connection")
                     showErrorAlert = true
                 }
@@ -1379,11 +1388,11 @@ public struct SettingsView: View {
         Task { @MainActor in
             defer { isGeneratingPrompts = false }
             do {
-                guard let provider = try await hub.makeActiveProvider(for: space, source: "settings-assist") else {
+                guard let provider = try await spaceScope.makeActiveProvider(source: "settings-assist") else {
                     throw LLMError.providerUnavailable
                 }
                 // 近期会话 user 消息采样（最多 60 条、每条截 80 字，控制注入体积）
-                let sessions = (try? await hub.makeSessionService(for: space)?.getAll()) ?? []
+                let sessions = (try? await spaceScope.makeSessionService()?.getAll()) ?? []
                 var userMessages: [String] = []
                 for session in sessions {
                     for message in session.messages where message.role == .user {
@@ -1406,7 +1415,7 @@ public struct SettingsView: View {
                         ? "(no chat history available — suggest generally useful prompts for a personal AI workspace)"
                         : samples
                 )
-                guard hub.spaceStore.current == space, !Task.isCancelled else { return }
+                guard spaceScope.isCurrent, !Task.isCancelled else { return }
                 let existing = Set(quickPrompts.map { $0.trimmingCharacters(in: .whitespaces) })
                 for item in items
                 where !existing.contains(item) && quickPrompts.count < Self.quickPromptsLimit {
@@ -1414,7 +1423,7 @@ public struct SettingsView: View {
                 }
                 saveQuickPrompts()
             } catch {
-                if hub.spaceStore.current == space {
+                if spaceScope.isCurrent {
                     errorMessage = L.actionableError(error, fallbackKey: "error.actionable.provider_connection")
                     showErrorAlert = true
                 }
@@ -1457,13 +1466,13 @@ public struct SettingsView: View {
 
     /// 加载当前空间智体摘要
     private func loadAgents() async {
-        agents = (try? await hub.makeAgentService()?.getAll()) ?? []
+        agents = (try? await spaceScope.makeAgentService()?.getAll()) ?? []
     }
 
     private func delete(_ provider: LLMProviderConfig) {
         Task {
             do {
-                try await hub.providerService?.delete(id: provider.id)
+                try await spaceScope.providerService?.delete(id: provider.id)
                 await load()
             } catch {
                 errorMessage = L.actionableError(error, fallbackKey: "error.actionable.provider_save")
@@ -1561,7 +1570,7 @@ enum ProviderPreset: String, CaseIterable {
 
 /// 提供者表单：端点强校验 + API Key 仅存 Keychain + 真实连接测试
 struct ProviderFormSheet: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     let provider: LLMProviderConfig?
     let onDone: () -> Void
 
@@ -1574,6 +1583,7 @@ struct ProviderFormSheet: View {
     @State private var model = ""
     @State private var apiKey = ""
     @State private var isEnabled = true
+    @State private var promptCachingEnabled = true
     @State private var isTesting = false
     @State private var testResultMessage: String?
     @State private var testSucceeded = false
@@ -1589,7 +1599,11 @@ struct ProviderFormSheet: View {
     @State private var showErrorAlert = false
 
     init(hub: Hub, provider: LLMProviderConfig?, onDone: @escaping () -> Void) {
-        self.hub = hub
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current), provider: provider, onDone: onDone)
+    }
+
+    init(spaceScope: SpaceScope, provider: LLMProviderConfig?, onDone: @escaping () -> Void) {
+        self.spaceScope = spaceScope
         self.provider = provider
         self.onDone = onDone
         _selectedPreset = State(initialValue: provider.flatMap { configuration in
@@ -1600,6 +1614,7 @@ struct ProviderFormSheet: View {
         _endpoint = State(initialValue: provider?.endpoint ?? "")
         _model = State(initialValue: provider?.model ?? "")
         _isEnabled = State(initialValue: provider?.isEnabled ?? true)
+        _promptCachingEnabled = State(initialValue: provider?.promptCachingEnabled ?? true)
     }
 
     var body: some View {
@@ -1644,6 +1659,8 @@ struct ProviderFormSheet: View {
                     text: $apiKey
                 )
                 Toggle(L.string("common.enabled"), isOn: $isEnabled)
+                Toggle(L.string("model.parameters.prompt_cache.automatic"), isOn: $promptCachingEnabled)
+                    .help(L.string("model.parameters.prompt_cache.help"))
 
                 // 能力检查：拉取提供方 /models 列表，点选填入 model 字段
                 HStack(spacing: 10) {
@@ -1784,9 +1801,10 @@ struct ProviderFormSheet: View {
             updated.endpoint = endpoint
             updated.model = model
             updated.isEnabled = isEnabled
+            updated.promptCachingEnabled = promptCachingEnabled
             return updated
         }
-        return LLMProviderConfig(name: name, endpoint: endpoint, model: model, isEnabled: isEnabled, alias: alias)
+        return LLMProviderConfig(name: name, endpoint: endpoint, model: model, isEnabled: isEnabled, alias: alias, promptCachingEnabled: promptCachingEnabled)
     }
 
     private func effectiveAPIKey() -> String {
@@ -1878,7 +1896,7 @@ struct ProviderFormSheet: View {
         let config = currentConfig()
         let key = effectiveAPIKey()
         Task {
-            guard let service = hub.providerService else {
+            guard let service = spaceScope.providerService else {
                 await MainActor.run {
                     isTesting = false
                     testSucceeded = false
@@ -1886,7 +1904,7 @@ struct ProviderFormSheet: View {
                 }
                 return
             }
-            let result = await service.testConnection(config: config, apiKey: key, usageRecorder: hub.makeUsageRecorder(for: hub.spaceStore.current, source: "connection-test"))
+            let result = await service.testConnection(config: config, apiKey: key, usageRecorder: spaceScope.makeUsageRecorder(source: "connection-test"))
             await MainActor.run {
                 isTesting = false
                 switch result {
@@ -1926,7 +1944,7 @@ struct ProviderFormSheet: View {
                     }
                     configuration.model = chosen
                 }
-                try await hub.providerService?.save(configuration, apiKey: keyToSave)
+                try await spaceScope.providerService?.save(configuration, apiKey: keyToSave)
                 await MainActor.run { onDone() }
             } catch {
                 await MainActor.run {

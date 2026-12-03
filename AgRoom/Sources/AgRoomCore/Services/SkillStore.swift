@@ -1,4 +1,6 @@
+import Synchronization
 import CryptoKit
+import Darwin
 import Foundation
 
 // MARK: - Skill Store
@@ -17,6 +19,7 @@ public final class SkillStore: @unchecked Sendable {
         case resourceTooLarge
         case protectedFile
         case notScript
+        case packageChanged
 
         /// 本地化键（UI 层 L.string 使用；Core 层不直接依赖本地化设施）
         public var localizationKey: String {
@@ -29,6 +32,7 @@ public final class SkillStore: @unchecked Sendable {
             case .resourceTooLarge: return "skills.error.resources_too_large"
             case .protectedFile: return "skills.error.protected_file"
             case .notScript: return "skills.error.not_script"
+            case .packageChanged: return "skills.error.package_changed"
             }
         }
 
@@ -43,6 +47,7 @@ public final class SkillStore: @unchecked Sendable {
             case .resourceTooLarge: return "The skill resources exceed the rewrite context size. Edit a smaller set of files."
             case .protectedFile: return "SKILL.md cannot be deleted from a skill folder"
             case .notScript: return "Only .py scripts inside a skill folder can be executed"
+            case .packageChanged: return "The skill changed after this preview was prepared. Generate a new preview before applying."
             }
         }
     }
@@ -74,54 +79,72 @@ public final class SkillStore: @unchecked Sendable {
 
     // MARK: - 列表快照（后台扫描 + 失效）
 
-    /// 后台串行扫描队列：技能列表构建不占用主线程
-    private let snapshotQueue = DispatchQueue(label: "agroom.skillstore.snapshot", qos: .userInitiated)
-    private let snapshotLock = NSLock()
-    /// 缓存的是「某一代的不可变列表」，世代随任何写入前进
-    private var snapshotCache: [Skill]?
-    private var snapshotGeneration = 0
+    private struct Stamp: Equatable {
+        let path: String
+        let inode: UInt64
+        let device: Int32
+        let seconds: Int
+        let nanos: Int
+        let size: Int64
+    }
 
-    /// 使列表快照失效：技能库任何写入（新建/删除/导入/改写/启停/回滚）后调用
+    /// The queue owns metadata only. Fingerprints also observe Finder and other processes.
+    private static let snapshotQueue = DispatchQueue(label: "agroom.skillstore.snapshot", qos: .utility)
+    private static let snapshots = Mutex<[URL: (stamps: [Stamp], skills: [Skill])]>([:])
+
     func invalidateSnapshot() {
-        snapshotLock.lock()
-        snapshotGeneration += 1
-        snapshotCache = nil
-        snapshotLock.unlock()
+        Self.snapshotQueue.async { [directoryURL] in Self.snapshots.withLock { $0[directoryURL] = nil } }
     }
 
-    /// 技能列表快照：在后台串行队列扫描并缓存；命中缓存直接返回。
-    /// 组装点（MainActor 的 EngineAssembly、别名缓存）据此避免在主线程逐个读盘解析 SKILL.md
-    public func listSnapshot() async -> [Skill] {
-        if let cached = cachedSnapshot() { return cached }
-        let generation = snapshotGenerationValue()
-        let built = await withCheckedContinuation { continuation in
-            snapshotQueue.async {
-                continuation.resume(returning: (try? self.list()) ?? [])
-            }
+    private func metadataFingerprint() throws -> [Stamp] {
+        let directory = try SafeDirectoryHandle(url: directoryURL, create: false)
+        var stamps: [Stamp] = []
+        func append(_ parent: SafeDirectoryHandle, _ name: String, path: String) {
+            var info = stat()
+            guard fstatat(parent.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return }
+            stamps.append(Stamp(path: path, inode: info.st_ino, device: info.st_dev, seconds: info.st_mtimespec.tv_sec,
+                                nanos: info.st_mtimespec.tv_nsec, size: info.st_size))
         }
-        storeSnapshot(built, ifGenerationIs: generation)
-        return built
+        append(directory, ".", path: ".")
+        for name in try directory.names(limit: Int.max).sorted() where !name.hasPrefix(".") {
+            guard let folder = try? directory.child(name, create: false) else { continue }
+            append(folder, ".", path: name)
+            for file in ["SKILL.md", Self.disabledMarker] { append(folder, file, path: name + "/" + file) }
+        }
+        return stamps
     }
 
-    /// NSLock 的同步取用点：异步函数内不能直接 lock/unlock
-    private func cachedSnapshot() -> [Skill]? {
-        snapshotLock.lock()
-        defer { snapshotLock.unlock() }
-        return snapshotCache
+    /// Complete skill packages for consumers that need the instruction body.
+    public func listSnapshot() async -> [Skill] {
+        await withCheckedContinuation { continuation in
+            Self.snapshotQueue.async { [self] in continuation.resume(returning: (try? list()) ?? []) }
+        }
     }
 
-    private func snapshotGenerationValue() -> Int {
-        snapshotLock.lock()
-        defer { snapshotLock.unlock() }
-        return snapshotGeneration
-    }
-
-    /// 扫描期间若发生写入，本代结果已过期，不写回缓存
-    private func storeSnapshot(_ skills: [Skill], ifGenerationIs generation: Int) {
-        snapshotLock.lock()
-        defer { snapshotLock.unlock() }
-        if snapshotGeneration == generation {
-            snapshotCache = skills
+    /// Cached frontmatter for discovery and lists. Read the body when the user opens or loads a skill.
+    public func metadataSnapshot() async -> [Skill] {
+        await withCheckedContinuation { continuation in
+            Self.snapshotQueue.async { [self] in
+                do {
+                    let stamps = try metadataFingerprint()
+                    if let cached = Self.snapshots.withLock({ $0[directoryURL] }), cached.stamps == stamps {
+                        continuation.resume(returning: cached.skills)
+                        return
+                    }
+                    let skills = try list().map { value in
+                        var metadata = value
+                        metadata.content = ""
+                        return metadata
+                    }
+                    if try metadataFingerprint() == stamps {
+                        Self.snapshots.withLock { snapshots in
+                            if snapshots.count >= 16, let key = snapshots.keys.first { snapshots[key] = nil }
+                            snapshots[directoryURL] = (stamps, skills)
+                        }
+                    }
+                    continuation.resume(returning: skills)
+                } catch { continuation.resume(returning: []) }
+            }
         }
     }
 
@@ -137,23 +160,35 @@ public final class SkillStore: @unchecked Sendable {
             return try queue.sync(execute: body)
         }
     }
-    private let writeLockRegistryLock = NSLock()
-    private var skillWriteQueues: [String: SkillWriteQueue] = [:]
+    private final class WriteQueueRegistry: @unchecked Sendable {
+        private final class Entry {
+            weak var queue: SkillWriteQueue?
+            init(_ queue: SkillWriteQueue) { self.queue = queue }
+        }
+        private let lock = NSLock()
+        private var entries: [String: Entry] = [:]
+
+        func queue(for key: String) -> SkillWriteQueue {
+            lock.withLock {
+                if let queue = entries[key]?.queue { return queue }
+                if entries.count > 256 { entries = entries.filter { $0.value.queue != nil } }
+                let queue = SkillWriteQueue()
+                entries[key] = Entry(queue)
+                return queue
+            }
+        }
+    }
+    // Hub creates fresh scoped services. Coordination must survive those instance boundaries,
+    // while queues for different space directories remain independent.
+    private static let writeQueues = WriteQueueRegistry()
 
     var maintenanceKey: String { skillsDirectoryURL.deletingLastPathComponent().appendingPathComponent("backup-restore").path }
 
     func withSkillWriteLock<T>(_ name: String, _ body: () throws -> T) throws -> T {
         let lease = ResourceMaintenance.owned.contains(maintenanceKey) ? nil : try ResourceMaintenance.Lease(key: maintenanceKey, exclusive: false)
         defer { withExtendedLifetime(lease) {} }
-        writeLockRegistryLock.lock()
-        let queue: SkillWriteQueue
-        if let existing = skillWriteQueues[name] {
-            queue = existing
-        } else {
-            queue = SkillWriteQueue()
-            skillWriteQueues[name] = queue
-        }
-        writeLockRegistryLock.unlock()
+        let key = directoryURL.standardizedFileURL.resolvingSymlinksInPath().path + "/" + name
+        let queue = Self.writeQueues.queue(for: key)
         let owned = ResourceMaintenance.owned
         return try queue.sync { try ResourceMaintenance.$owned.withValue(owned, operation: body) }
     }
@@ -170,22 +205,17 @@ public final class SkillStore: @unchecked Sendable {
     // MARK: - 列表（仅解析 frontmatter 元数据 = 渐进式披露第一层）
 
     public func list() throws -> [Skill] {
-        let entries = try fileManager.contentsOfDirectory(
-            at: directoryURL,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        )
+        let directory = try SafeDirectoryHandle(url: directoryURL, create: false)
         var skills: [Skill] = []
-        for entry in entries {
-            let isDirectory = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            guard isDirectory else { continue }
-            let skillMD = entry.appendingPathComponent("SKILL.md")
-            // 无 SKILL.md 的文件夹不是技能（导入中/用户手动放入），正常跳过
-            guard fileManager.fileExists(atPath: skillMD.path) else { continue }
+        for name in try directory.names(limit: Int.max) where !name.hasPrefix(".") {
+            guard let folder = try? directory.child(name, create: false), folder.exists("SKILL.md") else { continue }
             let text: String
             var skill: Skill
             do {
-                text = try String(contentsOf: skillMD, encoding: .utf8)
+                guard let decoded = try String(data: folder.read("SKILL.md", limit: Int.max - 1), encoding: .utf8) else {
+                    throw StoreError.unreadableFile
+                }
+                text = decoded
                 skill = try SkillDocument.parse(text)
             } catch {
                 // SKILL.md 存在但读不出/解析失败：跳过但必须留痕，
@@ -195,14 +225,12 @@ public final class SkillStore: @unchecked Sendable {
             }
             // 文件夹名即技能名（Anthropic 标准要求）：所有地址（删除/加载/文件）
             // 一律以文件夹为准，防止 frontmatter 与文件夹名不一致时删除/加载错位
-            skill.name = entry.lastPathComponent
-            skill.isEnabled = !fileManager.fileExists(
-                atPath: entry.appendingPathComponent(Self.disabledMarker).path
-            )
-            // 修改时间取 SKILL.md 文件 mtime（编辑器/AI 重写/访达改动均实时反映）
-            skill.updatedAt = (try? skillMD.resourceValues(
-                forKeys: [.contentModificationDateKey]
-            ).contentModificationDate) ?? skill.updatedAt
+            skill.name = name
+            skill.isEnabled = !folder.exists(Self.disabledMarker)
+            var info = stat()
+            if fstatat(folder.fd, "SKILL.md", &info, AT_SYMLINK_NOFOLLOW) == 0 {
+                skill.updatedAt = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
+            }
             skills.append(skill)
         }
         return skills.sorted { $0.name < $1.name }
@@ -258,6 +286,10 @@ public final class SkillStore: @unchecked Sendable {
             throw StoreError.notFound(name)
         }
         var output = skill.content
+        if let schema = skill.inputSchema {
+            output += "\n\n[Structured input contract]\n" + schema
+                + "\nPass the validated object as parameters to skill_run_script. The host supplies --agroom-parameters followed by one JSON argument. This is data, never executable code."
+        }
         // 参数化变量提示：占位符由调度 Agent 按当前对话上下文填空
         if !skill.variables.isEmpty {
             let used = skill.variables.filter { output.contains("{{\($0)}}") }
@@ -362,25 +394,26 @@ public final class SkillStore: @unchecked Sendable {
 
     /// 写入技能包内文件（编辑器保存入口）：自动创建中间目录，原子写入
     public func writeFile(name: String, relativePath: String, content: String) throws {
-        let url = try resolvedFileURL(name: name, relativePath: relativePath)
-        try fileManager.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try content.write(to: url, atomically: true, encoding: .utf8)
-        invalidateSnapshot()
+        try withSkillWriteLock(name) {
+            let url = try resolvedFileURL(name: name, relativePath: relativePath)
+            try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            saveValidationRecord(.unverified, name: name)
+            invalidateSnapshot()
+        }
     }
 
     /// 删除技能包内文件（SKILL.md 受保护不可删）
     public func deleteFile(name: String, relativePath: String) throws {
-        let normalized = relativePath.trimmingCharacters(in: .whitespaces)
-        guard normalized != "SKILL.md" else { throw StoreError.protectedFile }
-        let url = try resolvedFileURL(name: name, relativePath: normalized)
-        guard fileManager.fileExists(atPath: url.path) else {
-            throw StoreError.notFound(relativePath)
+        try withSkillWriteLock(name) {
+            let normalized = relativePath.trimmingCharacters(in: .whitespaces)
+            guard normalized != "SKILL.md" else { throw StoreError.protectedFile }
+            let url = try resolvedFileURL(name: name, relativePath: normalized)
+            guard fileManager.fileExists(atPath: url.path) else { throw StoreError.notFound(relativePath) }
+            try fileManager.removeItem(at: url)
+            saveValidationRecord(.unverified, name: name)
+            invalidateSnapshot()
         }
-        try fileManager.removeItem(at: url)
-        invalidateSnapshot()
     }
 
     /// 保存技能为文件夹（SKILL.md + 停用标记同步）
@@ -389,6 +422,7 @@ public final class SkillStore: @unchecked Sendable {
             let folder = try folderURL(for: skill.name)
             try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
             let text = SkillDocument.render(skill)
+            _ = try SkillDocument.parse(text)
             try text.write(
                 to: folder.appendingPathComponent("SKILL.md"),
                 atomically: true,
@@ -400,6 +434,7 @@ public final class SkillStore: @unchecked Sendable {
             } else if !fileManager.fileExists(atPath: marker.path) {
                 fileManager.createFile(atPath: marker.path, contents: nil)
             }
+            saveValidationRecord(.unverified, name: skill.name)
             invalidateSnapshot()
         }
     }
@@ -413,20 +448,33 @@ public final class SkillStore: @unchecked Sendable {
               let record = try? JSONDecoder().decode(SkillValidationRecord.self, from: data) else {
             return .unverified
         }
+        guard record.outcome != .unverified else { return record }
+        guard let digest = record.packageDigest,
+              let currentDigest = try? executionDependencyDigest(name: name),
+              digest == currentDigest else { return .unverified }
         return record
     }
 
     public func saveValidationRecord(_ record: SkillValidationRecord, name: String) {
-        guard let folder = try? folderURL(for: name) else { return }
         do {
-            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(record)
-            try data.write(
-                to: folder.appendingPathComponent(SkillValidationService.validationFileName),
-                options: .atomic
-            )
+            try withSkillWriteLock(name) {
+                let folder = try folderURL(for: name)
+                // 验证完成前技能可能已删除，不能通过保存状态复活技能目录。
+                guard fileManager.fileExists(atPath: folder.appendingPathComponent("SKILL.md").path) else { return }
+                var bound = record
+                if record.outcome != .unverified {
+                    if let digest = try? executionDependencyDigest(name: name),
+                       record.packageDigest == nil || record.packageDigest == digest {
+                        bound = record.bound(to: digest)
+                    } else {
+                        bound = .unverified
+                    }
+                }
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                try encoder.encode(bound).write(
+                    to: folder.appendingPathComponent(SkillValidationService.validationFileName), options: .atomic)
+            }
         } catch {
             HubLogger.shared.warning("Skill validation state write failed: \(HubLogger.safeErrorSummary(error))")
         }
@@ -440,10 +488,17 @@ public final class SkillStore: @unchecked Sendable {
         scripts: [(path: String, content: String)],
         references: [(path: String, content: String)],
         overwrite: Bool,
-        preserveExistingResources: Bool = false
+        preserveExistingResources: Bool = false,
+        expectedDigest: String? = nil
     ) throws -> String {
         let requestedName = skill.name
         return try withSkillWriteLock(requestedName) {
+            if let expectedDigest {
+                guard overwrite, (try? executionDependencyDigest(name: requestedName)) == expectedDigest else { throw StoreError.packageChanged }
+            }
+            _ = try SkillDocument.parse(SkillDocument.render(skill))
+            let paths = scripts.map(\.path) + references.map(\.path)
+            guard Set(paths).count == paths.count else { throw StoreError.unsafePath }
             let exists = fileManager.fileExists(
                 atPath: try folderURL(for: requestedName).path
             )
@@ -492,6 +547,7 @@ public final class SkillStore: @unchecked Sendable {
 
             // 覆盖前保留旧版本；真正替换只做两次同卷 rename。
             if replacingExisting {
+                if let expectedDigest, try executionDependencyDigest(name: requestedName) != expectedDigest { throw StoreError.packageChanged }
                 try snapshotVersion(name: requestedName)
                 let backup = stagingRoot.appendingPathComponent("previous-\(finalName)", isDirectory: true)
                 try fileManager.moveItem(at: finalFolder, to: backup)
@@ -542,12 +598,12 @@ public final class SkillStore: @unchecked Sendable {
     }
 
     public func delete(name: String) throws {
-        let folder = try folderURL(for: name)
-        guard fileManager.fileExists(atPath: folder.path) else {
-            throw StoreError.notFound(name)
+        try withSkillWriteLock(name) {
+            let folder = try folderURL(for: name)
+            guard fileManager.fileExists(atPath: folder.path) else { throw StoreError.notFound(name) }
+            try fileManager.removeItem(at: folder)
+            invalidateSnapshot()
         }
-        try fileManager.removeItem(at: folder)
-        invalidateSnapshot()
     }
 
     // MARK: - 版本快照（AI 重写 / 导入覆盖前的自动备份，保留最近 5 版）
@@ -640,7 +696,7 @@ public final class SkillStore: @unchecked Sendable {
         .sorted { $0.date > $1.date }
     }
 
-    /// 回滚到指定版本：快照当前状态（保底可撤销）后，用版本内容整体覆盖技能文件夹
+    /// 先冻结目标版本，再快照当前状态并同卷交换完整目录；失败不留下混合版本。
     public func rollback(name: String, versionId: String) throws {
         try withSkillWriteLock(name) {
             // 版本目录名白名单（防路径注入）
@@ -656,27 +712,30 @@ public final class SkillStore: @unchecked Sendable {
                   ) else {
                 throw StoreError.notFound(versionId)
             }
-            try snapshotVersion(name: name)
-            let currentFiles = (try? files(for: name)) ?? []
-            // 删除当前资源文件（SKILL.md 最后直接覆盖），scratch/ 不动。
-            // 删不掉的残留会与新版本文件混杂，必须留警告
-            for relative in currentFiles {
-                do { try fileManager.removeItem(at: folder.appendingPathComponent(relative)) }
-                catch {
-                    HubLogger.shared.warning("Skill rollback could not remove a stale file: \(HubLogger.safeErrorSummary(error))")
+            let stagingRoot = directoryURL.appendingPathComponent(".rollback-\(UUID().uuidString)", isDirectory: true)
+            let staging = stagingRoot.appendingPathComponent(name, isDirectory: true)
+            defer { try? fileManager.removeItem(at: stagingRoot) }
+            // snapshotVersion 会裁剪最旧版本。先完整读出所选版本，避免它恰好被裁掉。
+            try ScriptBundleSnapshot(root: versionRoot).write(to: staging)
+            _ = try SkillDocument.parse(String(contentsOf: staging.appendingPathComponent("SKILL.md"), encoding: .utf8))
+            let exists = fileManager.fileExists(atPath: folder.path)
+            if exists {
+                let scratch = folder.appendingPathComponent("scratch", isDirectory: true)
+                if fileManager.fileExists(atPath: scratch.path) {
+                    try fileManager.copyItem(at: scratch, to: staging.appendingPathComponent("scratch", isDirectory: true))
                 }
-            }
-            for file in Self.regularFiles(in: versionRoot) {
-                let dest = folder.appendingPathComponent(file.relative)
-                try fileManager.createDirectory(
-                    at: dest.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                if fileManager.fileExists(atPath: dest.path) {
-                    try fileManager.removeItem(at: dest)
+                if fileManager.fileExists(atPath: folder.appendingPathComponent(Self.disabledMarker).path) {
+                    try Data().write(to: staging.appendingPathComponent(Self.disabledMarker))
                 }
-                try fileManager.copyItem(at: file.url, to: dest)
+                try snapshotVersion(name: name)
+                // macOS 的目录交换为单次原子操作；旧目录留在 staging，成功后才清理。
+                guard renamex_np(staging.path, folder.path, UInt32(RENAME_SWAP)) == 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+            } else {
+                try fileManager.moveItem(at: staging, to: folder)
             }
+            saveValidationRecord(.unverified, name: name)
             invalidateSnapshot()
         }
     }
@@ -728,19 +787,17 @@ public final class SkillStore: @unchecked Sendable {
 
     /// 切换技能启用状态：停用 = 写入标记文件，启用 = 删除标记
     public func setEnabled(name: String, enabled: Bool) throws {
-        let folder = try folderURL(for: name)
-        guard fileManager.fileExists(atPath: folder.path) else {
-            throw StoreError.notFound(name)
-        }
-        let marker = folder.appendingPathComponent(Self.disabledMarker)
-        if enabled {
-            Self.removeMarkerQuietly(marker, skill: name)
-        } else if !fileManager.fileExists(atPath: marker.path) {
-            guard fileManager.createFile(atPath: marker.path, contents: nil) else {
-                throw StoreError.unreadableFile
+        try withSkillWriteLock(name) {
+            let folder = try folderURL(for: name)
+            guard fileManager.fileExists(atPath: folder.path) else { throw StoreError.notFound(name) }
+            let marker = folder.appendingPathComponent(Self.disabledMarker)
+            if enabled {
+                if fileManager.fileExists(atPath: marker.path) { try fileManager.removeItem(at: marker) }
+            } else if !fileManager.fileExists(atPath: marker.path) {
+                guard fileManager.createFile(atPath: marker.path, contents: nil) else { throw StoreError.unreadableFile }
             }
+            invalidateSnapshot()
         }
-        invalidateSnapshot()
     }
 
     // MARK: - 导出 ZIP
@@ -856,6 +913,8 @@ public final class SkillStore: @unchecked Sendable {
             } else {
                 try fileManager.moveItem(at: staging, to: target)
             }
+            // 外部包内的验证文件不具有本机验证效力。
+            saveValidationRecord(.unverified, name: targetName)
             invalidateSnapshot()
             return targetName
         }
@@ -963,33 +1022,56 @@ public final class SkillStore: @unchecked Sendable {
     /// （调用点：SkillsView.load 与 ChatView.buildEngine，两处共用本标记）。
     @discardableResult
     public func migrateFromLegacy(_ legacySkills: [Skill]) -> Int {
-        // 目录结构 …/AgRoom/<space>/skills，父目录名即空间标识
-        let spaceKey = directoryURL.deletingLastPathComponent().lastPathComponent
-        let flagKey = "agroom.skills.legacyMigrated.\(spaceKey)"
-        guard !UserDefaults.standard.bool(forKey: flagKey) else { return 0 }
-        // 先置位再迁移：保证删除后的文件夹绝不会再次被旧库复活
-        UserDefaults.standard.set(true, forKey: flagKey)
+        do { return try migrateLegacyIfNeeded { legacySkills } }
+        catch {
+            HubLogger.shared.warning("Legacy skill migration deferred: \(HubLogger.safeErrorSummary(error))")
+            return 0
+        }
+    }
 
+    /// A shared receipt survives process restarts and prevents deleted packages from being revived.
+    @discardableResult
+    func migrateLegacyIfNeeded(_ read: () throws -> [Skill]) throws -> Int {
+        let root = try SafeDirectoryHandle(url: directoryURL, create: true)
+        let completed = ".legacy-migration-complete"
+        guard !root.exists(completed) else { return 0 }
+        let key = ResourceMaintenance.directoryKey(directoryURL) + "/legacy-migration"
+        let lease: ResourceMaintenance.Lease
+        do { lease = try ResourceMaintenance.Lease(key: key, exclusive: true) }
+        catch MaintenanceError.busy { return 0 }
+        defer { withExtendedLifetime(lease) {} }
+        guard !root.exists(completed) else { return 0 }
+
+        let spaceKey = directoryURL.deletingLastPathComponent().lastPathComponent
+        let flag = "agroom.skills.legacyMigrated." + spaceKey
         var migrated = 0
-        for skill in legacySkills {
-            var standardized = skill
-            if !standardized.isNameValid {
-                standardized.name = Skill.slugify(standardized.name)
-            }
-            if standardized.name.isEmpty { continue }
-            if (try? folderURL(for: standardized.name)) != nil,
-               fileManager.fileExists(
-                   atPath: directoryURL.appendingPathComponent(standardized.name).path
-               ) {
-                continue
-            }
-            do {
-                try save(standardized)
-                migrated += 1
-            } catch {
-                HubLogger.shared.warning("Legacy skill migration failed: \(HubLogger.safeErrorSummary(error))")
+        if !UserDefaults.standard.bool(forKey: flag), UserDefaults(suiteName: "com.agroom.app")?.bool(forKey: flag) != true {
+            let rows = try read()
+            if !rows.isEmpty {
+                let receipts = try root.child(".legacy-migration", create: true)
+                var pending = false
+                for var skill in rows where !receipts.exists(skill.id.uuidString) {
+                    if !skill.isNameValid { skill.name = Skill.slugify(skill.name) }
+                    guard skill.isNameValid else { continue }
+                    do {
+                        try withSkillWriteLock(skill.name) {
+                            if !root.exists(skill.name) {
+                                _ = try SkillDocument.parse(SkillDocument.render(skill))
+                                try save(skill)
+                                migrated += 1
+                            }
+                            try receipts.write(Data(), name: skill.id.uuidString)
+                        }
+                    } catch {
+                        pending = true
+                        HubLogger.shared.warning("Legacy skill package deferred: \(HubLogger.safeErrorSummary(error))")
+                    }
+                }
+                if pending { return migrated }
             }
         }
+        try root.write(Data(), name: completed)
+        UserDefaults.standard.set(true, forKey: flag)
         return migrated
     }
 }

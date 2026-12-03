@@ -168,12 +168,14 @@ struct KnowledgeImportLifecycleTests {
         let result = try await s.imports.prepare(url: url)
         #expect(result.extraction.content.contains("2048"))
         #expect(result.extraction.blocks.first?.location.page == 1 && result.extraction.warnings.contains("ocr:1"))
+        #expect(result.extraction.blocks.contains { $0.kind == "ocr" && $0.location.rectangle != nil && $0.location.isValid })
         let pngURL = s.root.appendingPathComponent("scan.png")
         let destination = try #require(CGImageDestinationCreateWithURL(pngURL as CFURL, "public.png" as CFString, 1, nil))
         CGImageDestinationAddImage(destination, image, nil)
         #expect(CGImageDestinationFinalize(destination))
         let png = try await s.imports.prepare(url: pngURL)
         #expect(png.extraction.content.contains("2048") && png.extraction.warnings == ["ocr"])
+        #expect(png.extraction.blocks.contains { $0.kind == "ocr" && $0.location.rectangle != nil && $0.location.isValid })
         await #expect(throws: KnowledgeImportError.empty) { _ = try await s.imports.prepare(url: pngURL, options: textOnly) }
         #expect(try await s.knowledge.getAll().isEmpty)
         _ = try await save(result, in: s)
@@ -369,11 +371,17 @@ struct KnowledgeImportLifecycleTests {
         try await s.db.write { db in try db.execute(sql: "UPDATE knowledge_import_batches SET payload=? WHERE id=?", arguments: [try JSONEncoder().encode(changedBatch), changedBatch.id.uuidString]) }
         let archive = try await SpaceDatabaseBackupStore(queue: s.db, space: "work").export()
         #expect(archive.count("knowledge_sources") == 1 && archive.count("knowledge_revisions") == 1)
+        let items = try #require(archive.tables.first { $0.name == "knowledge_items" })
+        #expect(!items.columns.contains("contentHash"))
         let store = SpaceDatabaseBackupStore(queue: target.db, space: "personal")
         let plan = try await store.plan(archive, sourceSpace: "work")
         let applied = try await store.apply(plan, willCommit: { _ in })
         try await store.verify(applied)
         #expect(try await target.knowledge.get(id: item.id)?.content == preview.extraction.content)
+        let restoredHash = try await target.db.read { db in
+            try String.fetchOne(db, sql: "SELECT contentHash FROM knowledge_items WHERE id=?", arguments: [item.id.uuidString])
+        }
+        #expect(restoredHash == KnowledgeService.contentHash(preview.extraction.content))
         #expect(try await target.imports.revisions(itemID: item.id).first?.blocks.first?.text == preview.extraction.content)
         #expect(try await target.imports.batches().first?.candidates.first?.bookmark == nil)
         #expect(try await target.imports.checkSource(source.id).state == .needsSelection)

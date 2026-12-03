@@ -8,28 +8,13 @@ public struct WebFetchTool: DispatcherTool {
     private let loader: WebDocumentLoader
     /// App-facing typed failure path, isolated from cookies/credentials and with HTTPS checked on redirects.
     public func fetchForApplication(_ raw: String) async throws -> String {
-        guard let url = URL(string: raw), HostWebRedirectPolicy.allowed(url) else { throw NativeAppError(.invalidDefinition) }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpCookieStorage = nil; configuration.urlCredentialStorage = nil
-        configuration.timeoutIntervalForRequest = 20; configuration.timeoutIntervalForResource = 30
-        let session = URLSession(configuration: configuration, delegate: HostWebRedirectPolicy(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+        guard let url = URL(string: raw), WebDocumentURL.allowed(url) else { throw NativeAppError(.invalidDefinition) }
         do {
-            let (stream, response) = try await session.bytes(from: url)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  HostWebRedirectPolicy.allowed(http.url ?? url),
-                  BoundedDownloader.isReadableText(http.value(forHTTPHeaderField: "Content-Type") ?? "") else {
-                throw NativeAppError(.unavailable)
-            }
-            var data = Data()
-            for try await byte in stream {
-                try Task.checkCancellation()
-                guard data.count < Self.maxDownloadBytes else { throw NativeAppError(.tooLarge) }
-                data.append(byte)
-            }
-            return String(Self.stripHTML(String(decoding: data, as: UTF8.self)).prefix(4000))
-        } catch is CancellationError { throw CancellationError() }
-        catch let error as NativeAppError { throw error }
+            let download = try await HTTPBodyChunks.download(URLRequest(url: url, timeoutInterval: 20),
+                space: loader.space, limit: Self.maxDownloadBytes, overflow: .fail)
+            return String(Self.stripHTML(String(decoding: download.data, as: UTF8.self)).prefix(4000))
+        } catch WebDocumentError.tooLarge { throw NativeAppError(.tooLarge) }
+        catch is CancellationError { throw CancellationError() }
         catch { throw NativeAppError(.unavailable) }
     }
 
@@ -48,7 +33,7 @@ public struct WebFetchTool: DispatcherTool {
     public let sideEffectClass = ToolSideEffectClass.readOnly
     public func modelResultCharacterLimit(argumentsJSON: String) -> Int { 32_000 }
 
-    public init() { loader = WebDocumentLoader() }
+    public init(space: AppSpace? = nil) { loader = WebDocumentLoader(space: space) }
     init(loader: WebDocumentLoader) { self.loader = loader }
 
     public func execute(argumentsJSON: String) async throws -> String {
@@ -132,134 +117,5 @@ public struct WebFetchTool: DispatcherTool {
             }
             .filter { !$0.isEmpty }
         return lines.joined(separator: "\n")
-    }
-}
-
-private final class HostWebRedirectPolicy: NSObject, URLSessionTaskDelegate, Sendable {
-    static func allowed(_ url: URL) -> Bool {
-        guard url.user == nil, url.password == nil, let host = url.host, !host.isEmpty else { return false }
-        return url.scheme?.lowercased() == "https" || (url.scheme?.lowercased() == "http"
-            && ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host.lowercased()))
-    }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(request.url.map(Self.allowed) == true ? request : nil)
-    }
-}
-
-// MARK: - Bounded Downloader
-
-/// 有界流式下载：边收边计数，超限 / 内容类型不符 / 状态码非 2xx 立即取消请求。
-/// 目的不是「先拿全再截断」——那样内存上限由对端决定；上限必须由本类型掌握。
-final class BoundedDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-
-    enum Outcome: Sendable {
-        /// 成功接收（可能已按上限截断）
-        case success(Data, truncated: Bool)
-        /// HTTP 状态码非 2xx
-        case httpStatus(Int)
-        /// Content-Type 不是可读文本，未收正文
-        case unsupportedContentType(String)
-    }
-
-    private let maxBytes: Int
-    private let lock = NSLock()
-    private var buffer = Data()
-    private var truncated = false
-    /// 终态（状态码/类型不符）：置位后不再累积正文，并作为最终结果返回
-    private var terminal: Outcome?
-    private var continuation: CheckedContinuation<Outcome, Error>?
-
-    init(maxBytes: Int) {
-        self.maxBytes = maxBytes
-    }
-
-    /// 执行下载。主动断流（超限）不算失败：已收到的部分按成功返回并标记截断
-    func download(_ request: URLRequest) async throws -> Outcome {
-        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        return try await withCheckedThrowingContinuation { continuation in
-            lock.withLock { self.continuation = continuation }
-            session.dataTask(with: request).resume()
-        }
-    }
-
-    // MARK: URLSessionDataDelegate
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        let http = response as? HTTPURLResponse
-        let status = http?.statusCode ?? -1
-        guard (200...299).contains(status) else {
-            lock.withLock { terminal = .httpStatus(status) }
-            completionHandler(.cancel)
-            return
-        }
-        let contentType = (http?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-        guard Self.isReadableText(contentType) else {
-            lock.withLock { terminal = .unsupportedContentType(contentType) }
-            completionHandler(.cancel)
-            return
-        }
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        let exceeded = lock.withLock { () -> Bool in
-            let remaining = maxBytes - buffer.count
-            guard remaining > 0 else {
-                truncated = true
-                return true
-            }
-            if data.count > remaining {
-                buffer.append(data.prefix(remaining))
-                truncated = true
-                return true
-            }
-            buffer.append(data)
-            return false
-        }
-        if exceeded {
-            // 已拿到足够正文：主动断流，不让对端继续灌数据
-            dataTask.cancel()
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        var resumed: CheckedContinuation<Outcome, Error>?
-        var result: Result<Outcome, Error>?
-        lock.withLock {
-            resumed = continuation
-            continuation = nil
-            if let terminal {
-                result = .success(terminal)
-            } else if let error, !((error as? URLError)?.code == .cancelled && !buffer.isEmpty) {
-                result = .failure(error)
-            } else {
-                result = .success(.success(buffer, truncated: truncated))
-            }
-        }
-        // 续体在锁外恢复：resume 会同步唤醒等待方，不能在持锁时执行
-        if let resumed, let result {
-            resumed.resume(with: result)
-        }
-    }
-
-    /// 只接受文本类响应：二进制/图片按文本解码只会得到乱码，且体积不可控。
-    /// 未声明 Content-Type 时按文本尝试（部分简易服务器不带该头）
-    static func isReadableText(_ contentType: String) -> Bool {
-        let type = contentType
-            .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: true)
-            .first
-            .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-        if type.isEmpty { return true }
-        return type.hasPrefix("text/")
-            || type == "application/xhtml+xml"
-            || type == "application/xml"
-            || type == "application/json"
     }
 }

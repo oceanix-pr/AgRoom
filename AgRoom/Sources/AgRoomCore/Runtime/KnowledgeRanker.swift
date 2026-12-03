@@ -53,17 +53,19 @@ public enum KnowledgeRanker {
 
     // MARK: - Tokenization
 
-    /// 分词：ASCII 连续字母数字为词；CJK 连续段切二字组合（单字段保留单字）
-    public static func tokenize(_ text: String) -> Set<String> {
+    /// 分词：连续字母数字为词；CJK 连续段切二字组合（单字段保留单字）
+    public static func tokenize(_ text: String) -> Set<String> { tokenize(text, indexSingleCJK: false) }
+
+    static func tokenize(_ text: String, indexSingleCJK: Bool) -> Set<String> {
         var tokens = Set<String>()
-        var asciiWord = ""
+        var word = ""
         var cjkRun: [Character] = []
 
-        func flushASCII() {
-            if asciiWord.count >= 2 {
-                tokens.insert(asciiWord.lowercased())
+        func flushWord() {
+            if word.count >= 2 {
+                tokens.insert(word.lowercased())
             }
-            asciiWord = ""
+            word = ""
         }
 
         func flushCJK() {
@@ -78,23 +80,24 @@ public enum KnowledgeRanker {
         }
 
         for character in text {
-            if character.isASCII && (character.isLetter || character.isNumber) {
-                flushCJK()
-                asciiWord.append(character)
-            } else if isCJK(character) {
-                flushASCII()
+            if isCJK(character) {
+                flushWord()
+                if indexSingleCJK { tokens.insert(String(character)) }
                 cjkRun.append(character)
+            } else if character.isLetter || character.isNumber {
+                flushCJK()
+                word.append(character)
             } else {
-                flushASCII()
+                flushWord()
                 flushCJK()
             }
         }
-        flushASCII()
+        flushWord()
         flushCJK()
         return tokens
     }
 
-    private static func isCJK(_ character: Character) -> Bool {
+    static func isCJK(_ character: Character) -> Bool {
         guard let scalar = character.unicodeScalars.first else { return false }
         let value = scalar.value
         return (0x4E00...0x9FFF).contains(value)      // CJK 统一表意文字

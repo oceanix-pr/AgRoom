@@ -81,7 +81,9 @@ def main():
             destination.mkdir()
             for entry, entry_source in ENTRY_SOURCES.items():
                 args_compile = ['xcrun', 'clang++', '-arch', arch, '-std=c++17', '-O2', '-mmacosx-version-min=15.0', '-isysroot', sdk,
-                                '-ffile-prefix-map=' + str(source) + '=llama.cpp']
+                                '-ffile-prefix-map=' + str(source) + '=llama.cpp',
+                                '-ffile-prefix-map=' + str(PROJECT) + '=/AgRoom',
+                                '-fdebug-prefix-map=' + str(work) + '=/AgRoom/runtime-build']
                 for folder in ['common', 'include', 'ggml/include']:
                     args_compile += ['-I', str(source / folder)]
                 # __FILE__ appears in GGML_ASSERT diagnostics shipped in the binaries.
@@ -114,7 +116,7 @@ def main():
                     'sourceSHA256': SOURCE_HASH, 'archives': ARCHIVES,
                     'entrySource': 'scripts/knowledge-embedding-main.cpp',
                     'entrySources': ENTRY_SOURCES,
-                    'patch': 'Embedding null-context guard; bounded stateless intent generation; both helpers stop when the parent exits.'}
+                    'patch': 'Offline framed stdio workers; public intent prefix checkpoint, fixed JSON envelope and closed-label decoding, per-input state clearing, bounded embeddings and parent-exit watchdog.'}
         (staging / 'provenance.json').write_text(json.dumps(manifest, indent=2) + '\n')
         # Prepare in the same filesystem, then switch. Existing runtime is retained on activation failure.
         sibling = target.with_name('EmbeddingRuntime-prepared')

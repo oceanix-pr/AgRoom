@@ -61,7 +61,7 @@
 "team.acceptance" = "验收标准";
 "team.search" = "搜索协作任务";
 "team.empty" = "暂无协作任务";
-"team.empty.desc" = "在设置 → 工具与自动化中开启多智体协作，然后提出包含多个独立研究方向的请求。";
+"team.empty.desc" = "点击“发起协作”，选择并行分工、串行接力、制作与评审或自定义流程。";
 "team.refresh" = "刷新";
 "team.delete_confirm.title" = "删除协作任务？";
 "team.retry" = "重试";
@@ -81,7 +81,7 @@
 "team.approval.chat.new_content" = "新内容";
 "team.retry.confirm.title" = "重试这个团队任务？";
 "team.retry.confirm.message" = "将以新的运行 ID 重试“%@”。这是只读重跑，不会重放文件写入。";
-"team.delete_confirm.message" = "删除「%@」？该空间保存的任务报告、产物与文件写入快照会一并移除。";
+"team.delete_confirm.message" = "删除「%@」的任务报告与产物？文件写入快照会保留，供后续恢复。";
 "team.load_failed" = "无法加载协作任务。";
 "team.subtasks" = "子任务";
 "team.evidence" = "证据";
@@ -278,7 +278,7 @@
 "agents.form.personality" = "性格";
 "agents.form.speakingStyle" = "说话风格";
 "agents.form.personality.none" = "未设置";
-"agents.form.persona.help" = "设置后，智体每次回答都以一句贴合性格、含名字的「XX来帮您」开场，措辞每次不同。";
+"agents.form.persona.help" = "性格和风格只影响表达方式；优先遵循任务要求的语言与输出格式，委派结果不添加问候。";
 "agents.form.ai.placeholder" = "一句话描述想要的智体，如「帮我审阅合同风险条款的助手」";
 "agents.form.ai.generate" = "AI 生成";
 "agents.form.ai.help" = "生成结果填充到下方表单，确认无误后点「保存」才会生效。";
@@ -292,9 +292,9 @@
 "db.nlsql.generate" = "转 SQL";
 "agents.required" = "必填";
 "agents.tab.skills" = "技能";
-"agents.skills.hint" = "不勾选任何技能时，智体可使用全部已启用技能；勾选后仅可使用所勾选的技能。";
+"agents.skills.hint" = "请选择全部已启用技能、指定技能或不使用技能。指定模式下未勾选任何技能时，不开放技能。";
 "agents.skills.empty" = "技能库为空，可先到「技能」页创建。";
-"agents.skills.all_available" = "未挂载技能，全部可用";
+"agents.skills.all_available" = "全部已启用技能可用";
 "agents.skills.mounted_count" = "已挂载 %d 个技能";
 
 /* Knowledge */
@@ -394,8 +394,8 @@
 "skills.create.ai.log.thinking.done" = "思考完成，开始生成技能包";
 "skills.create.ai.log.generating" = "生成技能包…";
 "skills.rewrite.title" = "AI 重写技能";
-"skills.rewrite.hint" = "基于现有技能内容与你的改进说明重新生成，就地覆盖 SKILL.md 与脚本，其他资源文件保持不变";
-"skills.rewrite.action" = "开始重写";
+"skills.rewrite.hint" = "描述改进要求，生成后先审阅修改内容，再决定应用。";
+"skills.rewrite.action" = "生成修改预览";
 "skills.rewrite.action.short" = "AI 重写";
 "skills.rewrite.dirty_hint" = "请先保存修改再使用 AI 重写";
 "skills.rewrite.log.applied" = "技能已重写完成";
@@ -725,7 +725,7 @@
 "error.database" = "本地数据暂时无法访问，请稍后重试。若持续出现，请完整退出并重新打开应用，再检查数据与备份。";
 "error.chat.records_incompatible" = "当前空间的对话数据无法读取，数据库结构或数据格式可能与应用版本不兼容。请完整退出并重新打开最新版应用；若仍失败，请保留原数据库并检查备份。";
 "error.endpoint.insecure" = "端点必须使用 HTTPS，仅本地服务（localhost / 127.0.0.1 / ::1）允许 HTTP。";
-"chat.attach.add" = "添加附件（图片/音频，供 OCR 或转写）";
+"chat.attach.add" = "添加文件、图片、视频或音频";
 "chat.attach.paste_failed" = "无法粘贴图片。请重新复制，或通过附件按钮选择图片文件。";
 "search.sessions" = "搜索对话";
 "search.mail" = "搜索邮件";
@@ -833,8 +833,8 @@
 "settings.dispatcher.maxTokens" = "单次回复上限（Token）";
 "settings.dispatcher.maxSteps" = "工具步数预算（max steps）";
 "settings.dispatcher.subagentSteps" = "智体步数预算（sub-agent steps）";
-"settings.dispatcher.team" = "启用多智体协作（只读测试）";
-"settings.dispatcher.team.desc" = "允许调度 Agent 把独立的研究子任务并行交给 2–4 个只读智体；智体不能写文件、执行 Shell、发邮件或向用户提问。会增加 token 消耗，下一轮对话生效。";
+"settings.dispatcher.team" = "启用多智体协作";
+"settings.dispatcher.team.desc" = "支持并行分工、串行接力和制作与评审。默认只读；团队文件写入需另外开启并逐次审批。会增加模型用量，从下一轮生效。";
 "settings.dispatcher.teamWrites" = "允许团队写文件（逐次审批）";
 "settings.dispatcher.teamWrites.desc" = "智体只能写当前会话工作区内的 UTF-8 文本文件；每次写入都会出现在「协作」审批收件箱，等待你逐次批准。不提供 Shell、删除、邮件或工作区外写入。下一轮对话生效。";
 "settings.dispatcher.history" = "历史消息窗口";
@@ -1359,9 +1359,9 @@
 "product.context.request" = "最近请求约 %d Token · %d 张图片 · %d 个工具 · 共 %d 次请求";
 "product.context.estimate.help" = "按实际请求对象估算，包含系统提示、输入、工具、图片和历史；不等于计费用量。历史截断仅保留开头，并非语义摘要。";
 "product.context.attachment" = "附件引用：%@";
-"product.context.image.omitted" = "未发送图片：%@（加载失败、超限或模型不支持）";
+"product.context.image.omitted" = "未发送图片或视频画面（%@）。可能是文件无法读取、超出限制或模型不支持图片。";
 "product.context.memory" = "参考记忆：%@";
-"product.context.files.help" = "非图片附件只提供路径，是否读取请查看工具步骤。知识来源显示在回答下方。";
+"product.context.files.help" = "图片数包含视频采样帧。其他附件通过路径提供，可在工具步骤中查看读取记录。知识来源显示在回答下方。";
 "product.context.quote" = "补入完整内容";
 "product.context.quote.prefix" = "以下是需要重新参考的原文：";
 "product.context.tools" = "可用工具详情";
@@ -2326,6 +2326,26 @@
 "apps.script.artifact.details" = "大小：%ld 字节\nSHA-256：%@";
 "apps.script.diagnostics" = "Python 输出";
 "apps.script.selectFile" = "选择已导入的应用文件";
+"apps.image.choose" = "选择图片…";
+"apps.control.choose" = "请选择…";
+"apps.control.font" = "选择字体…";
+"apps.control.fontFile" = "导入字体文件";
+"apps.control.fontUnavailable" = "无法读取该字体文件。请选择其他字体或导入字体文件。";
+"apps.control.folder" = "选择文件夹…";
+"apps.control.required" = "此项为必填项。";
+"apps.control.length" = "请输入 %d 至 %d 个字符或项目。";
+"apps.control.invalid" = "请检查“%@”后重试。";
+"apps.control.number" = "请输入有效的有限数值。";
+"apps.control.invalidTree" = "树形数据存在循环或缺失的父级，请修正数据源。";
+"apps.control.previewUnavailable" = "请选择应用文件或生成结果后预览。";
+"apps.control.exportDetails" = "将此文件（%@）导出到所选位置。";
+"apps.control.exported" = "文件已导出";
+"apps.template.controls" = "原生控件";
+"apps.image.replace" = "更换图片…";
+"apps.image.clear" = "清除选择";
+"apps.image.unavailable" = "无法预览所选图片。请更换图片或清除选择。";
+"apps.image.unreadable" = "无法打开图片。请选择可读取的图片，文件最大 16 MiB，像素不超过 1 亿。";
+"apps.image.previewCapacity" = "预览空间已满。请清除另一张图片后重试。";
 "apps.script.fileUnavailable" = "所选文件已不可用";
 "apps.script.error.noRuntime" = "专用 Python 不可用。请先前往「设置 → 工具与自动化 → 管理 Python 环境」下载并安装，再运行此函数。";
 "apps.script.error.missingDependencies" = "缺少 Python 依赖或版本不兼容，函数未执行。请在本空间的 Python 环境中安装以下依赖，再次运行：";
@@ -3010,7 +3030,7 @@
 
 "knowledge.import.lastPage" = "PDF 结束页";
 
-"knowledge.import.limits" = "页码从 1 开始，留空表示全部。每批最多 50 个文件，每个文件最多 32 MB、200 页；提取内容每个最多 4 MB、每批最多 16 MB。更改选项后请重新提取。";
+"knowledge.import.limits" = "页码从 1 开始，留空表示全部。每批最多 50 个文件、16 MB 正文及 64 MB 图片；单个文件最多 32 MB、200 页及 4 MB 正文，图片单张最多 10 MB。更改选项后请重新提取。";
 
 "knowledge.import.extracted" = "已提取 %d 个内容段，共 %d 个字符";
 
@@ -3034,7 +3054,7 @@
 
 "knowledge.import.history.clear" = "清除此批次记录";
 
-"knowledge.import.retention" = "保存提取后的版本和来源路径。原文件仍由你管理；原文件删除后，已保存的知识与版本仍可阅读。重新选择文件后才能重新提取。";
+"knowledge.import.retention" = "图片原件随条目保存；其他格式保存提取版本和来源路径。来源丢失不影响已保存内容。更新来源需重新选择文件。";
 
 "knowledge.import.commit" = "按所选操作保存";
 
@@ -3082,7 +3102,7 @@
 
 "knowledge.import.reselect" = "重新选择并预览";
 
-"knowledge.source.title" = "来源与提取版本";
+"knowledge.source.title" = "来源与版本";
 
 "knowledge.source.check" = "检查来源是否变化";
 
@@ -3100,7 +3120,7 @@
 
 "knowledge.source.state.failed" = "来源检查失败，请重试或重新选择文件";
 
-"knowledge.source.versions" = "最近保存的提取与编辑版本";
+"knowledge.source.versions" = "正文版本";
 
 "knowledge.source.origin.manual" = "更新前保留的编辑正文";
 
@@ -3118,7 +3138,7 @@
 
 "knowledge.import.error.changed" = "文件或提取选项在预览后发生变化，请重新提取并检查。";
 
-"knowledge.import.error.conflict" = "知识内容或来源在预览后又被修改，请重新提取并检查冲突。";
+"knowledge.import.error.conflict" = "内容已在打开后被修改。请保留当前草稿，关闭后重新打开条目或重新提取来源，再核对合并。";
 
 "knowledge.import.error.sourceMissing" = "来源文件或记录已不存在，请重新定位文件或选择新的资料。";
 
@@ -3261,6 +3281,7 @@
 "project.knowledge.all" = "使用本空间全部知识";
 "project.knowledge.all.short" = "全部知识";
 "project.knowledge.count" = "%d 个知识库";
+"project.knowledge.none" = "未选知识库";
 "project.knowledge.empty" = "当前空间还没有知识库。";
 "project.knowledge.selected.help" = "未选择时不使用知识。范围约束知识工具与委派，本轮应用数据库及备份工具停用。";
 "project.knowledge.missing" = "所选知识库已不可用：%@";
@@ -3487,11 +3508,11 @@
 "model.parameters.capabilities" = "模型能力";
 "model.parameters.title" = "模型参数与运行预算";
 "model.parameters.context_section" = "本地上下文预算";
-"model.parameters.auto_context" = "使用默认上下文预算";
+"model.parameters.auto_context" = "使用模型最大上下文额度";
 "model.parameters.context_budget" = "上下文输入上限（Token）";
 "model.parameters.request_context_budget" = "本轮上下文输入预算：%d Token";
 "model.parameters.effective_context" = "实际输入预算：%d Token；已为回复和协议开销预留空间。";
-"model.parameters.context_help" = "默认 256,000 Token；手动范围 4,096–1,048,576。包含系统提示、历史、图片和工具内容。可用模型容量不足时自动收紧；未知的模型限制仍由服务商校验。";
+"model.parameters.context_help" = "自动使用模型已知容量，并为回复和协议开销预留空间；上限未知时使用兼容额度。手动范围 4,096–1,048,576，包含系统提示、历史、图片和工具内容。";
 "model.parameters.refresh" = "刷新能力";
 "model.parameters.context" = "上下文容量（Token）";
 "model.parameters.output_limit" = "模型输出上限（Token）";
@@ -3499,7 +3520,7 @@
 "model.parameters.source.provider" = "来源：服务商";
 "model.parameters.source.openRouter" = "来源：OpenRouter";
 "model.parameters.source.modelsDev" = "来源：Models.dev（参考目录）";
-"model.parameters.auto_output" = "自动设置单次回复上限";
+"model.parameters.auto_output" = "使用模型最大单次回复额度";
 "model.parameters.effective_output" = "单次回复最多 %d 个 Token。发送时还会核对本次输入和任务预算。";
 "model.parameters.auto_temperature" = "使用默认温度";
 "model.parameters.temperature_unsupported" = "当前模型和思考模式使用服务商设定的温度。";
@@ -3511,9 +3532,9 @@
 "model.parameters.auto_reasoning_budget" = "使用默认思考预算";
 "model.parameters.reasoning_budget" = "思考预算（Token）";
 "model.parameters.execution" = "应用执行策略";
-"model.parameters.execution_help" = "这些数值由应用管理：工具步数 2–200、子代理步数 2–100、历史消息 2–500 条。历史还受上下文 Token 预算限制。";
+"model.parameters.execution_help" = "默认使用应用上限：工具 200 步、智体 100 步、历史 500 条消息。仍受上下文和显式任务预算约束，可手动调低。";
 "model.parameters.scope" = "设置按提供商和模型保存，下次运行生效。刷新模型能力会保留手动设置。";
-"model.parameters.reset" = "恢复此模型的自动设置";
+"model.parameters.reset" = "恢复为此模型的最大默认额度";
 "model.parameters.invalid" = "参数超出应用允许范围。请检查上下文预算、输出、温度、步数和历史条数。";
 "model.parameters.save_failed" = "参数保存失败，请重新调整后重试。";
 "model.parameters.load_failed" = "参数加载失败，请重新选择模型后重试。";
@@ -4054,7 +4075,7 @@
 "mail.presets.delete" = "删除此项目？";
 "mail.presets.deleteHint" = "删除“%@”及其账号默认设置？已经插入草稿的文字会保留。";
 "mail.presets.bodyChanged" = "正文已变化，请重新预览后插入。";
-"mail.presets.previewHint" = "插入会添加此文字。替换会改写正文或当前草稿中未改动的签名；收件人、原文引用和附件会保留。";
+"mail.presets.previewHint" = "插入会添加内容及其格式和图片。替换会改写正文或未改动的签名；收件人和原文引用保留，仅属于被替换签名的图片会移除。";
 "mail.presets.replaceBody" = "替换正文";
 "mail.presets.replaceSignature" = "替换签名";
 "mail.presets.insert" = "插入";
@@ -4144,11 +4165,11 @@
 
 // Notes
 "nav.notes" = "笔记";
-"help.tour.notes" = "录制、转写和总结笔记，提取待办，并核对来源证据与截止日期。";
+"help.tour.notes" = "录音转写后可以生成总结、拆解待办，并核对每项待办的来源和截止日期。";
 "notes.new" = "新建";
 "notes.archived" = "归档";
 "notes.more" = "加载更多";
-"notes.empty" = "新建笔记，或导入文字、图片、音视频文件。";
+"notes.empty" = "可以直接开始录音，也可以拖入录音或视频。每个文件会成为一条会议笔记。";
 "notes.untitled" = "未命名笔记";
 "notes.title" = "标题";
 "notes.tags" = "标签";
@@ -4169,7 +4190,7 @@
 "notes.todos" = "待办";
 "notes.media" = "附件";
 "notes.summarize" = "生成总结";
-"notes.extract" = "提取待办";
+"notes.extract" = "拆解待办";
 "notes.addTodo" = "添加待办";
 "notes.newTodo" = "待办内容";
 "notes.reminder" = "写入提醒事项";
@@ -4211,8 +4232,8 @@
 "notes.portability" = "导入与备份";
 "notes.package.export" = "导出完整单条笔记备份";
 "notes.package.import" = "导入笔记备份";
-"notes.legacy.import" = "从 Memonta 条目目录导入";
-"notes.legacy.hint" = "选择单条目录或整批资料目录。按条预览、分块导入，取消后重新选择同一目录可继续，已导入的相同资料不会重复创建。加密文字可能请求原 Memonta Keychain 密钥，只读且不修改旧密钥。";
+"notes.legacy.import" = "从 Memozia / Memonta 条目目录导入";
+"notes.legacy.hint" = "选择单条目录或整批资料目录。按条预览、分块导入，取消后重新选择同一目录可继续，已导入的相同资料不会重复创建。加密文字可能请求原 Memozia / Memonta Keychain 密钥，只读且不修改旧密钥。";
 "notes.import.preview" = "导入预览";
 "notes.import.count" = "附件 %d 项，待办 %d 项";
 "notes.import.confirm" = "作为新笔记导入当前空间";
@@ -4284,7 +4305,7 @@
 "notes.mcp.stop" = "停止服务";
 "notes.protected.export" = "导出口令加密备份…";
 "notes.protected.import" = "导入口令加密备份…";
-"notes.protected.hint" = "兼容 Memonta 的加密备份。口令至少 12 个字符；不会保存口令，请自行保管以便恢复。导入时逐条预览并生成新身份。";
+"notes.protected.hint" = "支持导入 Memozia 和 Memonta 的口令备份。导出使用 .memontabackup 格式。请保管好至少 12 个字符的口令，恢复时需要输入。";
 "notes.protected.password" = "口令";
 "notes.protected.confirm" = "重复口令";
 "notes.protected.continue" = "选择备份位置…";
@@ -4297,7 +4318,7 @@
 "notes.mirror.hint" = "将未加密、不可变的笔记备份写入当前空间专用文件夹。生活和工作空间不能共用同一镜像文件夹。通过导入预览恢复修订；旧修订和已删除笔记的副本会保留。";
 "notes.mirror.written" = "已写入新修订：%d";
 
-"notes.legacy.collection" = "预览导入 Memonta 资料目录…";
+"notes.legacy.collection" = "预览导入 Memozia / Memonta 资料目录…";
 
 "notes.todo.details" = "详情";
 "notes.todo.owner" = "负责人";
@@ -4315,14 +4336,14 @@
 "notes.refresh" = "刷新列表";
 "notes.search" = "搜索录音或笔记";
 "notes.search.clear" = "清除搜索";
-"notes.status.todos" = "已拆待办";
+"notes.status.todos" = "已拆解待办";
 "notes.status.summary" = "已总结";
 "notes.status.raw" = "原始笔记";
 "notes.source" = "原始内容";
-"notes.actions" = "笔记操作";
+"notes.actions" = "更多";
 "notes.summary.history" = "编辑与历史总结";
 "notes.summary.empty" = "点击「生成总结」，提炼笔记中的要点与结论。";
-"notes.todos.empty" = "点击「拆解待办」，或手动添加待办事项。";
+"notes.todos.empty" = "点击「拆解待办」，或手动添加待办。";
 "notes.todo.completed" = "完成待办";
 "notes.image.preview.error" = "图片预览不可用，请在附件中打开原件。";
 "notes.summary.heading" = "总结";
@@ -4361,7 +4382,7 @@
 "notes.settings.language" = "识别语言（如 zh-CN）";
 "notes.settings.dictionary.enabled" = "启用纠词规则";
 "notes.settings.recording.hint" = "默认来源用于下一次录制；录制中仍可操作麦克风静音。回声消除用于双路音频的离线合成。";
-"notes.settings.todo.prompt" = "待办提取提示词（留空使用默认）";
+"notes.settings.todo.prompt" = "拆解待办提示词（留空使用默认值）";
 "notes.settings.prompts.hint" = "提示词影响下一次生成。待办输出必须为标题字符串 JSON 数组；队列在入队时保存配置快照。";
 "notes.settings.prompts.reset" = "恢复默认提示词";
 "notes.settings.reminders.authorize" = "授权访问提醒事项";
@@ -4527,7 +4548,7 @@
 "notes.speech.source" = "朗读内容";
 "notes.step.summary" = "生成总结";
 "notes.step.title" = "生成标题";
-"notes.step.todos" = "提取待办";
+"notes.step.todos" = "拆解待办";
 "notes.step.transcription" = "转写与已启用的说话人分析";
 "notes.step.visual" = "分析图片或视频关键帧";
 "notes.systemSpeech.prepare" = "准备当前语言的系统模型";
@@ -4641,7 +4662,7 @@
 "mail.signature.folder" = "文件夹";
 "mail.signature.message" = "最近邮件";
 "mail.signature.chooseMessage" = "选择邮件…";
-"mail.signature.selectText" = "选中要用作签名的文字，保存前还可以编辑。";
+"mail.signature.selectText" = "选中要用作签名的文字和图片占位项。会保留支持的格式、链接和内嵌图片。";
 "mail.signature.noFolder" = "此账号未找到已发送或草稿文件夹。";
 "mail.signature.noMessages" = "这个文件夹里没有近期邮件。请选择其他文件夹，或在网页版保存草稿后刷新。";
 "mail.signature.useSelection" = "使用选中文字";
@@ -4701,7 +4722,7 @@
 "help.faq.citations.desc" = "展开回答下方的「知识来源」，打开引用片段。新回答保留作答时的摘录，「查看当前文档」可对照最新正文。";
 "help.faq.retry.title" = "协作重试使用哪个项目？";
 "help.faq.retry.desc" = "重试确认中显示原工作区，执行沿用记录的文件夹和知识范围。较早任务缺少项目记录时，请回到原对话重新运行。";
-"help.faq.todos.title" = "再次提取待办会怎样？";
+"help.faq.todos.title" = "再次拆解待办会怎样？";
 "help.faq.todos.desc" = "匹配的已有事项保留编辑内容、完成状态和提醒关联。相对日期按已记录的录制日期计算；来源日期不明时保留原话供核对。";
 "help.faq.goal.title" = "如何验收目标成果？";
 "help.faq.goal.desc" = "进入「待验收」后，目标卡展开验收清单。打开本段成果，勾选已核对的标准，再保存逐项验收。「核对后继续」会启动下一段执行。";
@@ -4709,3 +4730,279 @@
 "help.faq.schedule.desc" = "「已错过」表示已超过补跑窗口，「已跳过」表示上一轮仍在执行，「已取消」表示收到了停止请求，「失败」表示执行出现错误。定时任务需要保持阿吉屋运行。";
 
 "product.setup.sources.remove" = "移除此资料";
+"notes.meeting.online" = "录线上会议";
+"notes.meeting.inPerson" = "录面对面会议";
+"notes.meeting.import" = "导入会议录音或视频";
+"notes.meeting.write" = "写笔记";
+"notes.entry.languages" = "条目语言";
+"notes.entry.inherit" = "沿用空间设置";
+"notes.entry.output" = "AI 输出语言";
+"notes.entry.output.default" = "跟随提示词";
+"notes.search.empty" = "没有匹配的笔记";
+"notes.source.choose" = "选择这份转写对应的录音";
+"notes.source.unavailable" = "这份转写的原录音已不可用。";
+"notes.playback.pause" = "暂停";
+"notes.entry.output.source" = "跟随原文语言";
+"notes.meeting.import.short" = "导入会议";
+"notes.capture.imageTitle" = "图片笔记 %@";
+"notes.capture.pasteImage" = "粘贴图片";
+"notes.capture.insertImage" = "插入图片…";
+"notes.capture.imageUnavailable" = "无法读取图片，请选择或复制一张图片后重试。";
+"notes.status.transcribed" = "已转写";
+"notes.status.untranscribed" = "未转写";
+"notes.mode" = "笔记模式";
+"notes.mode.standard" = "普通模式";
+"notes.mode.pro" = "专业模式";
+"notes.retranscribe" = "重转";
+"notes.transcript.empty" = "暂无转写。";
+"notes.kind.text" = "文字笔记";
+"notes.kind.image" = "图片笔记";
+"notes.kind.audio" = "录音";
+"notes.kind.video" = "视频";
+"notes.tab.visual" = "画面";
+"notes.todos.needsSummary" = "生成总结后即可拆解待办，也可以手动添加。";
+"notes.summary.needsTranscript" = "有转写文字后即可生成总结。";
+"notes.summary.needsText" = "添加正文、导入文字或识别图片文字后即可生成总结。";
+"model.parameters.unknown_limits" = "部分模型上限未知，当前自动值为兼容额度。可刷新模型能力或手动设置。";
+"model.parameters.reasoning_help" = "默认选择已确认支持的最高思考档位；选择“默认”则使用服务商设置。";
+
+"apps.control.lower" = "下限";
+"apps.control.upper" = "上限";
+"apps.control.start" = "开始";
+"apps.control.end" = "结束";
+"apps.control.newRow" = "新行";
+"apps.control.addRow" = "添加行";
+"apps.control.deleteRows" = "删除选中行";
+"apps.control.columns" = "列";
+"apps.control.constraint" = "请检查此值后重试。";
+"apps.dialog.previous" = "上一步";
+"apps.dialog.next" = "下一步";
+"apps.dialog.commit" = "提交";
+"apps.editor.find" = "查找";
+"apps.navigation.select" = "请选择一项";
+"apps.font.size" = "字号：%d";
+"apps.font.bold" = "粗体";
+"apps.font.italic" = "斜体";
+"apps.font.underline" = "下划线";
+"apps.font.strike" = "删除线";
+"apps.font.alignment" = "对齐";
+"apps.font.lineSpacing" = "行间距";
+"apps.font.color" = "颜色";
+"apps.font.leading" = "左对齐";
+"apps.font.center" = "居中";
+"apps.font.trailing" = "右对齐";
+"apps.font.justified" = "两端对齐";
+"apps.font.sample" = "天地玄黄，宇宙洪荒 · 0123456789";
+"apps.canvas.tool" = "工具";
+"apps.canvas.select" = "选择";
+"apps.canvas.rectangle" = "矩形";
+"apps.canvas.ellipse" = "椭圆";
+"apps.canvas.line" = "直线";
+"apps.canvas.freehand" = "自由绘制";
+"apps.canvas.text" = "文字";
+"apps.canvas.image" = "图片";
+"apps.canvas.erase" = "擦除";
+"apps.template.workbench" = "原生工作台";
+
+"apps.editor.format" = "格式";
+
+"agents.skills.scope" = "技能范围";
+
+"agents.skills.scope.none" = "不使用技能";
+
+"agents.skills.scope.selected" = "指定技能";
+
+"agents.skills.scope.all" = "全部已启用技能";
+
+"knowledge.image.add" = "插入图片";
+
+"knowledge.image.help" = "可选择、拖入或粘贴图片。单张最多 10 MB；含历史版本的条目图片合计最多 32 MB。原图随条目保存，取消后不保留。";
+
+"knowledge.image.pending" = "%d 张待保存图片";
+
+"knowledge.image.limit" = "每次最多添加 16 张图片，请分批添加。";
+
+"knowledge.import.warning.imageWithoutText" = "未识别到文字，原图仍可保存；可稍后补充说明。";
+
+"mail.compose.format.strikethrough" = "删除线";
+
+"mail.compose.format.link" = "添加或移除链接";
+
+"mail.compose.insertImages" = "插入内嵌图片";
+
+"knowledge.import.error.imageLimit" = "图片超出容量限制。单张最多 10 MB，每条目含历史版本合计最多 32 MB。请压缩图片或减少数量；历史图片已占满时可新建条目。";
+
+// Team workflows
+"team.create" = "发起协作";
+"team.create.workspace" = "工作区";
+"team.create.goal" = "任务目标";
+"team.create.limit" = "%d / %d 个字符";
+"team.create.no_agents" = "当前空间没有已启用的智体，请先在智体页启用至少一个。";
+"team.create.handoff" = "将在所选工作区的新对话中准备草稿；发送后开始执行，文件写入沿用对话审批规则。";
+"team.create.prepare" = "准备对话草稿";
+"team.create.workspace_changed" = "所选工作区已变化，请关闭后重新选择。";
+"team.create.prompt" = "请用「%@」模式协作完成以下目标：\n%@";
+"team.workflow" = "协作模式";
+"team.workflow.parallel" = "并行分工";
+"team.workflow.parallel.desc" = "多个智体独立处理可拆分的工作，再汇总结果。";
+"team.workflow.pipeline" = "串行接力";
+"team.workflow.pipeline.desc" = "按顺序完成专业阶段，后续阶段接收上游产物。";
+"team.workflow.review" = "制作与评审";
+"team.workflow.review.desc" = "先制作，再独立评审，最后根据意见交付完整修订稿。";
+"team.workflow.custom" = "自定义流程";
+"team.workflow.custom.desc" = "根据任务依赖组合并行与串行阶段，请在目标中说明交接关系。";
+"team.workflow.independent" = "可独立开始";
+"team.workflow.depends" = "依赖：%@";
+"team.subtask.instructions" = "任务要求";
+
+"skills.error.frontmatter.missing" = "SKILL.md 需要以两行 --- 包围的 YAML 头部。";
+
+"skills.error.frontmatter.invalid" = "请检查 SKILL.md 中 %@ 的格式；重复字段和不支持的语法无法保存。";
+
+"skills.error.contract.schema" = "%@ 的输入或产物规则无效或暂不支持，请修正后保存。";
+
+"skills.error.contract.input" = "请检查技能输入 %@ 的必填值与格式；脚本未运行。";
+
+"skills.error.package_changed" = "技能在预览生成后已被修改，请重新生成预览以保留最新改动。";
+
+"skills.rewrite.preview.title" = "审阅技能修改";
+
+"skills.rewrite.preview.hint" = "应用前请逐项检查修改内容。其他资源会保留，脚本仍需单独运行验证。";
+
+"skills.rewrite.preview.before" = "修改前";
+
+"skills.rewrite.preview.after" = "修改后";
+
+"skills.rewrite.preview.empty" = "没有文件改动。";
+
+"skills.rewrite.preview.new" = "新增文件";
+
+"skills.rewrite.preview.apply" = "应用修改";
+
+"skills.rewrite.preview.disabled" = "有脚本未通过检查，应用此版本后技能将被停用。";
+
+"knowledge.history.title" = "版本比较与恢复";
+
+"knowledge.history.restore.help" = "将此版本正文另存为新版本，保留当前标题、标签和目录；恢复前会再次检查是否被修改。";
+
+"knowledge.history.diff" = "当前正文 → 所选版本";
+
+"knowledge.history.version" = "所选版本";
+
+"knowledge.history.compareAgain" = "重新比较";
+
+"knowledge.history.restore" = "恢复此版本正文";
+
+"knowledge.history.restore.confirm" = "确认另存为新版本";
+
+"knowledge.history.changed" = "条目已发生变化，请重新比较后再恢复。";
+
+"knowledge.history.more" = "加载更多版本";
+
+"knowledge.source.origin.restore" = "恢复版本";
+
+"knowledge.source.origin.unknown" = "历史版本";
+
+"knowledge.evidence.page" = "第 %d 页";
+
+"knowledge.evidence.slide" = "幻灯片 %d";
+
+"knowledge.evidence.region" = "图中文字区域";
+
+"knowledge.evidence.position" = "引用位置";
+
+"knowledge.evidence.morePositions" = "此片段涉及更多位置，可展开完整历史正文查看。";
+
+"knowledge.evidence.open" = "查看保存时的来源位置";
+
+"knowledge.evidence.choosePDF" = "选择原 PDF 定位";
+
+"knowledge.evidence.choosePDF.help" = "重新选择原件后核对内容，再打开对应页。";
+
+"knowledge.evidence.fullVersion" = "展开完整历史正文";
+
+"knowledge.history.media.help" = "历史阅览仅显示已保存的正文和托管图片，不会自动回读旧文件路径或外链图片。";
+
+// Collaboration execution and discussions
+"team.section.tasks" = "执行任务";
+"team.section.discussions" = "讨论";
+"team.discussion.new" = "新建讨论";
+"team.discussion.members" = "讨论成员";
+"team.discussion.advisory" = "成员仅讨论提供的材料，不调用工具。整理结论后，可在所选工作区准备执行草稿。";
+"team.discussion.speaking" = "%@ 正在发言…";
+"team.discussion.target" = "发言成员";
+"team.discussion.all" = "所有成员";
+"team.discussion.rounds" = "%d 轮";
+"team.discussion.input" = "输入讨论内容";
+"team.discussion.stopping" = "正在停止…";
+"team.discussion.stop" = "停止讨论";
+"team.discussion.continue" = "继续讨论";
+"team.discussion.summarize" = "整理结论";
+"team.discussion.send" = "发送";
+"team.discussion.prepare" = "准备执行草稿";
+"team.discussion.empty" = "选择或新建讨论";
+"team.discussion.delete_confirm" = "删除这次讨论及其已保存的消息？";
+"team.discussion.you" = "你";
+"team.discussion.conclusion" = "讨论结论";
+"team.discussion.estimated_usage" = "约 %d tokens";
+"team.discussion.usage" = "%d tokens";
+"team.discussion.title" = "讨论主题";
+"team.discussion.member_hint" = "最多选择四个已启用成员，按选择顺序发言。";
+"team.discussion.execution_prompt" = "请依据以下讨论材料完成任务。保留原始用户要求，核实讨论建议与证据，并遵守当前对话的工作区、预算和审批规则。";
+"team.discussion.error" = "讨论未能继续。请核对成员与模型配置后重试。";
+"team.discussion.from_task" = "讨论此任务";
+"team.discussion.error.invalidSelection" = "请选择一至四个已启用成员，并核对指定发言人。";
+"team.discussion.error.limitReached" = "讨论内容或执行交接超出上限。请缩短材料，或新建讨论。";
+"team.discussion.error.staleRevision" = "讨论已被其他窗口更新，请重新打开后继续。";
+"team.discussion.error.unavailable" = "讨论或成员当前不可用，请核对所选记录、成员与模型设置。";
+"team.workflow.auto" = "自动选择";
+"team.workflow.auto.desc" = "简单任务由单个助手完成；独立研究或专业交接有明确收益时再组队。";
+"team.workflow.auto.prompt" = "请为以下目标选择合适的执行方式。简单工作直接完成或交给一个智体；分工有明确收益时再启用协作，并说明分工依据。";
+"team.auto.max_rounds" = "最多自动修订 %d 轮";
+"team.auto.readonly" = "自动修订仅用于只读协作，请先关闭团队写文件。";
+"team.auto.request" = "请以只读方式执行。交付内容未通过核验时，可在同一预算与截止时间内最多自动修订 %d 轮。";
+"team.auto.round" = "自动修订第 %d 轮";
+"team.stats.title" = "近期协作开销";
+"team.stats.row" = "%@：%d/%d 完成 · 中位用量 %d tokens · %d 秒";
+"team.stats.note" = "统计当前空间近期任务。模型和任务难度各异，历史用量与耗时仅供选择时参考。";
+"team.stats.unavailable" = "暂时无法读取历史统计，仍可准备任务。";
+"team.resume" = "继续未完成节点";
+"team.resume.confirm.title" = "复用已完成节点？";
+"team.resume.confirm.message" = "继续“%@”，复用可核验的已完成产物。复用结果保留原始观测时间，外部数据不会自动刷新。工作区输入变化或版本无法核实时会重新执行，不重放文件写入。";
+"team.resume.invalidated" = "输入版本与检查点无法确认一致，已重新执行原节点。";
+"team.resume.observed" = "复用原始观测：%@";
+"team.resume.source" = "查看原运行";
+"team.assignment" = "%@ · %@ · %@";
+"team.assignment.explicitID" = "按指定 ID";
+"team.assignment.exactName" = "按指定成员";
+"team.assignment.role" = "职责匹配";
+"team.assignment.capabilityFit" = "能力匹配";
+"team.checks.title" = "程序验收";
+"team.check.jsonSchema" = "JSON 结构";
+"team.check.textContains" = "指定内容";
+"team.check.evidenceCount" = "证据数量";
+"team.check.artifactCount" = "产物数量";
+"team.check.projectCheck" = "构建或测试回执";
+"team.checks.failed" = "程序验收未通过。";
+"team.check.failed" = "第 %d 项检查（%@）未通过。";
+"team.outcome.skipped" = "已跳过";
+"team.branch.skipped" = "未选择此流程分支，已跳过。";
+"team.branch.invalid" = "无法解析分支判断产物，请核对 JSON 和字段引用。";
+"team.branch.worker_skip" = "子任务不能自行跳过，已按执行失败处理。";
+"team.auto.prepare_failed" = "无法准备自动修订，请核对成员与剩余预算。";
+"team.auto.incomplete" = "自动修订未完成。";
+"team.auto.deadline" = "自动修订已超时或被取消。";
+"team.error.assignment.unavailable" = "指定智体不存在或已停用，请重新选择可用成员。";
+"team.error.assignment.ambiguous" = "有多个已启用智体使用此名称，请按稳定 ID 指定成员。";
+"team.error.assignment.unsupportedTools" = "当前权限下，候选智体无法满足所需工具。请调整任务要求或成员分配。";
+"team.error.assignment.modelMismatch" = "所选智体的模型与任务要求不一致，请调整智体模型或任务要求。";
+
+"team.verify.unavailable" = "当前任务无法重新核验，或保存状态已变化。请使用本次执行的任务，并先取得所需检查回执。";
+
+"team.discussion.reference" = "参考材料";
+
+"chat.pin.failed" = "未能保存置顶状态，请重试。";
+"browser.dialog.blocked" = "已拦截此网页的弹窗。";
+
+/* Release distribution */
+"settings.distribution.unnotarized" = "未公证测试版。macOS 可能会阻止打开此应用。";

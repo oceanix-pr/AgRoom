@@ -373,8 +373,6 @@ final class MarkdownRenderModel {
     /// preserves the active task; removing its key or changing scope cancels it.
     func loadResources() async {
         let request = resourceRequestID
-        let renderer = MarkdownWebRenderer(reusingHost: true)
-        defer { renderer.close() }
         while !Task.isCancelled, resourceRequestID == request,
               let key = inFlight?.key ?? resourceKeys.first(where: { resources[$0] == nil && !failedResources.contains($0) }) {
             let load: ResourceLoad
@@ -388,7 +386,7 @@ final class MarkdownRenderModel {
                         let image = try await imageLoader.decodeImage(data)
                         return MarkdownRenderedResource(image: NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)), pixelCount: image.width * image.height)
                     case .math, .mermaid:
-                        return try await renderer.render(key, dark: dark)
+                        return try await MarkdownRasterizerPool.shared.render(key, dark: dark)
                     }
                 }
                 load = ResourceLoad(key: key, task: task)
@@ -409,6 +407,8 @@ final class MarkdownRenderModel {
                 resources[key] = resource
                 allocatedVectorBytes += resource.vectorPDF?.count ?? 0
                 allocatedPixels += resource.pixelCount
+            } catch is CancellationError {
+                return
             } catch {
                 guard !Task.isCancelled, resourceRequestID == request else { return }
                 failedResources.insert(key)
@@ -503,6 +503,7 @@ final class MarkdownBlockRenderCache {
 @MainActor
 enum MarkdownAttributedStringBuilder {
     struct Style {
+        var preservesSoftLineBreaks = false
         var size: CGFloat = ReadingTypography().bodySize
         var bold = false
         var italic = false
@@ -520,7 +521,7 @@ enum MarkdownAttributedStringBuilder {
             var childStyle = style
             switch node.content {
             case .text(let text): output.append(literal(text, style: style))
-            case .softBreak: output.append(literal(" ", style: style))
+            case .softBreak: output.append(literal(style.preservesSoftLineBreaks ? "\u{2028}" : " ", style: style))
             // TextKit 段内换行，避免列表 / 引用续行重新应用首行缩进。
             case .hardBreak: output.append(literal("\u{2028}", style: style))
             case .code(let text):
@@ -669,6 +670,7 @@ private struct MarkdownSegmentBuilder {
 
     private func style(_ context: MarkdownBlockContext) -> MarkdownAttributedStringBuilder.Style {
         var style = MarkdownAttributedStringBuilder.Style(size: typography.bodySize)
+        style.preservesSoftLineBreaks = typography.preservesSoftLineBreaks
         style.resources = resources
         style.failed = failed
         if !context.quoteIndents.isEmpty { style.color = .secondaryLabelColor }

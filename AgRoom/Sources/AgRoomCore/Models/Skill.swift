@@ -104,6 +104,12 @@ public struct Skill: Codable, Identifiable, Equatable, Sendable {
     /// 产物必需字段（frontmatter output-required-fields 字段，逗号分隔）：
     /// 对 `.json` 产物进一步校验顶层必需字段（参数提取类技能的参数表契约）。
     public var outputRequiredFields: [String]
+    /// Optional JSON Schema subset for the structured `parameters` script input.
+    public var inputSchema: String?
+    /// Relative scratch JSON path -> JSON Schema subset.
+    public var outputSchemas: [String: String]
+    /// Opaque unknown frontmatter values, retained when editing or rewriting.
+    public var extraFrontmatter: [String: String]
     public var isEnabled: Bool
     public var createdAt: Date
     public var updatedAt: Date
@@ -119,6 +125,9 @@ public struct Skill: Codable, Identifiable, Equatable, Sendable {
         workspaceFolder: String? = nil,
         outputs: [String] = [],
         outputRequiredFields: [String] = [],
+        inputSchema: String? = nil,
+        outputSchemas: [String: String] = [:],
+        extraFrontmatter: [String: String] = [:],
         isEnabled: Bool = true
     ) {
         self.id = id
@@ -131,6 +140,9 @@ public struct Skill: Codable, Identifiable, Equatable, Sendable {
         self.workspaceFolder = workspaceFolder
         self.outputs = outputs
         self.outputRequiredFields = outputRequiredFields
+        self.inputSchema = inputSchema
+        self.outputSchemas = outputSchemas
+        self.extraFrontmatter = extraFrontmatter
         self.isEnabled = isEnabled
         self.createdAt = Date()
         self.updatedAt = Date()
@@ -142,6 +154,19 @@ public struct Skill: Codable, Identifiable, Equatable, Sendable {
     public var displayName: String {
         let trimmedAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmedAlias.isEmpty ? name : trimmedAlias
+    }
+
+    /// Generation formats in older models omit these fields. Keep constraints unless a replacement is supplied.
+    func preservingMetadata(from original: Skill) -> Skill {
+        var value = self
+        if value.workspaceFolder == nil { value.workspaceFolder = original.workspaceFolder }
+        if value.allowedTools.isEmpty { value.allowedTools = original.allowedTools }
+        if value.inputSchema == nil { value.inputSchema = original.inputSchema }
+        if value.outputs.isEmpty { value.outputs = original.outputs }
+        if value.outputRequiredFields.isEmpty { value.outputRequiredFields = original.outputRequiredFields }
+        if value.outputSchemas.isEmpty { value.outputSchemas = original.outputSchemas }
+        value.extraFrontmatter = original.extraFrontmatter.merging(value.extraFrontmatter) { _, proposed in proposed }
+        return value
     }
 
     // MARK: - Validation
@@ -176,7 +201,7 @@ public struct Skill: Codable, Identifiable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, alias, description, content, allowedTools, variables, workspaceFolder
-        case outputs, outputRequiredFields
+        case outputs, outputRequiredFields, inputSchema, outputSchemas, extraFrontmatter
         case isEnabled, createdAt, updatedAt
         // 旧版字段（type/config），仅用于读取迁移
         case type, config
@@ -198,6 +223,9 @@ public struct Skill: Codable, Identifiable, Equatable, Sendable {
         // 旧数据无产物契约：空集合 = 不声明，不参与完成判定
         outputs = try container.decodeIfPresent([String].self, forKey: .outputs) ?? []
         outputRequiredFields = try container.decodeIfPresent([String].self, forKey: .outputRequiredFields) ?? []
+        inputSchema = try container.decodeIfPresent(String.self, forKey: .inputSchema)
+        outputSchemas = try container.decodeIfPresent([String: String].self, forKey: .outputSchemas) ?? [:]
+        extraFrontmatter = try container.decodeIfPresent([String: String].self, forKey: .extraFrontmatter) ?? [:]
 
         if let content = try container.decodeIfPresent(String.self, forKey: .content) {
             self.content = content
@@ -233,6 +261,9 @@ public struct Skill: Codable, Identifiable, Equatable, Sendable {
         try container.encodeIfPresent(workspaceFolder, forKey: .workspaceFolder)
         try container.encode(outputs, forKey: .outputs)
         try container.encode(outputRequiredFields, forKey: .outputRequiredFields)
+        try container.encodeIfPresent(inputSchema, forKey: .inputSchema)
+        try container.encode(outputSchemas, forKey: .outputSchemas)
+        try container.encode(extraFrontmatter, forKey: .extraFrontmatter)
         try container.encode(isEnabled, forKey: .isEnabled)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(updatedAt, forKey: .updatedAt)
@@ -247,76 +278,69 @@ public enum SkillDocument {
     public enum DocumentError: Error, Equatable, LocalizedError {
         case missingFrontmatter
         case missingName
+        case invalidField(String)
 
         public var errorDescription: String? {
             switch self {
             case .missingFrontmatter: return "SKILL.md must start with YAML frontmatter (--- ... ---)"
             case .missingName: return "SKILL.md frontmatter must contain a 'name' field"
+            case .invalidField(let field): return "Unsupported, duplicate or malformed SKILL.md field: \(field)"
             }
         }
     }
 
-    /// 解析 SKILL.md 文本为技能（仅取标准字段，其余字段忽略）
+    /// Parses the supported YAML subset and retains unknown fields without interpreting them.
     public static func parse(_ text: String) throws -> Skill {
-        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard normalized.hasPrefix("---") else { throw DocumentError.missingFrontmatter }
-        let afterFirst = normalized.dropFirst(3)
-        guard let close = afterFirst.range(of: "\n---") else { throw DocumentError.missingFrontmatter }
-
-        var fields: [String: String] = [:]
-        for line in afterFirst[..<close.lowerBound]
-            .split(whereSeparator: \.isNewline) {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let key = line[..<colon].trimmingCharacters(in: .whitespaces)
-            var value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            if value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") {
-                value = String(value.dropFirst().dropLast())
+        guard text.utf8.count <= 512 * 1024 else { throw DocumentError.invalidField("frontmatter size") }
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\u{FEFF}").union(.whitespacesAndNewlines))
+        let lines = normalized.components(separatedBy: "\n")
+        guard lines.first?.trimmingCharacters(in: .whitespaces) == "---",
+              let close = lines.indices.dropFirst().first(where: { lines[$0].hasPrefix("---") && lines[$0].trimmingCharacters(in: .whitespaces) == "---" }) else {
+            throw DocumentError.missingFrontmatter
+        }
+        let parsed = try SkillFrontmatter.fields(Array(lines[1..<close]))
+        let fields = Dictionary(uniqueKeysWithValues: parsed.map { ($0.key, $0) })
+        func scalar(_ key: String) throws -> String {
+            try fields[key].map(SkillFrontmatter.scalar) ?? ""
+        }
+        func list(_ key: String) throws -> [String] {
+            try fields[key].map(SkillFrontmatter.list) ?? []
+        }
+        let name = try scalar("name")
+        guard !name.isEmpty else { throw DocumentError.missingName }
+        let workspace = try scalar("workspace-folder")
+        let allowed: String
+        if let field = fields["allowed-tools"] {
+            let tools = try SkillFrontmatter.list(field).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            allowed = tools.isEmpty ? "[]" : tools.joined(separator: ", ")
+        } else { allowed = "" }
+        let input = try scalar("input-schema")
+        if fields["input-schema"] != nil, input.isEmpty { throw DocumentError.invalidField("input-schema") }
+        if !input.isEmpty { try SkillJSONContract.validateDefinition(input, input: true) }
+        let schemaMap = try scalar("output-schemas")
+        if fields["output-schemas"] != nil, schemaMap.isEmpty { throw DocumentError.invalidField("output-schemas") }
+        var outputSchemas: [String: String] = [:]
+        if !schemaMap.isEmpty {
+            guard let map = try JSONSerialization.jsonObject(with: Data(schemaMap.utf8)) as? [String: Any] else {
+                throw DocumentError.invalidField("output-schemas")
             }
-            fields[key] = value
+            for (path, definition) in map {
+                let json = try SkillJSONContract.encode(definition)
+                try SkillJSONContract.validateDefinition(json)
+                guard SkillJSONContract.validOutputPath(path) else {
+                    throw DocumentError.invalidField("output-schemas")
+                }
+                outputSchemas[path] = json
+            }
         }
-        guard let name = fields["name"], !name.isEmpty else { throw DocumentError.missingName }
-
-        let body = afterFirst[close.upperBound...]
-            .drop(while: \.isNewline)
-        // variables：逗号分隔的占位变量清单（如 "department, meeting_date"）
-        let variables = (fields["variables"] ?? "")
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        // workspace-folder：技能指定工作区（受管文件区内文件夹路径，可省略）
-        let workspaceFolder = fields["workspace-folder"]?
-            .trimmingCharacters(in: .whitespaces)
-        // allowed-tools 的“出现过但为空”与“未出现”语义不同：前者是显式空集合，
-        // 后者继承父级工具面。用 "[]" 作为显式空的稳定标记。
-        let allowedTools: String
-        if let raw = fields["allowed-tools"] {
-            let trimmed = raw.trimmingCharacters(in: .whitespaces)
-            allowedTools = trimmed.isEmpty ? "[]" : trimmed
-        } else {
-            allowedTools = ""
-        }
-        // outputs / output-required-fields：逗号分隔清单（产物契约，可选）
-        let outputs = Self.commaList(fields["outputs"])
-        let outputRequiredFields = Self.commaList(fields["output-required-fields"])
-        return Skill(
-            name: name,
-            alias: fields["alias"] ?? "",
-            description: fields["description"] ?? "",
-            content: String(body),
-            allowedTools: allowedTools,
-            variables: variables,
-            workspaceFolder: (workspaceFolder?.isEmpty == true) ? nil : workspaceFolder,
-            outputs: outputs,
-            outputRequiredFields: outputRequiredFields
-        )
-    }
-
-    /// 逗号分隔清单解析（空白项剔除）
-    private static func commaList(_ raw: String?) -> [String] {
-        (raw ?? "")
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+        return Skill(name: name, alias: try scalar("alias"), description: try scalar("description"),
+            content: lines.dropFirst(close + 1).drop(while: { $0.isEmpty }).joined(separator: "\n"),
+            allowedTools: allowed, variables: try list("variables"),
+            workspaceFolder: workspace.isEmpty ? nil : workspace,
+            outputs: try list("outputs"), outputRequiredFields: try list("output-required-fields"),
+            inputSchema: input.isEmpty ? nil : input, outputSchemas: outputSchemas,
+            extraFrontmatter: Dictionary(uniqueKeysWithValues: parsed.filter { !SkillFrontmatter.known.contains($0.key) }.map { ($0.key, $0.preserved) }))
     }
 
     /// 序列化为 SKILL.md 文本（可保存为文件与其他工具互通）
@@ -335,16 +359,25 @@ public enum SkillDocument {
             lines.append("allowed-tools: \(yamlQuote(skill.allowedTools))")
         }
         if !skill.variables.isEmpty {
-            lines.append("variables: \(yamlQuote(skill.variables.joined(separator: ", ")))")
+            lines.append("variables: \(jsonList(skill.variables))")
         }
         if let folder = skill.workspaceFolder, !folder.isEmpty {
             lines.append("workspace-folder: \(yamlQuote(folder))")
         }
         if !skill.outputs.isEmpty {
-            lines.append("outputs: \(yamlQuote(skill.outputs.joined(separator: ", ")))")
+            lines.append("outputs: \(jsonList(skill.outputs))")
         }
         if !skill.outputRequiredFields.isEmpty {
-            lines.append("output-required-fields: \(yamlQuote(skill.outputRequiredFields.joined(separator: ", ")))")
+            lines.append("output-required-fields: \(jsonList(skill.outputRequiredFields))")
+        }
+        if let input = skill.inputSchema { lines.append("input-schema: \(yamlQuote(input))") }
+        if !skill.outputSchemas.isEmpty {
+            let objects = skill.outputSchemas.mapValues { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) ?? NSNull() }
+            let json = (try? SkillJSONContract.encode(objects)) ?? "null"
+            lines.append("output-schemas: \(yamlQuote(json))")
+        }
+        for key in skill.extraFrontmatter.keys.sorted() {
+            if let raw = skill.extraFrontmatter[key], let line = SkillFrontmatter.preservedLine(key: key, raw: raw) { lines.append(line) }
         }
         lines.append("---")
         lines.append("")
@@ -352,11 +385,9 @@ public enum SkillDocument {
         return lines.joined(separator: "\n")
     }
 
-    private static func yamlQuote(_ value: String) -> String {
-        let escaped = value
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: " ")
-        return "\"\(escaped)\""
+    private static func yamlQuote(_ value: String) -> String { SkillFrontmatter.quote(value) }
+
+    private static func jsonList(_ values: [String]) -> String {
+        String(decoding: (try? JSONEncoder().encode(values)) ?? Data("[]".utf8), as: UTF8.self)
     }
 }

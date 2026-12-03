@@ -56,7 +56,9 @@ public struct LocalKnowledgeEmbedder: KnowledgeEmbeddingProvider {
         }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() } // 只清理只读句柄。
-        guard try handle.read(upToCount: 4) == Data("GGUF".utf8) else {
+        guard let stamp = try? FileIdentityStamp.opened(handle.fileDescriptor),
+              try handle.read(upToCount: 4) == Data("GGUF".utf8),
+              try FileIdentityStamp.read(url) == stamp else {
             throw KnowledgeEmbeddingError.invalidModel
         }
         let executable = executableURL ?? Self.bundledExecutableURL()
@@ -66,8 +68,7 @@ public struct LocalKnowledgeEmbedder: KnowledgeEmbeddingProvider {
         self.modelURL = url
         self.executableURL = executable
         // 权重换路径/被替换即视为新索引；分段、前缀、pooling、维度也参与版本。
-        let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        let identity = "qwen3-0.6b/1024/last/l2/chunk-v1/prompt-v1/\(url.path)/\(values.fileSize ?? 0)/\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+        let identity = "qwen3-0.6b/1024/last/l2/chunk-v1/prompt-v2/\(url.path)/\(stamp.fingerprint)"
         indexIdentity = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -96,8 +97,8 @@ public struct LocalKnowledgeEmbedder: KnowledgeEmbeddingProvider {
 }
 
 /// 串行化 GPU 使用。仅持有执行互斥标记，不缓存查询、向量或空间服务。
-/// 每批一个短命进程，完成/失败/取消都释放模型内存，不留下驻留服务或监听端口。
-private actor KnowledgeEmbeddingExecutor {
+/// 相邻批次共用离线模型，匿名管道按帧交换，空闲或内存压力时释放。
+actor KnowledgeEmbeddingExecutor {
     static let shared = KnowledgeEmbeddingExecutor()
     private var isBusy = false
 
@@ -118,70 +119,38 @@ private actor KnowledgeEmbeddingExecutor {
     }
 
     private static func run(_ texts: [String], isQuery: Bool, provider: LocalKnowledgeEmbedder) async throws -> [[Float]] {
-        // 唯一临时目录，权限 0700；不把私人正文放进命令行参数或进程日志。
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("agroom-embedding-\(UUID())")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                               attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: directory) } // 派生输入可安全清理。
-        let separator = "<agroom-\(UUID())>"
-        let inputs = texts.map { text in
-            isQuery ? "Instruct: Given a question, retrieve relevant passages from personal notes and documents that answer the question.\nQuery: \(text)" : text
+        // Byte fallback can consume one token per byte. Including instructions and
+        // reserving special tokens makes this bound safe even for dense punctuation.
+        let inputs = texts.enumerated().compactMap { index, text in
+            embeddingFrame(text, isQuery: isQuery).map { (index, $0) }
         }
-        let inputURL = directory.appendingPathComponent("input.txt")
-        try inputs.joined(separator: separator).write(to: inputURL, atomically: true, encoding: .utf8)
-        let process = Process()
-        process.executableURL = provider.executableURL
-        process.arguments = ["-m", provider.modelURL.path, "-f", inputURL.path,
-                             "--pooling", "last", "--embd-normalize", "2",
-                             "--embd-output-format", "json", "--embd-separator", separator,
-                             "-c", "8192", "-b", "8192", "-ub", "8192", "-ngl", "99",
-                             "--log-verbosity", "0", "--offline"]
-        let output = Pipe(), errors = Pipe()
-        process.standardOutput = output
-        process.standardError = errors
-        let stdout = BoundedOutputCollector(limit: 2_000_000)
-        let stderr = BoundedOutputCollector(limit: 2_000_000)
-        output.fileHandleForReading.readabilityHandler = { h in
-            let data = h.availableData
-            if data.isEmpty { h.readabilityHandler = nil } else { stdout.append(data) }
-        }
-        errors.fileHandleForReading.readabilityHandler = { h in
-            let data = h.availableData
-            if data.isEmpty { h.readabilityHandler = nil } else { stderr.append(data) }
-        }
-        let cancelled = CancellationGate(), timeout = CancellationGate()
-        defer {
-            output.fileHandleForReading.readabilityHandler = nil
-            errors.fileHandleForReading.readabilityHandler = nil
-        }
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                process.terminationHandler = { _ in continuation.resume() }
-                do {
-                    try process.run()
-                    if cancelled.isCancelled { ProcessTerminator.terminate(process: process, label: "knowledge-embedding") }
-                    ProcessTerminator.scheduleTimeout(process: process, timeout: 120, label: "knowledge-embedding") {
-                        timeout.markCancelled()
-                    }
-                } catch { continuation.resume(throwing: KnowledgeEmbeddingError.inferenceFailed) }
-            }
-        } onCancel: {
-            cancelled.markCancelled()
-            ProcessTerminator.terminate(process: process, label: "knowledge-embedding")
-        }
-        try Task.checkCancellation()
-        if timeout.isCancelled { throw KnowledgeEmbeddingError.timedOut }
-        guard process.terminationStatus == 0 else { throw KnowledgeEmbeddingError.inferenceFailed }
-        output.fileHandleForReading.readabilityHandler = nil
-        errors.fileHandleForReading.readabilityHandler = nil
-        stdout.append(output.fileHandleForReading.readDataToEndOfFile())
-        stderr.append(errors.fileHandleForReading.readDataToEndOfFile())
-        // llama.cpp 的 LOG 输出通道随构建版本变化；两个通道均只在内存中解析，不写日志。
-        for data in [stdout.data, stderr.data] {
-            if let result = try? decodeOutput(data, count: texts.count) { return result }
-        }
-        throw KnowledgeEmbeddingError.invalidVector
+        var vectors = Array(repeating: [Float](repeating: 0, count: KnowledgeVector.dimension), count: texts.count)
+        guard !inputs.isEmpty else { return vectors }
+        do {
+            let encoded = try await worker.request(inputs.map { $0.1 }, configuration: .init(executable: provider.executableURL,
+                model: provider.modelURL, identity: provider.indexIdentity), timeout: 120, limit: KnowledgeVector.dimension * 4)
+            guard encoded.count == inputs.count else { throw KnowledgeEmbeddingError.invalidVector }
+            for (input, data) in zip(inputs, encoded) { vectors[input.0] = try KnowledgeVector.decode(data) }
+            return vectors
+        } catch IdleExpiringProcessWorker.Failure.timeout { throw KnowledgeEmbeddingError.timedOut }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw KnowledgeEmbeddingError.inferenceFailed }
     }
+
+    static func embeddingFrame(_ text: String, isQuery: Bool) -> Data? {
+        let ignored = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+        let trimmed = text.trimmingCharacters(in: ignored)
+        guard !trimmed.isEmpty else { return nil }
+        let prefix = isQuery ? "Instruct: Given a question, retrieve relevant passages from personal notes and documents that answer the question.\nQuery: " : ""
+        var data = Data(prefix.utf8)
+        for scalar in trimmed.unicodeScalars {
+            guard data.count + scalar.utf8.count <= 1_896 else { break }
+            data.append(contentsOf: scalar.utf8)
+        }
+        return data
+    }
+
+    private static let worker = IdleExpiringProcessWorker(label: "com.agroom.embedding")
 
     private struct Output: Decodable {
         struct Entry: Decodable { let index: Int; let embedding: [Float] }
@@ -203,15 +172,33 @@ private actor KnowledgeEmbeddingExecutor {
 enum KnowledgeVector {
     static let dimension = 1024
     static func normalized(_ vector: [Float]) throws -> [Float] {
-        guard vector.count == dimension, vector.allSatisfy(\.isFinite) else { throw KnowledgeEmbeddingError.invalidVector }
-        let norm = sqrt(vector.reduce(0.0) { $0 + Double($1) * Double($1) })
-        guard norm.isFinite, norm > 1e-10 else { throw KnowledgeEmbeddingError.invalidVector }
-        return vector.map { Float(Double($0) / norm) }
+        guard vector.count == dimension, let normalized = SIMDVectorMath.normalize(vector, minimumNorm: 1e-10) else {
+            throw KnowledgeEmbeddingError.invalidVector
+        }
+        return normalized
     }
     static func encode(_ vector: [Float]) throws -> Data {
         let normalized = try normalized(vector)
         return normalized.withUnsafeBufferPointer { pointer in Data(buffer: pointer) }
     }
+    /// Vectors are normalized on insertion. Reuse one aligned copy buffer for sliced BLOBs.
+    static func dot(_ query: [Float], encoded: Data, scratch: inout [Float]) -> Float? {
+        guard query.count == dimension, encoded.count == dimension * MemoryLayout<Float>.stride else { return nil }
+        return encoded.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return nil }
+            let score: Float?
+            if Int(bitPattern: base).isMultiple(of: MemoryLayout<Float>.alignment) {
+                score = SIMDVectorMath.dot(query, UnsafeBufferPointer(start: base.assumingMemoryBound(to: Float.self), count: dimension))
+            } else {
+                if scratch.count != dimension { scratch = [Float](repeating: 0, count: dimension) }
+                scratch.withUnsafeMutableBytes { $0.copyMemory(from: raw) }
+                score = SIMDVectorMath.dot(query, scratch)
+            }
+            guard let score, abs(score) <= 1.0001 else { return nil }
+            return score
+        }
+    }
+
     static func decode(_ data: Data) throws -> [Float] {
         guard data.count == dimension * MemoryLayout<Float>.size else { throw KnowledgeEmbeddingError.invalidVector }
         // macOS 支持的平台均为小端；不依赖 Data 的对齐。

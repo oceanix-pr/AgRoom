@@ -3,7 +3,53 @@ import AVFoundation
 import CryptoKit
 import GRDB
 
+/// Memozia's languages.json uses an absent spoken/script choice for inheritance,
+/// an empty spoken value for automatic recognition, and BCP 47 for output.
+public struct NoteEntryLanguages: Codable, Equatable, Sendable {
+    public var spoken: String?
+    public var script: String?
+    public var output: String?
+    public init(spoken: String? = nil, script: String? = nil, output: String? = nil) {
+        self.spoken = spoken; self.script = script; self.output = output
+    }
+    public static let outputCodes = ["zh-Hans", "zh-Hant", "en", "ja", "ko", "de", "fr", "es", "it", "pt", "ru",
+                                     "uk", "nl", "pl", "tr", "ar", "hi", "id", "sv", "th", "vi"]
+    public static let spokenCodes = ["zh", "zh-Yue"] + outputCodes.dropFirst(2)
+
+    public func validate() throws {
+        guard spoken.map({ $0.isEmpty || Self.spokenCodes.contains($0) }) != false,
+              script.map({ ["original", "simplified", "traditional"].contains($0) }) != false,
+              output.map({ $0.isEmpty || Self.outputCodes.contains($0) }) != false else { throw NoteStoreError.invalidContent }
+    }
+    func applying(to defaults: NoteTranscriptionSettings) throws -> NoteTranscriptionSettings {
+        try validate()
+        var settings = defaults
+        if let spoken {
+            if spoken.isEmpty {
+                // System Speech needs a concrete locale. Keep the space's selected locale.
+                if settings.effectiveEngine != "system" { settings.locale = "auto" }
+            } else if spoken == "zh-Yue" {
+                settings.locale = "yue-HK"
+            } else {
+                settings.locale = TranscriptionService.supportedLocales.first {
+                    $0.locale.language.languageCode?.identifier == spoken
+                }?.locale.identifier ?? spoken
+            }
+        }
+        if let script { settings.normalization = script == "original" ? "none" : script }
+        if let output { settings.outputLanguage = output }
+        return settings
+    }
+
+    static func outputInstruction(_ code: String?) -> String {
+        guard let code, code.isEmpty || outputCodes.contains(code) else { return "" }
+        let target = code.isEmpty ? "the primary language of the source content" : "BCP 47 language \(code)"
+        return " Use \(target) for the output, including headings and titles, regardless of the template language. Keep verbatim evidence, identifiers and JSON field names unchanged."
+    }
+}
+
 public struct NoteTranscriptionSettings: Codable, Sendable, Equatable {
+    public var outputLanguage: String?
     public var redactText: Bool?
     public var privateTerms: String?
     public var engine: String?
@@ -27,6 +73,8 @@ public struct NoteTranscriptionSettings: Codable, Sendable, Equatable {
 
     public var effectiveEngine: String { engine ?? (cloudModel == nil ? "system" : "cloud") }
 
+    var outputInstruction: String { NoteEntryLanguages.outputInstruction(outputLanguage) }
+
     public func recognitionMatches(_ other: Self) -> Bool {
         effectiveEngine == other.effectiveEngine && locale == other.locale && normalization == other.normalization &&
         dictionary == other.dictionary && cloudModel == other.cloudModel && providerIdentity == other.providerIdentity &&
@@ -36,6 +84,7 @@ public struct NoteTranscriptionSettings: Codable, Sendable, Equatable {
     public func validate() throws {
         guard ["system", "cloud", "whisper"].contains(effectiveEngine), ["none", "simplified", "traditional"].contains(normalization),
               dictionary.utf8.count <= 32_768, locale.count <= 64,
+              outputLanguage.map({ $0.isEmpty || NoteEntryLanguages.outputCodes.contains($0) }) != false,
               cloudModel.map({ !$0.isEmpty && $0.count <= 200 && !$0.contains(where: { $0.isNewline }) }) != false else { throw NoteStoreError.invalidContent }
         guard (privateTerms?.utf8.count ?? 0) <= 32_768, (privateTerms?.components(separatedBy: .newlines).count ?? 0) <= 500,
               (whisperBookmark?.count ?? 0) <= 65_536, (diarizationBookmark?.count ?? 0) <= 65_536 else { throw NoteStoreError.tooLarge }
@@ -110,22 +159,23 @@ public struct NoteMediaTranscriber: Sendable {
     private let duration: @Sendable (URL) async throws -> Double
     private let recognize: Recognize
 
-    public init() {
+    public init() { self.init(coordinator: .system) }
+
+    init(coordinator: SpeechTranscriptionCoordinator) {
         duration = { url in try await AVURLAsset(url: url).load(.duration).seconds }
-        recognize = Self.recognizeSlice
+        recognize = { url, start, length, locale in
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let target = directory.appendingPathComponent("slice.m4a")
+            try await Self.exportAudioSlice(source: url, target: target, start: start, length: length)
+            do { return try await coordinator.recognize(target, locale: locale) }
+            catch TranscriptionService.TranscriptionError.noResult { return .init(text: "", segments: []) }
+        }
     }
 
     public static func cloud(provider: CloudProvider, model: String) -> NoteMediaTranscriber {
-        NoteMediaTranscriber(duration: { url in try await AVURLAsset(url: url).load(.duration).seconds }, recognize: { url, start, length, locale in
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            defer { try? FileManager.default.removeItem(at: root) }
-            let target = root.appendingPathComponent("slice.m4a")
-            try await exportAudioSlice(source: url, target: target, start: start, length: length)
-            let data = try NoteCaptureRecovery.read(target, maximum: 25 * 1024 * 1024)
-            let result = try await provider.transcribeAudio(data, modelName: model, language: locale)
-            return NoteTranscriptionChunk(text: result.text, segments: result.segments.map { NoteSegment(timestamp: $0.timestamp, endTimestamp: $0.endTimestamp, text: $0.text) })
-        })
+        NoteMediaTranscriber(coordinator: .cloud(provider: provider, model: model))
     }
 
     /// Injection for deterministic cancellation/resume tests without system permissions.
@@ -162,21 +212,6 @@ public struct NoteMediaTranscriber: Sendable {
 
     public static func sourceHash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
-    private static func recognizeSlice(url: URL, start: Double, length: Double, locale: String) async throws -> NoteTranscriptionChunk {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let target = directory.appendingPathComponent("slice.m4a")
-        try await exportAudioSlice(source: url, target: target, start: start, length: length)
-        try Task.checkCancellation()
-        do {
-            if NoteSystemSpeech.available { return try await NoteSystemSpeech.transcribe(target, locale: locale) }
-            let result = try await TranscriptionService().transcribeFile(at: target, locale: Locale(identifier: locale))
-            return NoteTranscriptionChunk(text: result.text, segments: result.segments.map { NoteSegment(timestamp: $0.timestamp, endTimestamp: $0.endTimestamp, text: $0.text) })
-        } catch TranscriptionService.TranscriptionError.noResult {
-            return NoteTranscriptionChunk(text: "", segments: [])
-        }
-    }
     static func exportAudioSlice(source: URL, target: URL, start: Double, length: Double) async throws {
         guard start.isFinite, start >= 0, length.isFinite, length > 0, length <= chunkSeconds else { throw NoteStoreError.invalidContent }
         let asset = AVURLAsset(url: source)

@@ -77,9 +77,9 @@ public struct ProductTaskCenterPage: Sendable {
 /// of loading every conversation or taking the latest answer from each one.
 public struct ProductTaskCenterStore: Sendable {
     public static let didChange = Notification.Name("agroom.product.taskCenterHistoryChanged")
-    private let queue: DatabaseQueue
+    private let queue: any DatabaseWriter
     private let space: AppSpace
-    public init(databaseQueue: DatabaseQueue, space: AppSpace) { queue = databaseQueue; self.space = space }
+    public init(databaseQueue: any DatabaseWriter, space: AppSpace) { queue = databaseQueue; self.space = space }
 
     static func createSchema(_ db: Database) throws {
         try db.create(table: "product_task_center_cleared", ifNotExists: true) { table in

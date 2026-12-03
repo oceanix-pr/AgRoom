@@ -135,7 +135,7 @@ public extension TaskArtifactStore {
               url.standardizedFileURL.path == previewRoot.appendingPathComponent(id.uuidString).appendingPathComponent(Self.snapshotName(artifact)).standardizedFileURL.path else { throw TaskArtifactError.unsafeFile }
         let lease = try ResourceMaintenance.Lease(key: cacheMaintenanceKey, exclusive: false)
         do {
-            let directory = try AppDirectory(url: previewRoot, create: false).child(id.uuidString, create: false)
+            let directory = try SafeDirectoryHandle(url: previewRoot, create: false).child(id.uuidString, create: false)
             try directory.checkRegular(url.lastPathComponent, missingOK: false, limit: Self.maximumSnapshotBytes)
             return TaskArtifactPreviewPin(lease)
         } catch { throw TaskArtifactError.unavailable }
@@ -146,7 +146,7 @@ public extension TaskArtifactStore {
             try await Task.detached {
                 guard let root = try Self.cacheRoot(previewRoot) else { return .init(files: 0, bytes: 0) }
                 var files = 0, bytes: Int64 = 0, entries = 0
-                func visit(_ directory: AppDirectory, depth: Int) throws {
+                func visit(_ directory: SafeDirectoryHandle, depth: Int) throws {
                     guard depth <= 8 else { throw TaskArtifactError.unsafeFile }
                     for name in try directory.names(limit: 100_000) {
                         entries += 1
@@ -198,10 +198,10 @@ extension TaskArtifactStore {
         catch MaintenanceError.busy { throw TaskArtifactError.previewInUse }
     }
 
-    private static func cacheRoot(_ root: URL) throws -> AppDirectory? {
-        do { return try AppDirectory(url: root, create: false) }
-        catch let error as NativeAppError where error.code == .missing { return nil }
-        catch let error as NativeAppError where error.code == .unsafePath { throw TaskArtifactError.unsafeFile }
+    private static func cacheRoot(_ root: URL) throws -> SafeDirectoryHandle? {
+        do { return try SafeDirectoryHandle(url: root, create: false) }
+        catch SafeFileError.missing { return nil }
+        catch SafeFileError.unsafePath { throw TaskArtifactError.unsafeFile }
         catch { throw TaskArtifactError.storage }
     }
 

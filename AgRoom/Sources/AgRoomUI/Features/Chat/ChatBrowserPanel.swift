@@ -43,6 +43,7 @@ struct ChatBrowserPanel: View {
 
                 Divider()
 
+                if tab.blockedDialog { Text(L.string("browser.dialog.blocked")).font(.caption) }
                 WebViewRepresentable(tab: tab)
                     // 切换标签必须换视图身份：makeNSView 每身份只调一次，
                     // 不加 .id 会一直显示旧标签的 WKWebView（Agent 跟随失效的根因）

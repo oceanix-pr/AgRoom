@@ -6,6 +6,8 @@ public struct ModelReasoningProfile: Sendable {
     let dialect: Dialect
     public let offersChatTemplateSetting: Bool
     public let choices: [ReasoningEffort]
+    /// Highest confirmed level; unknown models retain the provider's own default.
+    public let automaticEffort: ReasoningEffort
     public private(set) var defaultLevel: String?
     public let inputModalities: [String]?
 
@@ -51,12 +53,19 @@ public struct ModelReasoningProfile: Sendable {
             dialect = .other
             defaultLevel = nil
             supported = offersChatTemplateSetting && capabilities?.supportedParameters?.contains("reasoning_effort") != true ? [] : [.fast, .deep]
+            let explicit = [ReasoningEffort.off, .low, .medium, .high, .xhigh, .max].filter { declared.contains($0.rawValue) }
+            if !supported.isEmpty, !explicit.isEmpty { supported = explicit }
         }
         if [.gpt, .kimi, .deepSeek].contains(dialect), !declared.isEmpty {
             // DeepSeek advertises thinking levels separately from its off switch.
             supported = supported.filter { $0 == .off || declared.contains($0.rawValue) }
         }
-        choices = capabilities?.supportsReasoning == false ? [.standard] : [.standard] + supported
+        let available = capabilities?.supportsReasoning == false ? [.standard] : [.standard] + supported
+        choices = available
+        let confirmed = dialect != .other || capabilities?.supportsReasoning == true || !declared.isEmpty
+        automaticEffort = confirmed
+            ? [.max, .xhigh, .high, .deep, .medium, .low, .fast, .off].first(where: { available.contains($0) }) ?? .standard
+            : .standard
         if capabilities?.supportsReasoning == false { defaultLevel = nil }
         if let declared = capabilities?.inputModalities, !declared.isEmpty {
             inputModalities = declared
@@ -69,7 +78,7 @@ public struct ModelReasoningProfile: Sendable {
         let effort = stored ?? .standard
         if choices.contains(effort) { return effort }
         if effort == .fast { return choices.contains(.off) ? .off : (choices.contains(.low) ? .low : .standard) }
-        if effort == .deep { return choices.contains(.high) ? .high : .standard }
+        if effort == .deep { return [.high, .max, .xhigh, .medium, .low].first(where: { choices.contains($0) }) ?? .standard }
         return .standard
     }
 

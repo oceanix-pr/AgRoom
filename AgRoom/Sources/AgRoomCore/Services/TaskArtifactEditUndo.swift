@@ -156,8 +156,8 @@ extension TaskArtifactStore {
         await MainActor.run { NotificationCenter.default.post(name: Self.didChange, object: space.rawValue) }
     }
 
-    private func pinnedRoot(_ identity: TaskDirectoryIdentity) throws -> AppDirectory {
-        let root = try AppDirectory(url: URL(fileURLWithPath: identity.canonicalPath), create: false)
+    private func pinnedRoot(_ identity: TaskDirectoryIdentity) throws -> SafeDirectoryHandle {
+        let root = try SafeDirectoryHandle(url: URL(fileURLWithPath: identity.canonicalPath), create: false)
         var info = stat()
         guard fstat(root.fd, &info) == 0, UInt64(bitPattern: Int64(info.st_dev)) == identity.device,
               UInt64(info.st_ino) == identity.inode else { throw TaskArtifactUndoError.unavailable }

@@ -51,6 +51,12 @@ public struct LLMConfig: Codable, Equatable, Sendable {
         self.reasoningEffort = reasoningEffort
     }
 
+    public static func auxiliary(maxTokens: Int, temperature: Double, systemPrompt: String? = nil) -> Self {
+        var config = Self(maxTokens: maxTokens, temperature: temperature, systemPrompt: systemPrompt, reasoningEffort: .fast)
+        config.promptCachePolicy = .providerDefault
+        return config
+    }
+
     public static let `default` = LLMConfig()
 }
 
@@ -67,6 +73,7 @@ public struct LLMProviderConfig: Codable, Identifiable, Equatable, Sendable {
     }
     public var endpoint: String
     public var model: String
+    public var promptCachingEnabled: Bool
     public var isEnabled: Bool
     public var createdAt: Date
 
@@ -76,13 +83,15 @@ public struct LLMProviderConfig: Codable, Identifiable, Equatable, Sendable {
         endpoint: String,
         model: String,
         isEnabled: Bool = true,
-        alias: String = ""
+        alias: String = "",
+        promptCachingEnabled: Bool = true
     ) {
         self.id = id
         self.name = name
         self.alias = Self.normalizedAlias(alias)
         self.endpoint = endpoint
         self.model = model
+        self.promptCachingEnabled = promptCachingEnabled
         self.isEnabled = isEnabled
         self.createdAt = Date()
     }
@@ -97,7 +106,7 @@ public struct LLMProviderConfig: Codable, Identifiable, Equatable, Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private enum CodingKeys: String, CodingKey { case id, name, alias, endpoint, model, isEnabled, createdAt }
+    private enum CodingKeys: String, CodingKey { case id, name, alias, endpoint, model, isEnabled, createdAt, promptCachingEnabled }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -106,6 +115,7 @@ public struct LLMProviderConfig: Codable, Identifiable, Equatable, Sendable {
         alias = Self.normalizedAlias(try values.decodeIfPresent(String.self, forKey: .alias) ?? "")
         endpoint = try values.decode(String.self, forKey: .endpoint)
         model = try values.decode(String.self, forKey: .model)
+        promptCachingEnabled = try values.decodeIfPresent(Bool.self, forKey: .promptCachingEnabled) ?? true
         isEnabled = try values.decode(Bool.self, forKey: .isEnabled)
         createdAt = try values.decode(Date.self, forKey: .createdAt)
     }

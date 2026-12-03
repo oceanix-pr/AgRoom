@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Combine
+import UniformTypeIdentifiers
 import AgRoomCore
 
 /// 知识库：空间内统一目录树、范围检索、阅读、编辑与受控整理。
@@ -47,16 +48,20 @@ public struct KnowledgeView: View {
     public init(hub: Hub) { self.init(hub: hub, source: nil) }
 
     init(hub: Hub, source: ProductRoute?) {
-        providerService = hub.providerService
-        let space = hub.spaceStore.current
-        isCurrentSpace = { hub.spaceStore.current == space }
+        self.init(scope: hub.scope(for: hub.spaceStore.current), source: source)
+    }
+
+    init(scope spaceScope: SpaceScope, source: ProductRoute?) {
+        providerService = spaceScope.providerService
+        let space = spaceScope.space
+        isCurrentSpace = { spaceScope.isCurrent }
         chooseImportFiles = nil
-        usageRecorder = hub.makeUsageRecorder(for: space, source: "knowledge-design")
-        graphUsageRecorder = hub.makeUsageRecorder(for: space, source: "knowledge-graph")
-        jobHistoryStore = hub.makeJobRunStore(for: space)
+        usageRecorder = spaceScope.makeUsageRecorder(source: "knowledge-design")
+        graphUsageRecorder = spaceScope.makeUsageRecorder(source: "knowledge-graph")
+        jobHistoryStore = spaceScope.makeJobRunStore()
         jobCenter = .shared
         self.source = source
-        _model = State(initialValue: KnowledgeBrowserModel(space: space, makeService: { hub.makeKnowledgeService(for: space) }))
+        _model = State(initialValue: KnowledgeBrowserModel(space: space, makeService: { spaceScope.makeKnowledgeService() }))
     }
 
     init(model: KnowledgeBrowserModel, jobCenter: JobCenter, providerService: ProviderConfigService? = nil,
@@ -130,16 +135,19 @@ public struct KnowledgeView: View {
         }
         .sheet(isPresented: $showingNew) {
             KnowledgeFormSheet(item: nil, baseId: draftBaseID, folderId: draftFolderID,
-                               sourceContext: .scoped(to: model.space)) { try await saveItem($0, isNew: true) }
+                               sourceContext: .scoped(to: model.space), imageService: model.service, space: model.space,
+                               isCurrentSpace: isCurrentSpace) { try await saveItem($0, assets: $1) }
         }
         .sheet(item: $editingItem) { item in
-            KnowledgeFormSheet(item: item, sourceContext: .scoped(to: model.space)) { try await saveItem($0, isNew: false) }
+            KnowledgeFormSheet(item: item, sourceContext: .scoped(to: model.space), imageService: model.service, space: model.space,
+                               isCurrentSpace: isCurrentSpace) { try await saveItem($0, assets: $1, replacing: item) }
         }
         .sheet(item: $generatedDraft) { draft in
-            KnowledgeFormSheet(item: draft, sourceContext: .scoped(to: model.space)) { try await saveItem($0, isNew: true) }
+            KnowledgeFormSheet(item: draft, sourceContext: .scoped(to: model.space), imageService: model.service, space: model.space,
+                               isNewDraft: true, isCurrentSpace: isCurrentSpace) { try await saveItem($0, assets: $1) }
         }
         .sheet(isPresented: $showingAIGenerate) {
-            KnowledgeAIGenerateSheet(providerService: providerService, usageRecorder: usageRecorder, service: model.service, scope: model.scope) { draft in
+            KnowledgeAIGenerateSheet(space: model.space, providerService: providerService, usageRecorder: usageRecorder, service: model.service, scope: model.scope) { draft in
                 var result = draft
                 result.baseId = draftBaseID
                 result.folderId = draftFolderID
@@ -400,11 +408,13 @@ public struct KnowledgeView: View {
                 .font(MeetTypography.secondary).foregroundStyle(.secondary)
                 Divider()
                 if let service = model.service {
-                    KnowledgeSourceMaintenanceView(item: item, service: KnowledgeImportService(service: service, space: model.space)) { sourceID in
+                    KnowledgeSourceMaintenanceView(item: item, service: KnowledgeImportService(service: service, space: model.space),
+                        isCurrentSpace: isCurrentSpace, onChanged: { Task { await model.reload() } }) { sourceID in
                         importContext = KnowledgeImportContext(baseID: item.baseId, folderID: item.folderId, sourceID: sourceID)
                     }.id(item.id)
                 }
-                MarkdownView(text: item.content, documentID: item.id.uuidString, sourceContext: .scoped(to: model.space))
+                MarkdownView(text: item.content, documentID: item.id.uuidString,
+                    sourceContext: .scoped(to: model.space).includingKnowledgeAssets(model.service?.assetReader(itemID: item.id)))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(MeetSpacing.xl)
@@ -511,9 +521,11 @@ public struct KnowledgeView: View {
         }
     }
 
-    private func saveItem(_ item: KnowledgeItem, isNew: Bool) async throws {
+    private func saveItem(_ item: KnowledgeItem, assets: [KnowledgeAsset], replacing expected: KnowledgeItem? = nil) async throws {
+        guard isCurrentSpace() else { throw KnowledgeImportError.permission }
         guard let service = model.service else { throw LLMError.configurationError(reason: "Database unavailable") }
-        if isNew { try await service.save(item) } else { try await service.updateContent(item) }
+        try await service.saveWithAssets(item, assets: assets, replacing: expected)
+        guard isCurrentSpace() else { return }
         await model.reload()
         model.selection = .item(item.id)
     }
@@ -717,6 +729,7 @@ struct NameInputSheet: View {
 /// AI 搜寻生成知识：输入主题（+补充要求），模型检索库内相关知识作上下文，
 /// 流式生成结构化知识文档；生成完毕交给 KnowledgeFormSheet 供用户编辑保存。
 struct KnowledgeAIGenerateSheet: View {
+    let space: AppSpace
     let providerService: ProviderConfigService?
     let usageRecorder: ProviderUsageRecorder?
     let service: KnowledgeService?
@@ -823,7 +836,7 @@ struct KnowledgeAIGenerateSheet: View {
         output = ""
         generationTask = Task {
             do {
-                guard let provider = try await providerService?.activeProvider(usageRecorder: usageRecorder) else {
+                guard let provider = try await providerService?.activeProvider(usageRecorder: usageRecorder, space: space) else {
                     throw LLMError.providerUnavailable
                 }
                 // 检索库内相关知识作上下文（AI 搜寻：先查库，再综合生成）
@@ -901,8 +914,11 @@ struct KnowledgeFormSheet: View {
     var baseId: UUID? = nil
     var folderId: UUID? = nil
     var sourceContext = MarkdownSourceContext()
+    var imageService: KnowledgeService? = nil
+    var space: AppSpace = .work
     var isNewDraft = false
-    let onSave: (KnowledgeItem) async throws -> Void
+    var isCurrentSpace: @MainActor () -> Bool = { true }
+    let onSave: (KnowledgeItem, [KnowledgeAsset]) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var title = ""
@@ -913,6 +929,16 @@ struct KnowledgeFormSheet: View {
     @State private var preview = false
     @State private var isSaving = false
     @State private var errorMessage: String?
+    @State private var pendingAssets: [KnowledgeAsset] = []
+    @State private var draftID = UUID()
+    @State private var imageTask: Task<Void, Never>?
+    @State private var imagePanel: NSOpenPanel?
+    @State private var visible = true
+    @State private var editorHandle = MarkdownEditorHandle()
+
+    private var previewContext: MarkdownSourceContext {
+        sourceContext.includingKnowledgeAssets(imageService?.assetReader(itemID: item?.id ?? draftID, pending: pendingAssets))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -932,9 +958,19 @@ struct KnowledgeFormSheet: View {
                         .help(L.string("knowledge.form.tags.help"))
                 }
                 Section(L.string("knowledge.form.content")) {
+                    if imageService != nil {
+                        HStack {
+                            Button { chooseImages() } label: { Label(L.string("knowledge.image.add"), systemImage: "photo.badge.plus") }
+                                .disabled(imageTask != nil || imagePanel != nil)
+                            if imageTask != nil { ProgressView().controlSize(.small) }
+                            Spacer()
+                            if !pendingAssets.isEmpty { Text(L.format("knowledge.image.pending", pendingAssets.count)).font(.caption).foregroundStyle(.secondary) }
+                        }
+                        Text(L.string("knowledge.image.help")).font(.caption).foregroundStyle(.secondary)
+                    }
                     if preview {
                         ScrollView {
-                            MarkdownView(text: content, documentID: item?.id.uuidString ?? "knowledge-draft", sourceContext: sourceContext)
+                            MarkdownView(text: content, documentID: item?.id.uuidString ?? draftID.uuidString, sourceContext: previewContext)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(8)
                         }
@@ -942,8 +978,8 @@ struct KnowledgeFormSheet: View {
                         .background(Color.secondary.opacity(0.05))
                         .cornerRadius(6)
                     } else {
-                        TextEditor(text: $content)
-                            .font(.system(size: ReadingTypography(pointSize: readingPointSize).bodySize, design: .monospaced))
+                        KnowledgeImageTextEditor(text: $content, handle: editorHandle,
+                            pointSize: ReadingTypography(pointSize: readingPointSize).bodySize, onImages: insertImages)
                             .frame(minHeight: 200)
                     }
                     HStack {
@@ -974,7 +1010,7 @@ struct KnowledgeFormSheet: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
-                .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty || isSaving)
+                .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty || isSaving || imageTask != nil)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
@@ -982,16 +1018,64 @@ struct KnowledgeFormSheet: View {
         .frame(width: 640, height: 640)
         .interactiveDismissDisabled(isSaving)
         .onAppear {
+            visible = true
             guard let item else { return }
             title = item.title
             kind = item.kind
             tagsText = item.tags.joined(separator: ", ")
             content = item.content
         }
+        .onDisappear {
+            visible = false; imageTask?.cancel(); imageTask = nil
+            imagePanel?.cancel(nil); imagePanel = nil
+        }
+    }
+
+    private func chooseImages() {
+        guard imagePanel == nil, imageTask == nil, !isSaving, isCurrentSpace() else { return }
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = true; panel.canChooseDirectories = false
+        imagePanel = panel
+        panel.begin { response in
+            guard imagePanel === panel else { return }
+            imagePanel = nil
+            if response == .OK { insertImages(panel.urls.map(KnowledgeImageInput.file)) }
+        }
+    }
+
+    private func insertImages(_ inputs: [KnowledgeImageInput]) {
+        guard imageService != nil, imageTask == nil, !isSaving, visible, isCurrentSpace() else { return }
+        guard !inputs.isEmpty, inputs.count <= 16 else { errorMessage = L.string("knowledge.image.limit"); return }
+        preview = false; errorMessage = nil
+        imageTask = Task {
+            defer { imageTask = nil }
+            do {
+                var assets: [KnowledgeAsset] = []
+                for input in inputs {
+                    try Task.checkCancellation()
+                    switch input {
+                    case .file(let url): assets.append(try await KnowledgeAsset.read(url, space: space))
+                    case .bytes(let data, let name):
+                        assets.append(try await Task.detached { try KnowledgeAsset(contents: data, name: name) }.value)
+                    }
+                }
+                try Task.checkCancellation()
+                guard visible, isCurrentSpace() else { return }
+                var merged = pendingAssets
+                for asset in assets where !merged.contains(where: { $0.id == asset.id }) { merged.append(asset) }
+                guard merged.reduce(0, { $0 + $1.contents.count }) <= KnowledgeAsset.maximumEntryBytes else { throw KnowledgeImportError.imageLimit }
+                pendingAssets = merged
+                let snippet = "\n\n" + assets.map(\.markdown).joined(separator: "\n\n") + "\n"
+                if editorHandle.textView?.window != nil { editorHandle.insert(snippet) }
+                else { content += snippet }
+            } catch is CancellationError { }
+            catch { if visible, isCurrentSpace() { errorMessage = L.actionableError(error, fallbackKey: "knowledge.error.operation") } }
+        }
     }
 
     private func save() {
         var updated = item ?? KnowledgeItem(
+            id: draftID,
             title: title,
             baseId: baseId,
             folderId: folderId
@@ -1008,7 +1092,11 @@ struct KnowledgeFormSheet: View {
         isSaving = true
         let result = updated
         Task {
-            do { try await onSave(result); dismiss() }
+            do {
+                guard isCurrentSpace() else { throw KnowledgeImportError.permission }
+                try await onSave(result, pendingAssets.filter { content.contains("knowledge-asset://" + $0.id) })
+                dismiss()
+            }
             catch {
                 if error is ScheduledExperienceError { errorMessage = L.errorDescription(error) }
                 else { errorMessage = L.actionableError(error, fallbackKey: "knowledge.error.operation") }

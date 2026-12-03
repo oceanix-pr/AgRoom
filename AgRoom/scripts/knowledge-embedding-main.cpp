@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "inference-frames.h"
 #include "common.h"
 #include "log.h"
 #include "llama.h"
@@ -99,6 +100,38 @@ static void print_raw_embeddings(const float * emb,
     }
 }
 
+// Process one passage per frame. Adjacent frames share weights, never sequence state.
+static int serve_embeddings(const char * path) {
+    llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
+    llama_backend_init();
+    auto model_params = llama_model_default_params();
+    model_params.n_gpu_layers = 99;
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+        llama_model_load_from_file(path, model_params), llama_model_free);
+    if (!model || llama_model_n_embd_out(model.get()) != 1024) return 3;
+    auto params = llama_context_default_params();
+    params.n_ctx = params.n_batch = params.n_ubatch = 2048;
+    params.embeddings = true;
+    params.pooling_type = LLAMA_POOLING_TYPE_LAST;
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model.get(), params), llama_free);
+    if (!ctx) return 4;
+    std::string text;
+    while (read_frame(text, 65536)) {
+        auto tokens = common_tokenize(ctx.get(), text, true, true);
+        if (tokens.empty() || tokens.size() > 2048) return 5;
+        common_batch batch(ctx.get());
+        batch_add_seq(batch, tokens, 0);
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) return 6;
+        const float * embedding = llama_get_embeddings_seq(ctx.get(), 0);
+        if (!embedding) return 7;
+        std::vector<float> normalized(1024);
+        common_embd_normalize(embedding, normalized.data(), 1024, 2);
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        if (!write_frame(normalized.data(), normalized.size() * sizeof(float))) return 8;
+    }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
 #if defined(__APPLE__)
     // App/daemon termination (including crashes) must not orphan an inference process.
@@ -110,6 +143,9 @@ int main(int argc, char ** argv) {
 #endif
     std::setlocale(LC_NUMERIC, "C");
 
+    if (argc == 4 && std::string(argv[2]) == "--stdio" && std::string(argv[3]) == "--offline") {
+        return serve_embeddings(argv[1]);
+    }
     common_params params;
 
     common_init();

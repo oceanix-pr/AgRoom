@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WebKit
 import Testing
 @preconcurrency import Network
 @testable import AgRoomUI
@@ -227,6 +228,48 @@ private final class LoopbackMarkdownImageServer: @unchecked Sendable {
 
 @MainActor @Suite("Offline formula and Mermaid rendering", .serialized)
 struct MarkdownOfflineRenderingTests {
+    @Test("Trimming while a host is rendering also lets its queued request finish")
+    func trimDuringRender() async throws {
+        let initial = Set(NSApplication.shared.windows.compactMap { ($0.contentView as? WKWebView).map(ObjectIdentifier.init) })
+        let pool = MarkdownRasterizerPool()
+        let first = Task { try await pool.render(.math(.init(source: "x+1", display: false)), dark: false) }
+        let deadline = ContinuousClock.now + .seconds(12)
+        var view: WKWebView?
+        while view == nil {
+            try #require(.now < deadline)
+            await Task.yield()
+            view = NSApplication.shared.windows.compactMap { $0.contentView as? WKWebView }.first { !initial.contains(ObjectIdentifier($0)) }
+        }
+        let second = Task { try await pool.render(.math(.init(source: "x+2", display: false)), dark: false) }
+        await Task.yield()
+        pool.trimIdle()
+        #expect(try await first.value.pixelCount > 0)
+        #expect(try await second.value.pixelCount > 0)
+        #expect(view?.navigationDelegate == nil)
+    }
+
+    @Test("Alternating offline formulas and diagrams reuse two empty, nonpersistent hosts")
+    func alternatingPool() async throws {
+        let pool = MarkdownRasterizerPool()
+        defer { pool.trimIdle() }
+        func views() -> [WKWebView] { NSApplication.shared.windows.compactMap { $0.contentView as? WKWebView } }
+        let initial = Set(views().map(ObjectIdentifier.init))
+        let formula = MarkdownResourceKey.math(.init(source: "x+5", display: false))
+        _ = try await pool.render(formula, dark: false)
+        _ = try await pool.render(.mermaid("graph TD\n A-->B"), dark: false)
+        let live = views().filter { !initial.contains(ObjectIdentifier($0)) }
+        try #require(live.count == 2)
+        _ = try await pool.render(formula, dark: false)
+        #expect(Set(views().map(ObjectIdentifier.init)).subtracting(initial) == Set(live.map(ObjectIdentifier.init)))
+        for view in live {
+            #expect(!view.configuration.websiteDataStore.isPersistent)
+            let children = try await view.evaluateJavaScript("document.getElementById('output').childNodes.length") as? Int
+            #expect(children == 0)
+        }
+        pool.trimIdle()
+        #expect(live.allSatisfy { $0.navigationDelegate == nil })
+    }
+
     @Test("复用离线宿主后短公式恢复自然尺寸，失败后的下一项可正常渲染")
     func reusedHostClearsPreviousOutput() async throws {
         let renderer = MarkdownWebRenderer(reusingHost: true)
@@ -278,16 +321,16 @@ struct MarkdownOfflineRenderingTests {
         NSRect(origin: .zero, size: image.size).fill()
         image.unlockFocus()
         let viewport = CGSize(width: 640, height: 480)
-        #expect(MarkdownPreviewZoom.fitWidth.scale(content: image.size, viewport: viewport) == 0.8)
-        #expect(MarkdownPreviewZoom.fitWindow.scale(content: image.size, viewport: viewport) == 0.2)
-        #expect(MarkdownPreviewZoom.actual(2).scale(content: image.size, viewport: viewport) == 2)
-        let host = NSHostingView(rootView: MarkdownZoomCanvas(image: image, scale: 1, onZoom: { _ in }))
+        #expect(ImagePreviewZoom.fitWidth.scale(content: image.size, viewport: viewport) == 0.8)
+        #expect(ImagePreviewZoom.fitWindow.scale(content: image.size, viewport: viewport) == 0.2)
+        #expect(ImagePreviewZoom.actual(2).scale(content: image.size, viewport: viewport) == 2)
+        let host = NSHostingView(rootView: ImageZoomCanvas(image: image, scale: 1, onZoom: { _ in }))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 480), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
         defer { window.close() }
-        func scrollViews(_ view: NSView) -> [MarkdownZoomScrollView] {
-            if let scroll = view as? MarkdownZoomScrollView { return [scroll] }
+        func scrollViews(_ view: NSView) -> [ImageZoomScrollView] {
+            if let scroll = view as? ImageZoomScrollView { return [scroll] }
             return view.subviews.flatMap(scrollViews)
         }
         for _ in 0..<4 { host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(10)) }
@@ -302,7 +345,7 @@ struct MarkdownOfflineRenderingTests {
         drawing.mouseUp(with: drag)
         #expect(scroll.contentView.bounds.origin.y > 0)
         let focusedY = scroll.contentView.bounds.midY / drawing.frame.height
-        host.rootView = MarkdownZoomCanvas(image: image, scale: 2, onZoom: { _ in })
+        host.rootView = ImageZoomCanvas(image: image, scale: 2, onZoom: { _ in })
         for _ in 0..<4 { host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(10)) }
         #expect(drawing.frame.width == 1_600)
         #expect(drawing.frame.height == 4_800)
@@ -319,8 +362,8 @@ struct MarkdownOfflineRenderingTests {
             window.isReleasedWhenClosed = false
             window.contentView = host
             defer { window.close() }
-            func scrollViews(_ view: NSView) -> [MarkdownZoomScrollView] {
-                if let scroll = view as? MarkdownZoomScrollView { return [scroll] }
+            func scrollViews(_ view: NSView) -> [ImageZoomScrollView] {
+                if let scroll = view as? ImageZoomScrollView { return [scroll] }
                 return view.subviews.flatMap(scrollViews)
             }
             for width in [1_000.0, 1_240.0] {

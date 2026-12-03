@@ -4,13 +4,13 @@ import Foundation
 public enum NativeAppGenerator {
     public static let designInstructions = """
     Design a small native AgRoom macOS app. Return ONLY one complete JSON definition.
-    This is a finite native UI language. Use DSL version 1 for basic apps, 2 for offline Python, 3 for declared host capabilities and workflows, or 4 for interactive sliding-block boards.
-    No Swift, JavaScript, embedded HTML, arbitrary tools or external file paths. URLs are data inputs; network access requires declared host capabilities.
+    This is a finite native UI language. Use DSL version 1 for basic apps, 2 for offline Python, 3 for declared host capabilities and workflows, 4 for sliding-block boards, 5 for interactive image selection, 6 for native controls, structured data and events, or 7 for advanced editors, navigation, transactional dialogs, expressions and windows. Each version inherits the earlier features.
+    No Swift, JavaScript execution, arbitrary tools or external file paths. URLs are data inputs; network access requires declared host capabilities.
     Required top-level fields: manifest, i18n, state, dataSources, views, actions. Version 2 adds optional scripts; version 3 adds optional capabilities; version 4 adds optional boards.
-    manifest: id (lowercase ASCII letters, digits, hyphens, <=64 chars), version (positive integer), dslVersion:1, 2, 3 or 4,
+    manifest: id (lowercase ASCII letters, digits, hyphens, <=64 chars), version (positive integer), dslVersion:1 through 7,
     nameKey, summaryKey (i18n keys), icon (SF Symbol name), optional width (480...1600), height (360...1200).
     i18n: en, zh-Hans, zh-Hant, es, fr, ar, ru dictionaries for newly created apps. Existing definitions containing only en, zh-Hans and zh-Hant remain valid. Every label key must exist, translated and nonempty in every provided language.
-    state: dictionary of {initial: string|boolean|number, persistent: boolean}. <=32 fields, <=32KiB per string.
+    state: dictionary of {initial: string|boolean|number (v6 also bounded array/object/null), persistent: boolean}. <=32 fields, <=32KiB per string.
     dataSources: dictionary of {kind:"knowledge", searchKey: optional string state key, pageSize:1...50}.
     dataSources also supports {kind:"records",collection:"collection-id",searchKey:optional string state key,pageSize:1...50}.
     records are private to this app and space, saved in its own SQLite database. Knowledge is a shared space resource.
@@ -19,7 +19,12 @@ public enum NativeAppGenerator {
     Types: vstack/hstack (children array), divider, text (textKey OR binding),
     textField/textEditor/toggle (textKey and stateKey), picker (textKey, stateKey, options array of i18n keys),
     button (textKey, action), list (source: dataSources key).
-    Optional text style: title, headline, secondary. No other properties are supported.
+    For a photo input use {"id":"photo-input","type":"imagePicker","textKey":"photo","stateKey":"photo-id"} in DSL v5.
+    The host supplies a clickable empty placeholder, system image chooser, aspect-fit preview, zoom, pan, replace and clear. No extra buttons, scripts or capabilities are needed.
+    Bind a string state (initial:"" for no image). After confirmed import it holds the app attachment UUID for runPython.fileInputs. Clear only unbinds it. Install preview can try a local photo in memory.
+    When upgrading an image filePicker, keep its stateKey, persistence and fileInputs bindings, increase manifest.version and use dslVersion at least 5. Never lower the existing dslVersion. Keep filePicker for other files such as fonts.
+    For numeric sliders/steppers, dates, colors, fonts, multi-select, tabs/forms, editable tables, charts, generated previews, menus, dialogs or events, read section=controls and example=controls. These use DSL v6. For nested state, advanced editors/canvas, calendar ranges, transactional wizards, native master-detail navigation or auxiliary windows read section=advanced and example=workbench (DSL v7).
+    Optional text style: title, headline, secondary. Additional v6 properties are documented in section=controls.
     A binding is exactly ONE of {"literal": primitive}, {"state":"state-key"}, {"selection":"source-key.title"} or {"selection":"source-key.content"}.
     actions: dictionary of {type:"refresh",source:"source-key"},
     {type:"setState",stateKey:"key",value:binding}, or
@@ -85,7 +90,7 @@ public enum NativeAppGenerator {
     context["records"][input-name] is a frozen list of complete records (id,collection,title,content,fields,revision,updatedAt),
     filtered by the source's current search state. Queries beyond limit or byte budget fail; no partial-page statistics.
     context["files"][input-name] supplies name,path,byteCount,sha256,id for a frozen read-only app attachment.
-    fileInputs bindings resolve app file UUID strings. Add {id,type:"filePicker",textKey,stateKey:string-state-key} to choose an imported attachment.
+    fileInputs bindings resolve app file UUID strings. Use {id,type:"imagePicker",textKey,stateKey:string-state-key} in DSL v5 for photos with system selection, preview, zoom and clear. Use {id,type:"filePicker",textKey,stateKey:string-state-key} for other imported attachments such as fonts. Both feed the same fileInputs binding.
     Use pathlib.Path(context["files"]["input-name"]["path"]) to read bytes; do not treat UUIDs or display names as paths.
     Write generated files directly inside context["outputDirectory"] (flat names, <=16 files, <=16MiB each, <=32MiB total).
     The host displays generated artifacts with explicit Save buttons. Returning outputs does not save records or publish knowledge;
@@ -94,8 +99,11 @@ public enum NativeAppGenerator {
     Functions use the current space's Python environment, offline, without child processes. Business writes and host capabilities retain their separate approvals.
     Missing dependencies are reported without execution; users install them through existing Python settings / approved package tools.
     Inputs and outputs are bounded; output JSON <=128KiB, each string <=32KiB. Do not encode tables or binary files into persistent state.
+    DSL v6 additionally supports bounded array/object/null inputTypes and outputTypes, with matching state types. Read section=controls for exact limits.
+    In v6 a fileInputs binding may resolve an array of app-file UUIDs from filesPicker. context["fileGroups"][input-name] is an ordered list of the same frozen file metadata/path objects.
+    Single-file bindings still use context["files"]. At most 8 named file inputs, 32 total files and 32MiB of frozen bytes. Duplicate IDs in a group are rejected.
     Preview never runs functions. Syntax validation does not prove business correctness.
-    DSL v3 runPython may add dataInputs:{input-name:"result-source"}. Frozen complete tables are in context["data"][input-name],
+    DSL v3 runPython may add dataInputs:{input-name:"result-source"}; v6 also accepts state sources. Frozen complete tables are in context["data"][input-name],
     with columns, rows (id,title,content,fields), hasMore. Partial pages are refused. No host tool, connection secret or network API is exposed to Python.
     """
 
@@ -134,7 +142,7 @@ public enum NativeAppGenerator {
 
     static func decodeOutput(_ text: String) throws -> NativeAppDefinition {
         guard text.utf8.count <= NativeAppDefinition.maximumBytes else { throw NativeAppError(.tooLarge) }
-        let cleaned = SkillGenerator.stripReasoningBlocks(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = StructuredModelOutput.stripReasoningBlocks(text).trimmingCharacters(in: .whitespacesAndNewlines)
         // Accept a single JSON fence, but never select a convenient object from prose.
         let json: String
         if cleaned.hasPrefix("```"), cleaned.hasSuffix("```"), let newline = cleaned.firstIndex(of: "\n") {

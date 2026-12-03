@@ -5,7 +5,7 @@ import AgRoomCore
 
 @MainActor
 struct KnowledgeEmbeddingSettingsView: View {
-    let hub: Hub
+    let scope: SpaceScope
     @AppStorage(DispatcherSettings.autoMemoryEnabledKey) private var autoMemoryEnabled = true
     @AppStorage(KnowledgeEmbeddingSettings.enabledKey) private var enabled = true
     @AppStorage(KnowledgeEmbeddingSettings.modelPathKey) private var modelPath = KnowledgeEmbeddingSettings.defaultModelURL.path
@@ -39,7 +39,7 @@ struct KnowledgeEmbeddingSettingsView: View {
     }
 
     private var currentSpaceCaption: String {
-        L.format("settings.scope.space", L.string(hub.spaceStore.current.nameKey))
+        L.format("settings.scope.space", L.string(scope.space.nameKey))
     }
 
     /// 就绪状态和缺模型时的恢复操作优先展示。
@@ -76,7 +76,7 @@ struct KnowledgeEmbeddingSettingsView: View {
                 }
             }
             Button(L.string("settings.memory.manage")) {
-                ProductRoute.open(space: hub.spaceStore.current, page: HubNavItem.memory.rawValue)
+                ProductRoute.open(space: scope.space, page: HubNavItem.memory.rawValue)
             }
         } header: {
             Text(L.string("settings.memory"))
@@ -155,6 +155,7 @@ struct KnowledgeEmbeddingSettingsView: View {
         let provider: LocalKnowledgeEmbedder?
         do {
             provider = try await Task.detached { try settings.makeProvider() }.value
+            guard scope.isCurrent, !Task.isCancelled else { return }
             modelState = L.string("embedding.ready")
             modelReady = true
         } catch {
@@ -162,32 +163,32 @@ struct KnowledgeEmbeddingSettingsView: View {
             modelReady = false
             modelState = KnowledgeIndexJobs.errorText(error)
         }
-        guard !Task.isCancelled, let service = hub.makeKnowledgeService() else { return }
+        guard scope.isCurrent, !Task.isCancelled, let service = scope.makeKnowledgeService() else { return }
         do {
             let counts = try await KnowledgeRetrievalService(service: service, provider: provider).indexStatus()
-            try Task.checkCancellation()
+            guard scope.isCurrent, !Task.isCancelled else { return }
             indexed = counts.indexed
             total = counts.total
         } catch is CancellationError { return }
         catch { status = KnowledgeIndexJobs.errorText(error) }
     }
     private func startIndex(rebuild: Bool) {
-        guard !busy else { return }
+        guard scope.isCurrent, !busy else { return }
         do {
-            guard let service = hub.makeKnowledgeService() else { return }
+            guard let service = scope.makeKnowledgeService() else { return }
             let provider = try KnowledgeEmbeddingSettings.load().makeProvider()
-            jobID = KnowledgeIndexJobs.submit(service: service, provider: provider, space: hub.spaceStore.current,
-                historyStore: hub.makeJobRunStore(for: hub.spaceStore.current), rebuild: rebuild)
+            jobID = KnowledgeIndexJobs.submit(service: service, provider: provider, space: scope.space,
+                historyStore: scope.makeJobRunStore(), rebuild: rebuild)
             busy = true
             status = L.string("embedding.working")
         } catch { status = KnowledgeIndexJobs.errorText(error) }
     }
     private func testModel() {
-        guard !busy else { return }
+        guard scope.isCurrent, !busy else { return }
         busy = true
         let settings = KnowledgeEmbeddingSettings(isEnabled: enabled, modelPath: modelPath)
-        jobID = JobCenter.shared.submit(name: L.string("embedding.test"), kind: "knowledge-embedding-test", space: hub.spaceStore.current,
-            origin: "knowledge", historyStore: hub.makeJobRunStore(for: hub.spaceStore.current)) { ctx in
+        jobID = JobCenter.shared.submit(name: L.string("embedding.test"), kind: "knowledge-embedding-test", space: scope.space,
+            origin: "knowledge", historyStore: scope.makeJobRunStore()) { ctx in
             do {
                 let provider = try settings.makeProvider()
                 _ = try await provider.embed(["如何检索本地知识库？"], isQuery: true)
@@ -247,9 +248,9 @@ enum KnowledgeIndexJobs {
         }
     }
 
-    static func monitor(hub: Hub) async {
-        let space = hub.spaceStore.current
-        guard let service = hub.makeKnowledgeService(for: space) else { return }
+    static func monitor(spaceScope: SpaceScope) async {
+        let space = spaceScope.space
+        guard let service = spaceScope.makeKnowledgeService() else { return }
         var activeID: UUID?
         defer { if let activeID { JobCenter.shared.cancel(id: activeID) } }
         // 自动索引失败不循环重试打扰用户；设置页可显式重试。
@@ -260,7 +261,7 @@ enum KnowledgeIndexJobs {
                     let status = try await indexer.indexStatus()
                     let graphPending = try await KnowledgeGraphService(service: service).hasPendingSimilarity(modelIdentity: provider.indexIdentity)
                     if status.indexed < status.total || graphPending {
-                        let id = submit(service: service, provider: provider, space: space, historyStore: hub.makeJobRunStore(for: space))
+                        let id = submit(service: service, provider: provider, space: space, historyStore: spaceScope.makeJobRunStore())
                         activeID = id
                         for await jobs in JobCenter.shared.stream() {
                             try Task.checkCancellation()

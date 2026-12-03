@@ -171,8 +171,7 @@ public struct ModelAutoReviewReviewer: AutoReviewReviewer {
     }
 
     static func parse(_ text: String, request: AutoReviewRequest) -> AutoReviewDecision? {
-        guard let data = jsonData(from: text),
-              let response = try? JSONDecoder().decode(Response.self, from: data) else {
+        guard let response = try? StructuredModelOutput.decode(Response.self, from: text, stripReasoning: false) else {
             return .manual(reason: "review_invalid_response")
         }
         guard response.call_digest == request.callDigest else { return .manual(reason: "review_digest_mismatch") }
@@ -188,15 +187,6 @@ public struct ModelAutoReviewReviewer: AutoReviewReviewer {
         default:
             return .manual(reason: "review_invalid_response")
         }
-    }
-
-    private static func jsonData(from text: String) -> Data? {
-        var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        for fence in ["```json\n", "```\n"] where value.hasPrefix(fence) && value.hasSuffix("\n```") {
-            value = String(value.dropFirst(fence.count).dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
-            break
-        }
-        return value.data(using: .utf8)
     }
 
     private static func sanitizedReason(_ raw: String) -> String? {

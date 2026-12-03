@@ -84,6 +84,13 @@ public final class TranscriptionService: @unchecked Sendable {
 
     /// 转写音频文件（m4a/mp3/wav 等），返回全文与分段时间戳
     public func transcribeFile(at url: URL, locale: Locale) async throws -> TranscriptionResult {
+        let chunk = try await SpeechTranscriptionCoordinator.system.recognize(url, locale: locale.identifier)
+        return TranscriptionResult(text: chunk.text, segments: chunk.segments.map {
+            TranscriptSegment(text: $0.text, timestamp: $0.timestamp, endTimestamp: $0.endTimestamp)
+        })
+    }
+
+    func legacyRecognition(at url: URL, locale: Locale) async throws -> TranscriptionResult {
         guard await Self.requestAuthorization() else {
             throw TranscriptionError.notAuthorized
         }

@@ -116,7 +116,7 @@ struct PackedBackupTests {
             #expect(copy.versionID == artifact.versionID && copy.sourceSpace == .personal)
             let preview = try await target.store.materialize(copy)
             #expect(try BackupFileIO.receipt(preview.lastPathComponent,
-                in: AppDirectory(url: preview.deletingLastPathComponent(), create: false), limit: size).sha256 == artifact.sha256)
+                in: SafeDirectoryHandle(url: preview.deletingLastPathComponent(), create: false), limit: size).sha256 == artifact.sha256)
             #expect(!FileManager.default.fileExists(atPath: artifact.path))
         }
         let point = try #require(restored.restorePointID)

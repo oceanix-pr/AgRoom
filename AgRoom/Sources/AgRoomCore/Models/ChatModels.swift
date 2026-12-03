@@ -20,6 +20,7 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
     public var messages: [ChatMessage]
     /// 消息是否已载入内存；messageOffset 为零时才包含完整历史。
     public var isMessagesLoaded = true
+    public var disclosedToolNames: [String] = []
     /// In-memory page position. Never encoded into a backup or written as conversation data.
     public var messageOffset = 0
     /// Local restore generation; never exported. Old snapshots cannot overwrite restored records.
@@ -80,7 +81,7 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
     /// 旧数据兼容：isHidden / isPinned / isArchived / workspaceId / mode / autoReviewEnabled 缺省解码
     enum CodingKeys: String, CodingKey {
         case id, title, messages, isMessagesLoaded, isHidden, isPinned, isArchived, workspaceId, mode
-        case autoReviewEnabled, permissionMode, dataPolicy, allowsHostExecution
+        case autoReviewEnabled, permissionMode, dataPolicy, allowsHostExecution, disclosedToolNames
         case pendingConfirmation, pendingQuestion, createdAt, updatedAt
     }
 
@@ -88,6 +89,7 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         title = try c.decode(String.self, forKey: .title)
+        disclosedToolNames = try c.decodeIfPresent([String].self, forKey: .disclosedToolNames) ?? []
         messages = try c.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
         isMessagesLoaded = try c.decodeIfPresent(Bool.self, forKey: .isMessagesLoaded) ?? true
         isHidden = try c.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false

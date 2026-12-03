@@ -8,7 +8,7 @@ import AgRoomCore
 /// - 托管运行时安装（Miniforge 下载安装，进度展示）
 /// - Python 包管理（pip list / install / uninstall，输出实时展示）
 struct PythonEnvironmentTab: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
 
     private let manager = PythonRuntimeManager.shared
     @State private var status: PythonRuntimeStatus = .notInstalled
@@ -41,7 +41,7 @@ struct PythonEnvironmentTab: View {
             packagesSection
         }
         .formStyle(.grouped)
-        .task(id: hub.spaceStore.current) {
+        .task(id: spaceScope.selectedSpace) {
             refreshStatus()
             await loadPackages()
         }
@@ -116,17 +116,17 @@ struct PythonEnvironmentTab: View {
 
             if status.pythonPath != nil, !environmentReady {
                 Button(L.string("settings.python.prepare")) {
-                    let space = hub.spaceStore.current
+                    let space = spaceScope.space
                     preparingEnvironment = true
                     Task {
                         defer { preparingEnvironment = false }
                         do {
                             _ = try await PythonEnvironmentService.shared.environment(for: space)
-                            guard hub.spaceStore.current == space else { return }
+                            guard spaceScope.isCurrent && spaceScope.space == space else { return }
                             refreshStatus()
                             await loadPackages()
                         } catch {
-                            guard hub.spaceStore.current == space else { return }
+                            guard spaceScope.isCurrent && spaceScope.space == space else { return }
                             errorMessage = L.errorDescription(error)
                             showErrorAlert = true
                         }
@@ -256,7 +256,7 @@ struct PythonEnvironmentTab: View {
             }
         } footer: {
             Text(L.string("settings.python.packages.footer") + "\n"
-                 + L.format("settings.scope.space", L.string(hub.spaceStore.current.nameKey)))
+                 + L.format("settings.scope.space", L.string(spaceScope.space.nameKey)))
         }
     }
 
@@ -264,7 +264,7 @@ struct PythonEnvironmentTab: View {
 
     private func refreshStatus() {
         status = manager.status()
-        environmentReady = status.pythonPath.flatMap { PythonEnvironmentService.existingEnvironment(for: hub.spaceStore.current, baseInterpreter: $0) } != nil
+        environmentReady = status.pythonPath.flatMap { PythonEnvironmentService.existingEnvironment(for: spaceScope.space, baseInterpreter: $0) } != nil
     }
 
     /// 安装托管运行时（Miniforge）
@@ -306,7 +306,7 @@ struct PythonEnvironmentTab: View {
 
     /// 加载已安装包列表（pip list）
     private func loadPackages() async {
-        let space = hub.spaceStore.current
+        let space = spaceScope.space
         guard environmentReady else {
             packages = []
             return
@@ -315,7 +315,7 @@ struct PythonEnvironmentTab: View {
         defer { loadingPackages = false }
         do {
             let result = try await PythonExecutor(space: space).runPip(arguments: ["list", "--format=columns"])
-            guard hub.spaceStore.current == space, !Task.isCancelled else { return }
+            guard spaceScope.isCurrent && spaceScope.space == space, !Task.isCancelled else { return }
             if result.succeeded {
                 packages = parsePackages(from: result.stdout)
             } else {
@@ -325,7 +325,7 @@ struct PythonEnvironmentTab: View {
                 }
             }
         } catch {
-            guard hub.spaceStore.current == space else { return }
+            guard spaceScope.isCurrent && spaceScope.space == space else { return }
             packages = []
         }
     }
@@ -334,16 +334,16 @@ struct PythonEnvironmentTab: View {
     private func installPackage() {
         let query = packageQuery.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty, !pipBusy, environmentReady else { return }
-        let space = hub.spaceStore.current
+        let space = spaceScope.space
         pipBusy = true
         pipLog = L.format("settings.python.pip.running", "install \(query)")
         Task {
             do {
                 let result = try await PythonExecutor(space: space).runPip(arguments: ["install", query])
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent && spaceScope.space == space else { return }
                 pipLog = "$ pip install \(query)\n" + result.displayOutput
                 await loadPackages()
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent && spaceScope.space == space else { return }
                 if !result.succeeded {
                     errorMessage = L.string("settings.python.pip.install_failed")
                     showErrorAlert = true
@@ -351,7 +351,7 @@ struct PythonEnvironmentTab: View {
                     packageQuery = ""
                 }
             } catch {
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent && spaceScope.space == space else { return }
                 errorMessage = L.errorDescription(error)
                 showErrorAlert = true
             }
@@ -362,22 +362,22 @@ struct PythonEnvironmentTab: View {
     /// 移除包：pip uninstall -y <name>
     private func removePackage(_ package: PythonPackageInfo) {
         guard !pipBusy, environmentReady else { return }
-        let space = hub.spaceStore.current
+        let space = spaceScope.space
         pipBusy = true
         pipLog = L.format("settings.python.pip.running", "uninstall \(package.name)")
         Task {
             do {
                 let result = try await PythonExecutor(space: space).runPip(arguments: ["uninstall", "-y", package.name])
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent && spaceScope.space == space else { return }
                 pipLog = "$ pip uninstall -y \(package.name)\n" + result.displayOutput
                 await loadPackages()
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent && spaceScope.space == space else { return }
                 if !result.succeeded {
                     errorMessage = L.string("settings.python.pip.uninstall_failed")
                     showErrorAlert = true
                 }
             } catch {
-                guard hub.spaceStore.current == space else { return }
+                guard spaceScope.isCurrent && spaceScope.space == space else { return }
                 errorMessage = L.errorDescription(error)
                 showErrorAlert = true
             }

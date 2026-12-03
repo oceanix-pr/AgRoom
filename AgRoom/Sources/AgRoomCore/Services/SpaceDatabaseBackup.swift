@@ -4,7 +4,8 @@ import GRDB
 /// Portable SQLite values, not SQL text or a database file supplied by an archive.
 enum SpaceBackupValue: Codable, Sendable, Equatable {
     case null, integer(Int64), real(Double), text(String), blob(Data)
-    case blobFile(SpaceBackupBlobReference)
+    case blobFile(SpaceBackupBlobReference), textFile(SpaceBackupBlobReference)
+    case textFingerprint(sha256: String, byteCount: Int)
     /// Transient comparison only. It is never accepted as persisted input.
     case blobFingerprint(sha256: String, byteCount: Int)
 
@@ -16,6 +17,14 @@ enum SpaceBackupValue: Codable, Sendable, Equatable {
             default: return nil
             }
         }
+        func textIdentity(_ value: Self) -> (String, Int)? {
+            switch value {
+            case .textFile(let ref): return (ref.sha256, ref.byteCount)
+            case .textFingerprint(let hash, let bytes): return (hash, bytes)
+            default: return nil
+            }
+        }
+        if let a = textIdentity(lhs), let b = textIdentity(rhs) { return a.0 == b.0 && a.1 == b.1 }
         if let a = identity(lhs), let b = identity(rhs) { return a.0 == b.0 && a.1 == b.1 }
         switch (lhs, rhs) {
         case (.null, .null): return true
@@ -49,10 +58,28 @@ enum SpaceBackupValue: Codable, Sendable, Equatable {
         case .blobFile(let ref):
             guard let blobs else { throw BackupError.preflightFailed("Database content files are unavailable") }
             return try blobs.read(ref).databaseValue
-        case .blobFingerprint: throw BackupError.preflightFailed("A database fingerprint cannot be written")
+        case .textFile(let ref):
+            guard let blobs, let text = String(data: try blobs.read(ref), encoding: .utf8) else { throw BackupError.preflightFailed("Invalid database text content") }
+            return text.databaseValue
+        case .blobFingerprint, .textFingerprint: throw BackupError.preflightFailed("A database fingerprint cannot be written")
         }
     }
 
+    var isFingerprint: Bool {
+        switch self { case .blobFingerprint, .textFingerprint: true; default: false }
+    }
+    var contentFile: SpaceBackupBlobReference? {
+        switch self { case .blobFile(let ref), .textFile(let ref): ref; default: nil }
+    }
+    var estimatedBytes: Int {
+        switch self {
+        case .null: 4
+        case .integer, .real: 16
+        case .text(let text): text.utf8.count + 8
+        case .blob(let bytes): ((bytes.count + 2) / 3) * 4 + 8
+        case .blobFile, .textFile, .textFingerprint, .blobFingerprint: 120
+        }
+    }
     var string: String? { if case .text(let value) = self { value } else { nil } }
     var isNull: Bool { self == .null }
 }
@@ -83,14 +110,14 @@ struct SpaceDatabaseRestorePlan: Codable, Sendable, Equatable {
 /// Exactly one bound space queue. Incoming data can use only known business tables
 /// and current columns; it cannot introduce schema, triggers, SQL, or credentials.
 struct SpaceDatabaseBackupStore: Sendable {
-    let queue: DatabaseQueue
+    let queue: any DatabaseWriter
     let space: String
     var blobs: SpaceBackupBlobs? = nil
     var noteCipher: NoteContentCipher? = nil
 
     static let portableTables = [
         "notes", "note_media", "note_media_chunks", "note_visual_frames", "note_voiceprints", "note_capture_reports", "agents", "knowledge_bases", "knowledge_folders", "knowledge_items",
-        "knowledge_revisions", "knowledge_sources", "knowledge_import_batches", "knowledge_import_tasks",
+        "knowledge_assets", "knowledge_revisions", "knowledge_sources", "knowledge_import_batches", "knowledge_import_tasks",
         "knowledge_graph_settings", "knowledge_graph_documents", "knowledge_graph_relations",
         "knowledge_graph_decisions", "knowledge_graph_similarity_documents", "knowledge_graph_similarity",
         "mail_accounts", "mail_folders", "mail_messages", "mail_bodies", "mail_attachments", "mail_drafts", "mail_raw_messages", "mail_agent_draft_receipts",
@@ -98,9 +125,16 @@ struct SpaceDatabaseBackupStore: Sendable {
         "mcp_servers", "mysql_connections", "product_preferences", "product_events", "workspace_projects", "team_tasks", "team_discussions", "product_task_runs", "product_job_runs", "product_task_center_cleared", "artifact_versions",
         "execution_goals", "goal_attempts", "goal_events", "memory_extraction_progress"
     ]
-    private static let coreTables: Set<String> = [
+    static let coreTables: Set<String> = [
         "chat_sessions", "chat_messages", "chat_message_quarantine", "memories", "memory_terms", "skills", "provider_usage", "chat_restore_tokens"
     ]
+    // Local receipts and operational state participate in private rollback only.
+    static let privateRecoveryTables: Set<String> = [
+        "team_writes", "team_approval_audit", "coding_tasks", "task_file_recoveries", "mcp_submissions",
+        "artifact_edit_receipts", "note_cipher_cleanup", "note_import_staging", "note_import_origins",
+        "mail_deleted_accounts", "note_transcription_checkpoints", "note_visual_checkpoints", "note_workflows"
+    ]
+    static let rebuildableTables: Set<String> = ["mail_thread_links", "knowledge_terms", "knowledge_terms_pending", "knowledge_embedding_documents", "knowledge_passages", "note_speaker_analysis"]
     static let maximumBytes = 256 * 1024 * 1024
     private static let maximumRows = 500_000
     private static let controlledHistory: Set<String> = ["product_task_runs", "product_job_runs", "product_task_center_cleared", "artifact_versions"]
@@ -115,7 +149,6 @@ struct SpaceDatabaseBackupStore: Sendable {
             let tables = try Self.portableTables.filter { try db.tableExists($0) }
             var result = try Self.snapshot(db, tables: tables, space: space, blobs: blobs)
             result = try Self.sanitized(result, for: space, pathMappings: [:], workspaceMappings: [:], exporting: true, blobs: blobs, noteCipher: noteCipher)
-            guard try Self.encoder.encode(result).count <= Self.maximumBytes else { throw BackupError.preflightFailed("Space database section exceeds its size limit") }
             return result
         }
     }
@@ -144,7 +177,7 @@ struct SpaceDatabaseBackupStore: Sendable {
         for image in [plan.before, plan.incoming] + (plan.after.map { [$0] } ?? []) {
             for table in image.tables {
                 for row in table.rows {
-                    guard !row.contains(where: { if case .blobFingerprint = $0 { return true }; return false }) else {
+                    guard !row.contains(where: \.isFingerprint) else {
                         throw BackupError.preflightFailed("Invalid persisted database fingerprint")
                     }
                 }
@@ -203,8 +236,7 @@ struct SpaceDatabaseBackupStore: Sendable {
         let plan = try normalized(plan)
         try verifyContentFiles(plan)
         return try await queue.maintenanceWrite { db in
-            let current = try Self.snapshot(db, tables: plan.before.tables.map(\.name), space: space, blobs: blobs, privateSnapshot: true, fingerprintOnly: true)
-            guard current == plan.before else { throw MaintenanceError.busy }
+            guard try matches(plan.before.tables, in: db) else { throw MaintenanceError.busy }
             try Self.validate(plan.incoming, db: db, portableOnly: true, blobs: blobs)
             try db.execute(sql: "PRAGMA defer_foreign_keys = ON")
             for table in try Self.ordered(plan.incoming.tables, db: db) {
@@ -213,6 +245,7 @@ struct SpaceDatabaseBackupStore: Sendable {
                     try Self.upsert(db, table: table, values: values, blobs: blobs)
                 }
             }
+            try KnowledgeService.validateAssetTotals(db)
             // Merge restore must also pause target-only background definitions:
             // they could otherwise process newly imported private material.
             if try db.tableExists("scheduled_tasks") {
@@ -239,8 +272,10 @@ struct SpaceDatabaseBackupStore: Sendable {
         let plan = try normalized(plan)
         try verifyContentFiles(plan)
         guard let after = plan.after else { throw BackupError.preflightFailed("Missing committed database receipt") }
-        let current = try await queue.read { try Self.snapshot($0, tables: after.tables.map(\.name), space: space, blobs: blobs, privateSnapshot: true, fingerprintOnly: true) }
-        guard Self.stable(current) == Self.stable(after), Self.taskRowsMatch(current, expected: after, scope: Self.historyScope(plan)) else {
+        let verified = try await queue.read { db in
+            try matches(Self.stable(after).tables, in: db) && matchingHistory(after, scope: Self.historyScope(plan), in: db)
+        }
+        guard verified else {
             throw BackupError.preflightFailed("Restored database verification failed")
         }
     }
@@ -250,15 +285,13 @@ struct SpaceDatabaseBackupStore: Sendable {
         try verifyContentFiles(plan)
         try await queue.maintenanceWrite { db in
             try Self.validate(plan.before, db: db, portableOnly: false, blobs: blobs)
-            let current = try Self.snapshot(db, tables: plan.before.tables.map(\.name), space: space, blobs: blobs, privateSnapshot: true, fingerprintOnly: true)
-            let wasRestored = Self.stable(current) != Self.stable(plan.before)
+            let wasRestored = try !matches(Self.stable(plan.before).tables, in: db)
             if wasRestored {
-                guard let after = plan.after, Self.stable(current) == Self.stable(after) else { throw MaintenanceError.busy }
+                guard let after = plan.after, try matches(Self.stable(after).tables, in: db) else { throw MaintenanceError.busy }
             }
             let historyScope = Self.historyScope(plan)
-            let taskRowsChanged = !Self.taskRowsMatch(current, expected: plan.before, scope: historyScope)
-            if taskRowsChanged {
-                guard let after = plan.after, Self.taskRowsMatch(current, expected: after, scope: historyScope) else { throw MaintenanceError.busy }
+            if try !matchingHistory(plan.before, scope: historyScope, in: db) {
+                guard let after = plan.after, try matchingHistory(after, scope: historyScope, in: db) else { throw MaintenanceError.busy }
             }
             // Events are immutable observations. Preserve later local activity and
             // user clears; undo removes only unchanged receipts imported here.
@@ -296,8 +329,7 @@ struct SpaceDatabaseBackupStore: Sendable {
                     else { try db.execute(sql: "DELETE FROM \(Self.quote(name)) WHERE id=?", arguments: [id]) }
                 }
             }
-            let restored = try Self.snapshot(db, tables: plan.before.tables.map(\.name), space: space, blobs: blobs, privateSnapshot: true, fingerprintOnly: true)
-            guard Self.stable(restored) == Self.stable(plan.before), Self.taskRowsMatch(restored, expected: plan.before, scope: historyScope) else {
+            guard try matches(Self.stable(plan.before).tables, in: db), try matchingHistory(plan.before, scope: historyScope, in: db) else {
                 throw BackupError.preflightFailed("Database rollback verification failed")
             }
         }
@@ -320,10 +352,44 @@ struct SpaceDatabaseBackupStore: Sendable {
         return result
     }
 
-    private static func taskRowsMatch(_ current: SpaceDatabaseBackup, expected: SpaceDatabaseBackup, scope: [String: Set<String>]) -> Bool {
+    // Compare one row at a time. Private payloads need only their typed digest
+    // for comparison; no third in-memory database image is constructed.
+    private func matches(_ expected: [SpaceTableBackup], in db: Database) throws -> Bool {
+        for table in expected {
+            guard try Self.backupColumns(table.name, db: db) == table.columns,
+                  try db.primaryKey(table.name).columns == table.primaryKey else { return false }
+            let columns = table.columns.map(Self.quote).joined(separator: ",")
+            let order = table.primaryKey.map(Self.quote).joined(separator: ",")
+            let cursor = try Row.fetchCursor(db, sql: "SELECT \(columns) FROM \(Self.quote(table.name)) ORDER BY \(order)")
+            for values in table.rows {
+                guard let row = try cursor.next(), try matches(row, values: values, table: table) else { return false }
+            }
+            if try cursor.next() != nil { return false }
+        }
+        return true
+    }
+
+    private func matches(_ row: Row, values: [SpaceBackupValue], table: SpaceTableBackup) throws -> Bool {
+        try Task.checkCancellation()
+        try blobs?.checkCancellation()
+        guard values.count == table.columns.count else { return false }
+        for (column, expected) in zip(table.columns, values) {
+            let actual = try Self.externalized(SpaceBackupValue(row[column] as DatabaseValue), table: table.name, column: column,
+                isKey: table.primaryKey.contains(column), blobs: blobs, privateSnapshot: true, fingerprintOnly: true)
+            if actual != expected { return false }
+        }
+        return true
+    }
+
+    private func matchingHistory(_ expected: SpaceDatabaseBackup, scope: [String: Set<String>], in db: Database) throws -> Bool {
         for (name, ids) in scope {
-            let now = taskRows(current, table: name), wanted = taskRows(expected, table: name)
-            if !ids.allSatisfy({ now[$0] == wanted[$0] }) { return false }
+            guard let table = expected.tables.first(where: { $0.name == name }) else { return false }
+            let rows = Self.taskRows(expected, table: name)
+            for id in ids {
+                let row = try Row.fetchOne(db, sql: "SELECT * FROM \(Self.quote(name)) WHERE id=?", arguments: [id])
+                if let row, let values = rows[id] { if try !matches(row, values: values, table: table) { return false } }
+                else if row != nil || rows[id] != nil { return false }
+            }
         }
         return true
     }
@@ -337,7 +403,9 @@ struct SpaceDatabaseBackupStore: Sendable {
 
     private static func recoveryTableNames(_ db: Database) throws -> [String] {
         try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'grdb_%' AND sql NOT LIKE 'CREATE VIRTUAL%' ORDER BY name")
-            .filter { !coreTables.contains($0) && $0 != "mail_thread_links" }
+            // These indexes are rebuilt by business writes or the next read. Comparing or
+            // replaying their transient rows would make undo depend on whether a search ran.
+            .filter { !coreTables.contains($0) && !["mail_thread_links", "knowledge_terms", "knowledge_terms_pending"].contains($0) }
     }
 
     private static func externalized(_ backup: SpaceDatabaseBackup, blobs: SpaceBackupBlobs?, privateSnapshot: Bool) throws -> SpaceDatabaseBackup {
@@ -357,8 +425,13 @@ struct SpaceDatabaseBackupStore: Sendable {
 
     private static func externalized(_ value: SpaceBackupValue, table: String, column: String, isKey: Bool,
                                      blobs: SpaceBackupBlobs?, privateSnapshot: Bool, fingerprintOnly: Bool = false) throws -> SpaceBackupValue {
+        if privateSnapshot, !isKey, let blobs, case .text(let text) = value, text.utf8.count >= SpaceBackupBlobs.privateInlineLimit {
+            try blobs.checkCancellation()
+            let data = Data(text.utf8)
+            return fingerprintOnly ? .textFingerprint(sha256: SpaceBackupBlobs.digest(data), byteCount: data.count) : .textFile(try blobs.put(data))
+        }
         guard let blobs, !isKey, case .blob(let data) = value, !data.isEmpty,
-              (["note_media", "note_media_chunks", "note_visual_frames"].contains(table) && column == "contents") || (table == "artifact_versions" && ["contents", "beforeContents"].contains(column)) || (privateSnapshot && data.count >= SpaceBackupBlobs.privateInlineLimit) else { return value }
+              (["note_media", "note_media_chunks", "note_visual_frames", "knowledge_assets"].contains(table) && column == "contents") || (table == "artifact_versions" && ["contents", "beforeContents"].contains(column)) || (privateSnapshot && data.count >= SpaceBackupBlobs.privateInlineLimit) else { return value }
         try blobs.checkCancellation()
         if fingerprintOnly { return .blobFingerprint(sha256: SpaceBackupBlobs.digest(data), byteCount: data.count) }
         return .blobFile(try blobs.put(data))
@@ -372,7 +445,7 @@ struct SpaceDatabaseBackupStore: Sendable {
         let limit = privateSnapshot ? BackupService.maxExtractedByteCount : maximumBytes
         for name in tables.sorted() {
             try blobs?.checkCancellation()
-            let columns = try db.columns(in: name).map(\.name)
+            let columns = try backupColumns(name, db: db)
             let key = try db.primaryKey(name).columns
             guard !key.isEmpty else { throw BackupError.preflightFailed("A database table has no stable identity") }
             let noteFilter: String
@@ -393,7 +466,7 @@ struct SpaceDatabaseBackupStore: Sendable {
                     try externalized(SpaceBackupValue(row[column] as DatabaseValue), table: name, column: column,
                         isKey: key.contains(column), blobs: blobs, privateSnapshot: privateSnapshot, fingerprintOnly: fingerprintOnly)
                 }
-                let encoded = try encoder.encode(values).count
+                let encoded = values.reduce(2) { $0 + $1.estimatedBytes }
                 guard encoded <= limit - bytes else { throw BackupError.preflightFailed("Space database metadata exceeds its size limit") }
                 bytes += encoded
                 rows.append(values)
@@ -401,6 +474,11 @@ struct SpaceDatabaseBackupStore: Sendable {
             result.append(SpaceTableBackup(name: name, columns: columns, primaryKey: key, rows: rows))
         }
         return SpaceDatabaseBackup(space: space, tables: result)
+    }
+
+    // Derived from verified content on restore. Never trust or compare an archive-supplied digest.
+    private static func backupColumns(_ name: String, db: Database) throws -> [String] {
+        try db.columns(in: name).map(\.name).filter { name != "knowledge_items" || $0 != "contentHash" }
     }
 
     private static func validate(_ backup: SpaceDatabaseBackup, db: Database, portableOnly: Bool, blobs: SpaceBackupBlobs?) throws {
@@ -412,7 +490,7 @@ struct SpaceDatabaseBackupStore: Sendable {
         for table in backup.tables {
             guard allowed.contains(table.name), try db.tableExists(table.name), !table.columns.isEmpty,
                   Set(table.columns).count == table.columns.count,
-                  Set(table.columns).isSubset(of: Set(try db.columns(in: table.name).map(\.name))),
+                  Set(table.columns).isSubset(of: Set(try backupColumns(table.name, db: db))),
                   table.primaryKey == (try db.primaryKey(table.name).columns),
                   table.primaryKey.allSatisfy(table.columns.contains) else {
                 throw BackupError.preflightFailed("Unsupported database table or columns: \(table.name)")
@@ -425,15 +503,16 @@ struct SpaceDatabaseBackupStore: Sendable {
                       identities.insert(try encoder.encode(indexes.map { row[$0] })).inserted,
                       row.allSatisfy({
                           if case .real(let value) = $0 { return value.isFinite }
-                          if case .blobFingerprint = $0 { return false }
+                          if $0.isFingerprint { return false }
                           return true
                       }) else {
                     throw BackupError.preflightFailed("Invalid or duplicate database record: \(table.name)")
                 }
                 for (index, value) in row.enumerated() {
-                    if case .blobFile(let reference) = value {
+                    if case .textFile = value, portableOnly { throw BackupError.preflightFailed("Private text reference in portable input") }
+                    if let reference = value.contentFile {
                         guard blobs != nil, !indexes.contains(index),
-                              !portableOnly || (["note_media", "note_media_chunks", "note_visual_frames"].contains(table.name) && table.columns[index] == "contents") || (table.name == "artifact_versions" && ["contents", "beforeContents"].contains(table.columns[index])) else {
+                              !portableOnly || (["note_media", "note_media_chunks", "note_visual_frames", "knowledge_assets"].contains(table.name) && table.columns[index] == "contents") || (table.name == "artifact_versions" && ["contents", "beforeContents"].contains(table.columns[index])) else {
                             throw BackupError.preflightFailed("Unsupported database content reference")
                         }
                         try reference.validate()
@@ -441,7 +520,10 @@ struct SpaceDatabaseBackupStore: Sendable {
                 }
             }
         }
-        if portableOnly { try NoteBackupMediaValidation.validate(backup,blobs: blobs) }
+        if portableOnly {
+            try KnowledgeService.validateAssetArchive(backup)
+            try NoteBackupMediaValidation.validate(backup,blobs: blobs)
+        }
     }
 
     private static func ordered(_ tables: [SpaceTableBackup], db: Database) throws -> [SpaceTableBackup] {
@@ -479,7 +561,13 @@ struct SpaceDatabaseBackupStore: Sendable {
         let fields = table.columns.filter { !table.primaryKey.contains($0) }
         let update = fields.isEmpty || table.name == "product_events" ? "NOTHING" : "UPDATE SET " + fields.map { quote($0) + "=excluded." + quote($0) }.joined(separator: ",")
         let sql = "INSERT INTO \(quote(table.name)) (\(columns)) VALUES (\(placeholders)) ON CONFLICT (\(table.primaryKey.map(quote).joined(separator: ","))) DO \(update)"
-        try db.execute(sql: sql, arguments: StatementArguments(try values.map { try $0.databaseValue(blobs: blobs) }))
+        let decoded = try values.map { try $0.databaseValue(blobs: blobs) }
+        try db.execute(sql: sql, arguments: StatementArguments(decoded))
+        if table.name == "knowledge_items", let index = table.columns.firstIndex(of: "content"),
+           let id = table.columns.firstIndex(of: "id"), case .string(let content) = decoded[index].storage {
+            try db.execute(sql: "UPDATE knowledge_items SET contentHash=? WHERE id=?",
+                arguments: [KnowledgeService.contentHash(content), decoded[id]])
+        }
         if table.name == "note_media", !table.columns.contains("sourceRemoved"), let idIndex = table.columns.firstIndex(of: "id") {
             try db.execute(sql: "UPDATE note_media SET sourceRemoved = 0, isReady = 1, byteCount = NULL, sha256 = NULL WHERE id = ?",arguments: StatementArguments([try values[idIndex].databaseValue(blobs: blobs)]))
         }
@@ -489,10 +577,25 @@ struct SpaceDatabaseBackupStore: Sendable {
                                   pathMappings: [String: String], workspaceMappings: [String: String], exporting: Bool,
                                   blobs: SpaceBackupBlobs?, noteCipher: NoteContentCipher = .plaintext) throws -> SpaceDatabaseBackup {
         var result = SpaceDatabaseBackup(space: space, tables: backup.tables)
+        var mediaNames: [String: [String]] = [:]
+        if !exporting, let media = backup.tables.first(where: { $0.name == "note_media" }),
+           let owner = media.columns.firstIndex(of: "noteID"), let name = media.columns.firstIndex(of: "name") {
+            for row in media.rows where row.indices.contains(owner) && row.indices.contains(name) {
+                if let id = row[owner].string, let filename = row[name].string { mediaNames[id, default: []].append(filename) }
+            }
+        }
         for tableIndex in result.tables.indices {
             let original = result.tables[tableIndex]
+            // 旧备份必须恢复自己的挂载语义，不能沿用目标同 ID 智体的较宽范围。
+            if original.name == "agents", !original.columns.contains("skillAccessMode") {
+                result.tables[tableIndex] = .init(name: original.name, columns: original.columns + ["skillAccessMode"], primaryKey: original.primaryKey, rows: original.rows.map { $0 + [.null] })
+            }
             if original.name == "mail_drafts", !original.columns.contains("bodyStylesData") {
                 result.tables[tableIndex] = .init(name: original.name, columns: original.columns + ["bodyStylesData"], primaryKey: original.primaryKey, rows: original.rows.map { $0 + [.null] })
+            }
+            if original.name == "mail_drafts", !result.tables[tableIndex].columns.contains("signatureData") {
+                let table = result.tables[tableIndex]
+                result.tables[tableIndex] = .init(name: table.name, columns: table.columns + ["signatureData"], primaryKey: table.primaryKey, rows: table.rows.map { $0 + [.null] })
             }
             if original.name == "mail_bodies", !original.columns.contains("searchText") {
                 result.tables[tableIndex] = .init(name: original.name, columns: original.columns + ["searchText"], primaryKey: original.primaryKey, rows: original.rows.map { $0 + [.null] })
@@ -529,7 +632,17 @@ struct SpaceDatabaseBackupStore: Sendable {
                 if name == "mail_drafts", let index = columns.firstIndex(of: "bodyStylesData"), !row[index].isNull {
                     guard let data = Data.fromDatabaseValue(try row[index].databaseValue(blobs: blobs)),
                           let body = text("bodyText") else { throw MailFormattingError.invalid }
-                    _ = try MailStyleSpan.decode(data, text: body)
+                    let styles = try MailStyleSpan.decode(data, text: body)
+                    let attachmentData = try columns.firstIndex(of: "attachmentsData").flatMap { index in
+                        try Data.fromDatabaseValue(row[index].databaseValue(blobs: blobs))
+                    }
+                    let attachments = try attachmentData.map { try JSONDecoder().decode([MailDraftAttachment].self, from: $0) } ?? []
+                    try MailRichText(text: body, styles: styles).validateImages(attachments)
+                }
+                if name == "mail_drafts", let index = columns.firstIndex(of: "signatureData"), !row[index].isNull {
+                    guard let data = Data.fromDatabaseValue(try row[index].databaseValue(blobs: blobs)), data.count <= 64 * 1024,
+                          let body = text("bodyText") else { throw MailFormattingError.invalid }
+                    try JSONDecoder().decode(MailDraftSignature.self, from: data).validate(body: body)
                 }
                 let protectedNoteTable = ["notes", "note_capture_reports", "note_voiceprints"].contains(name)
                 if protectedNoteTable, exporting, let index = columns.firstIndex(of: "contents"), let data = Data.fromDatabaseValue(try row[index].databaseValue(blobs: blobs)) {
@@ -544,6 +657,7 @@ struct SpaceDatabaseBackupStore: Sendable {
                           !note.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                           note.todos.count <= 1000, note.summaries.count <= 100 else { throw NoteStoreError.invalidContent }
                     if !exporting {
+                        note.resolveEntryType(mediaNames: mediaNames[note.id.uuidString] ?? [])
                         note.versionToken = UUID()
                         for index in note.todos.indices { note.todos[index].reminderID = nil }
                     }
@@ -668,6 +782,19 @@ struct SpaceDatabaseBackupStore: Sendable {
                     let attempt = try JSONDecoder().decode(GoalAttempt.self, from: data)
                     guard attempt.isValid, attempt.id.uuidString == text("id"), attempt.goalID.uuidString == text("goalID"),
                           attempt.sequence >= 1, attempt.receipt?.runID == nil || attempt.receipt?.runID == attempt.id else { throw GoalError.invalid }
+                } else if name == "knowledge_assets" {
+                    guard let index = columns.firstIndex(of: "contents"), let owner = text("itemID"), UUID(uuidString: owner) != nil,
+                          let assetName = text("name"), assetName.utf8.count <= 1024 else { throw KnowledgeImportError.corrupt }
+                    let bytes: Data
+                    switch row[index] {
+                    case .blob(let data): bytes = data
+                    case .blobFile(let ref):
+                        guard ref.byteCount <= KnowledgeAsset.maximumBytes, let blobs else { throw KnowledgeImportError.tooLarge }
+                        bytes = try blobs.read(ref)
+                    default: throw KnowledgeImportError.corrupt
+                    }
+                    let asset = try KnowledgeAsset(contents: bytes, name: assetName)
+                    guard asset.id == text("id"), asset.name == assetName, asset.mimeType == text("mimeType") else { throw KnowledgeImportError.corrupt }
                 } else if name == "artifact_versions" {
                     guard let index = columns.firstIndex(of: "metadata"), case .blob(let data) = row[index],
                           let source = AppSpace(rawValue: backup.space), let target = AppSpace(rawValue: space) else { throw TaskArtifactError.unavailable }
@@ -760,6 +887,7 @@ struct SpaceDatabaseBackupStore: Sendable {
                     default:
                         var value = try JSONDecoder().decode(KnowledgeImportTask.self, from: data)
                         guard value.id.uuidString == text("id"), value.batchID.uuidString == text("batchID") else { throw KnowledgeImportError.corrupt }
+                        if let bytes = value.retainedImageBytes, !(0...KnowledgeAsset.maximumBatchBytes).contains(bytes) { throw KnowledgeImportError.corrupt }
                         value.candidate.bookmark = nil
                         if !exporting, [.queued, .extracting].contains(value.state) { value.state = .cancelled }
                         set("payload", .blob(try encoder.encode(value)))

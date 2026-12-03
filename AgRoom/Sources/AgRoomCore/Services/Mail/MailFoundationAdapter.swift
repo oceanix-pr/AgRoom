@@ -1325,13 +1325,21 @@ public actor MailSmtpAdapter: MailSendClient {
         var attachments: [MailDraftAttachment] = []
         for (index, part) in localParts(mime).enumerated() {
             let name = localFilename(part), type = part.contentType.mimeType
+            let id = part.contentId.flatMap { value -> String? in
+                let normalized = value.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+                return type.lowercased().hasPrefix("image/") && MailDraftAttachment.isValidContentID(normalized) ? normalized : nil
+            }
             attachments.append(.init(filename: MailExportDestination.safeName(name), mimeType: type,
-                data: try localAttachment(data, index: index, filename: name, mimeType: type)))
+                data: try localAttachment(data, index: index, filename: name, mimeType: type), contentID: id))
             try MailDraftAttachment.validate(attachments)
         }
-        guard let text = mime.textBody ?? MailAIContextService.htmlToText(mime.htmlBody) else { throw MailServerDraftError.invalid }
+        var rich = try mime.htmlBody.map { try MailRichText.html($0, includeImages: true) }
+        // A missing or ambiguous CID must not become a silently broken editor image.
+        if let value = rich { try value.validateImages(attachments) }
+        if rich?.text.isEmpty == true { rich = nil }
+        guard let text = rich?.text ?? mime.textBody else { throw MailServerDraftError.invalid }
         return .init(id: id, accountId: accountID, to: addresses(mime.to), cc: addresses(mime.cc), bcc: addresses(mime.bcc),
-            subject: mime.subject ?? "", bodyText: text, inReplyTo: mime.headers[.inReplyTo], references: mime.headers[.references],
+            subject: mime.subject ?? "", bodyText: text, bodyStyles: rich?.styles ?? [], inReplyTo: mime.headers[.inReplyTo], references: mime.headers[.references],
             attachments: attachments, forwardAttachmentsState: .omitted)
     }
 
@@ -1359,7 +1367,7 @@ public actor MailSmtpAdapter: MailSendClient {
             part.contentTransferEncoding = text.utf8.allSatisfy { $0 < 128 } ? .quotedPrintable : .base64
             return part
         }
-        let body: MimeEntity
+        var body: MimeEntity
         let plain = textPart("plain", message.bodyText)
         if let html = message.htmlBody {
             let alternative = MultipartAlternative()
@@ -1367,17 +1375,28 @@ public actor MailSmtpAdapter: MailSendClient {
             try alternative.add(textPart("html", html))
             body = alternative
         } else { body = plain }
-        if message.attachments.isEmpty { mime.body = body }
+        func attachmentPart(_ attachment: MailDraftAttachment) throws -> MimePart {
+            let part = try MimePart(attachment.mimeType)
+            part.contentDisposition = try ContentDisposition(attachment.contentID == nil ? ContentDisposition.attachment : ContentDisposition.inline)
+            part.fileName = attachment.filename
+            part.contentId = attachment.contentID
+            part.content = try MimeContent(stream: MemoryStream(Array(attachment.data)))
+            part.contentTransferEncoding = .base64
+            return part
+        }
+        let inline = message.attachments.filter { $0.contentID != nil }
+        let files = message.attachments.filter { $0.contentID == nil }
+        if !inline.isEmpty {
+            let related = try Multipart("related")
+            try related.add(body)
+            for attachment in inline { try related.add(attachmentPart(attachment)) }
+            body = related
+        }
+        if files.isEmpty { mime.body = body }
         else {
             let mixed = try Multipart("mixed")
             try mixed.add(body)
-            for attachment in message.attachments {
-                let part = try MimePart(attachment.mimeType)
-                part.isAttachment = true; part.fileName = attachment.filename
-                part.content = try MimeContent(stream: MemoryStream(Array(attachment.data)))
-                part.contentTransferEncoding = .base64
-                try mixed.add(part)
-            }
+            for attachment in files { try mixed.add(attachmentPart(attachment)) }
             mime.body = mixed
         }
         return mime

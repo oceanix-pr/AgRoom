@@ -7,6 +7,48 @@ import Testing
 
 @Suite("Markdown grammar regressions")
 struct MarkdownGrammarTests {
+    @Test("中文标点紧邻双星号时保留加粗内容和原始 UTF-8 范围")
+    func chineseStrongPunctuation() throws {
+        let source = "🙂单张图片超过 **5,000,000 字节（约 5 MB）**会被省略；\r\n**提示不一致。**合理的修复是显示原因。还可用**“引号”**标注。"
+        let document = MarkdownParser.parse(source)
+        #expect(document.source == source)
+        #expect(document.plainText == "🙂单张图片超过 5,000,000 字节（约 5 MB）会被省略； 提示不一致。合理的修复是显示原因。还可用“引号”标注。")
+        guard case .paragraph(let nodes) = document.blocks.first?.content else {
+            Issue.record("应保留段落"); return
+        }
+        let strong = nodes.filter { if case .strong = $0.content { true } else { false } }
+        #expect(strong.map(\.plainText) == ["5,000,000 字节（约 5 MB）", "提示不一致。", "“引号”"])
+        for node in strong {
+            let range = try #require(node.sourceRange)
+            #expect(String(decoding: Array(source.utf8)[range], as: UTF8.self) == "**" + node.plainText + "**")
+        }
+    }
+
+    @Test("中文加粗兼容不改变转义、代码、未闭合标记和普通英文标点")
+    func literalStrongDelimiters() {
+        let source = #"\*\*示例。\*\*后面 `**原样。**显示` **未完。"# + "\n\n" + "a**word.**next"
+        #expect(MarkdownParser.parse(source).plainText == "**示例。**后面 **原样。**显示 **未完。\n\na**word.**next")
+        #expect(MarkdownParser.parse("~~~text\n**原样。**显示\n~~~").plainText == "**原样。**显示\n")
+    }
+
+    @Test("加粗内保留代码、引用链接与公式，长文中的标点不占用公式额度")
+    func chineseStrongWithOtherInlines() {
+        let destination = "https://example.com/例。**网址"
+        let source = String(repeating: "**示例。**继续\n\n", count: 130)
+            + "**查看 `**示例。**后`、[说明][ref] 和 $x_1$。**然后继续\n\n[ref]: " + destination
+        let document = MarkdownParser.parse(source)
+        #expect(document.blocks.dropLast().allSatisfy { $0.plainText == "示例。继续" })
+        guard case .paragraph(let nodes) = document.blocks.last?.content,
+              case .strong(let children) = nodes.first?.content else {
+            Issue.record("应保留嵌套的行内节点"); return
+        }
+        #expect(children.contains { $0.content == .code("**示例。**后") })
+        #expect(children.contains { $0.content == .math(.init(source: "x_1", display: false)) })
+        #expect(children.contains {
+            if case .link(let url, _, _) = $0.content { url == destination } else { false }
+        })
+    }
+
     @Test("Setext、闭合井号与带空格分隔线")
     func headingsAndThematicBreaks() {
         let blocks = MarkdownParser.parse("标题\n===\n\n## 次标题 ##\n\n* * *").blocks
@@ -161,6 +203,19 @@ struct MarkdownNativeRenderingTests {
             if case .prose(let prose) = segment { result.append(prose.attributedString) }
         }
         return result
+    }
+
+    @Test("列表中的中文加粗只作用于标记内的文字")
+    func chineseStrongAttributes() throws {
+        let text = prose("- 单张图片超过 **5 MB（约值）**会被省略")
+        #expect(!text.string.contains("**"))
+        let string = text.string as NSString
+        for (word, bold) in [("5 MB", true), ("）", true), ("会被", false)] {
+            let index = string.range(of: word).location
+            try #require(index != NSNotFound)
+            let font = try #require(text.attribute(.font, at: index, effectiveRange: nil) as? NSFont)
+            #expect(font.fontDescriptor.symbolicTraits.contains(.bold) == bold)
+        }
     }
 
     @Test("删除线、粗斜体、行内代码和链接属性不丢失")

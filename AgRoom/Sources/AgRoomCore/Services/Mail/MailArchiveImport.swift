@@ -113,7 +113,7 @@ public enum MailImportReader {
             catch { failed(source, .invalidMessage) }
             progress(preview.candidates.count + preview.failures.count)
         }
-        func readFile(_ parent: AppDirectory, name: String, source: String, folder: String) throws {
+        func readFile(_ parent: SafeDirectoryHandle, name: String, source: String, folder: String) throws {
             try Task.checkCancellation()
             let ext = (name as NSString).pathExtension.lowercased()
             guard ext == "eml" || ext == "mbox" || name.lowercased() == "mbox" else {
@@ -149,7 +149,7 @@ public enum MailImportReader {
                 failed(source, failure)
             }
         }
-        func walk(_ directory: AppDirectory, source: String, depth: Int) throws {
+        func walk(_ directory: SafeDirectoryHandle, source: String, depth: Int) throws {
             guard depth <= 12 else { failed(source, .capacity); return }
             let copied = dup(directory.fd)
             guard copied >= 0, let stream = fdopendir(copied) else { if copied >= 0 { close(copied) }; throw MailImportError.unreadable }
@@ -187,7 +187,7 @@ public enum MailImportReader {
             try Task.checkCancellation()
             guard url.isFileURL else { failed(url.lastPathComponent, .unreadable); continue }
             do {
-                let parent = try AppDirectory(url: url.deletingLastPathComponent(), create: false)
+                let parent = try SafeDirectoryHandle(url: url.deletingLastPathComponent(), create: false)
                 var info = stat()
                 let name = url.lastPathComponent
                 guard fstatat(parent.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw MailImportError.unreadable }

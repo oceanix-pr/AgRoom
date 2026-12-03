@@ -13,9 +13,11 @@ struct ReadingTypography: Hashable, Sendable {
     static let presetSizes = [14, 15, 17, 20, 24, 30]
 
     let pointSize: Int
+    let preservesSoftLineBreaks: Bool
 
-    init(pointSize: Int = Self.defaultSize) {
+    init(pointSize: Int = Self.defaultSize, preservesSoftLineBreaks: Bool = false) {
         self.pointSize = Self.availableSizes.contains(pointSize) ? pointSize : Self.defaultSize
+        self.preservesSoftLineBreaks = preservesSoftLineBreaks
     }
 
     var bodySize: CGFloat { CGFloat(pointSize) }

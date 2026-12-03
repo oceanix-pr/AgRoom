@@ -18,7 +18,7 @@ struct MailReaderContent {
 /// Collapsing or scrolling it out releases image bytes and cancels network reads.
 @MainActor @Observable
 final class MailConversationReader {
-    private let hub: Hub
+    private let spaceScope: SpaceScope
     private let space: AppSpace
     private let accountID: UUID
     private(set) var message: MailMessage
@@ -34,9 +34,13 @@ final class MailConversationReader {
     var onLoaded: () -> Void = {}
     var makeSyncService: @MainActor () -> MailSyncService?
 
-    init(hub: Hub, space: AppSpace, message: MailMessage) {
-        self.hub = hub; self.space = space; self.message = message; self.accountID = message.accountId
-        self.makeSyncService = { hub.makeMailSyncService(for: space) }
+    convenience init(hub: Hub, space: AppSpace, message: MailMessage) {
+        self.init(spaceScope: hub.scope(for: space), space: space, message: message)
+    }
+
+    init(spaceScope: SpaceScope, space: AppSpace, message: MailMessage) {
+        self.spaceScope = spaceScope; self.space = space; self.message = message; self.accountID = message.accountId
+        self.makeSyncService = { spaceScope.makeMailSyncService() }
     }
 
     func update(_ header: MailMessage) {
@@ -58,7 +62,7 @@ final class MailConversationReader {
         let work = Task { [self] in
             defer { if generation == token { isLoading = false; task = nil } }
             do {
-                guard let mail = hub.makeMailService(for: space), let header = try await mail.message(id: id), header.accountId == accountID else { throw MailSearchError.unavailable }
+                guard let mail = spaceScope.makeMailService(), let header = try await mail.message(id: id), header.accountId == accountID else { throw MailSearchError.unavailable }
                 guard header.folderId == source.folderId, header.uid == source.uid, header.messageId == source.messageId else { throw MailSearchError.changed }
                 let loaded: MailBody
                 if !force, header.bodyState == .ready, let cached = try await mail.body(messageId: id) { loaded = cached }
@@ -71,7 +75,7 @@ final class MailConversationReader {
                       latest.folderId == header.folderId, latest.uid == header.uid, latest.messageId == header.messageId else { throw MailSearchError.changed }
                 guard generation == token, !Task.isCancelled else { return }
                 message = latest; body = loaded; attachments = parts
-                inlineImages = MailInlineImageSource(hub: hub, space: space, messageID: id)
+                inlineImages = MailInlineImageSource(spaceScope: spaceScope, space: space, messageID: id)
                 inlineImages?.onAttachmentsRefreshed = { [weak self] parts in
                     guard let self, self.generation == token else { return }
                     self.attachments = parts
@@ -89,7 +93,7 @@ final class MailConversationReader {
         let token = generation, source = message
         downloading.insert(attachment.id)
         let work = Task {
-            guard let current = try await hub.makeMailService(for: space)?.message(id: source.id),
+            guard let current = try await spaceScope.makeMailService()?.message(id: source.id),
                   current.accountId == accountID, current.folderId == source.folderId,
                   current.uid == source.uid, current.messageId == source.messageId else { throw MailSearchError.changed }
             try Task.checkCancellation()
@@ -99,8 +103,8 @@ final class MailConversationReader {
         defer { if generation == token { downloading.remove(attachment.id); attachmentTasks[attachment.id] = nil } }
         do {
             let url = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
-            let parts = try await hub.makeMailService(for: space)?.attachments(messageId: source.id)
-            guard let latest = try await hub.makeMailService(for: space)?.message(id: source.id),
+            let parts = try await spaceScope.makeMailService()?.attachments(messageId: source.id)
+            guard let latest = try await spaceScope.makeMailService()?.message(id: source.id),
                   latest.accountId == accountID, latest.folderId == source.folderId,
                   latest.uid == source.uid, latest.messageId == source.messageId else { throw MailSearchError.changed }
             guard generation == token, !Task.isCancelled else { return nil }
@@ -119,7 +123,7 @@ final class MailConversationReader {
 }
 
 struct MailConversationView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     let space: AppSpace
     let anchorID: UUID
     let messages: [MailMessage]
@@ -151,7 +155,7 @@ struct MailConversationView: View {
                 ScrollView {
                     LazyVStack(spacing: 10) {
                         ForEach(messages) { message in
-                            MailConversationCard(hub: hub, space: space, message: message,
+                            MailConversationCard(spaceScope: spaceScope, space: space, message: message,
                                 isExpanded: expanded.contains(message.id), source: sourceLabel(message),
                                 isFocused: (focusedID ?? anchorID) == message.id,
                                 toggle: {
@@ -197,13 +201,13 @@ private struct MailConversationCard: View {
     let actions: (UUID) -> AnyView
     @State private var reader: MailConversationReader
 
-    init(hub: Hub, space: AppSpace, message: MailMessage, isExpanded: Bool, source: String, isFocused: Bool,
+    init(spaceScope: SpaceScope, space: AppSpace, message: MailMessage, isExpanded: Bool, source: String, isFocused: Bool,
          toggle: @escaping () -> Void, onFocus: @escaping () -> Void, onLoaded: @escaping () -> Void,
          detail: @escaping (MailReaderContent) -> AnyView, actions: @escaping (UUID) -> AnyView) {
         self.message = message; self.isExpanded = isExpanded; self.source = source; self.toggle = toggle
         self.isFocused = isFocused
         self.onFocus = onFocus; self.onLoaded = onLoaded; self.detail = detail; self.actions = actions
-        self._reader = State(initialValue: MailConversationReader(hub: hub, space: space, message: message))
+        self._reader = State(initialValue: MailConversationReader(spaceScope: spaceScope, space: space, message: message))
     }
 
     var body: some View {

@@ -9,10 +9,10 @@ public final class ProviderConfigService: @unchecked Sendable {
     public enum OrderingError: Error, Sendable { case providerNotFound }
     /// 只广播配置已提交，不携带提供商资料或凭据，也不代表远端连接测试成功。
     public static let configurationDidChange = Notification.Name("agroom.provider.configurationDidChange")
-    private let databaseQueue: DatabaseQueue
+    private let databaseQueue: any DatabaseWriter
     public let modelParameters: ModelParameterService
 
-    public init(databaseQueue: DatabaseQueue) {
+    public init(databaseQueue: any DatabaseWriter) {
         self.databaseQueue = databaseQueue
         self.modelParameters = ModelParameterService(databaseQueue: databaseQueue)
     }
@@ -25,6 +25,7 @@ public final class ProviderConfigService: @unchecked Sendable {
             t.column("alias", .text).notNull().defaults(to: "")
             t.column("endpoint", .text).notNull()
             t.column("model", .text).notNull().defaults(to: "")
+            t.column("promptCachingEnabled", .boolean).notNull().defaults(to: true)
             t.column("isEnabled", .boolean).notNull().defaults(to: true)
             t.column("createdAt", .datetime).notNull()
             t.column("sortOrder", .integer).notNull().defaults(to: 0)
@@ -35,6 +36,13 @@ public final class ProviderConfigService: @unchecked Sendable {
         guard try !database.columns(in: "llm_providers").contains(where: { $0.name == "alias" }) else { return }
         try database.alter(table: "llm_providers") { table in
             table.add(column: "alias", .text).notNull().defaults(to: "")
+        }
+    }
+
+    static func addPromptCachingColumn(_ database: Database) throws {
+        guard try !database.columns(in: "llm_providers").contains(where: { $0.name == "promptCachingEnabled" }) else { return }
+        try database.alter(table: "llm_providers") {
+            $0.add(column: "promptCachingEnabled", .boolean).notNull().defaults(to: true)
         }
     }
 
@@ -103,10 +111,10 @@ public final class ProviderConfigService: @unchecked Sendable {
 
     /// 当前生效提供者：优先用户在对话栏选择的（agroom.chat.providerId），
     /// 选中项被停用/删除时回退首个启用者
-    public func activeProvider(usageRecorder: ProviderUsageRecorder? = nil, mode: ChatMode = .chat) async throws -> CloudProvider? {
+    public func activeProvider(usageRecorder: ProviderUsageRecorder? = nil, mode: ChatMode = .chat, space: AppSpace? = nil) async throws -> CloudProvider? {
         guard let config = try await activeConfiguration() else { return nil }
         let key = KeychainService.loadAPIKey(for: config.id) ?? ""
-        return CloudProvider(config: config, apiKey: key, usageRecorder: usageRecorder, parameterService: modelParameters, parameterMode: mode)
+        return CloudProvider(config: config, apiKey: key, usageRecorder: usageRecorder, parameterService: modelParameters, parameterMode: mode, space: space)
     }
 
     public func activeConfiguration() async throws -> LLMProviderConfig? {
@@ -120,28 +128,28 @@ public final class ProviderConfigService: @unchecked Sendable {
     }
 
     /// A frozen run remains bound to its selected provider/model, even if the composer changes.
-    public func provider(matching parameters: ResolvedModelParameters, usageRecorder: ProviderUsageRecorder?, mode: ChatMode) async throws -> CloudProvider? {
+    public func provider(matching parameters: ResolvedModelParameters, usageRecorder: ProviderUsageRecorder?, mode: ChatMode, space: AppSpace? = nil) async throws -> CloudProvider? {
         guard let config = try await getAll().first(where: {
             $0.id == parameters.providerID && $0.isEnabled && $0.model == parameters.config.modelName
                 && CloudProvider.normalizedEndpoint($0.endpoint) == parameters.endpoint
         }) else { return nil }
         return CloudProvider(config: config, apiKey: KeychainService.loadAPIKey(for: config.id) ?? "",
-            usageRecorder: usageRecorder, parameterService: modelParameters, parameterMode: mode)
+            usageRecorder: usageRecorder, parameterService: modelParameters, parameterMode: mode, space: space)
     }
 
     /// Reuses the central configuration and Keychain without creating a second credential store.
-    public func provider(id: UUID, usageRecorder: ProviderUsageRecorder?) async throws -> CloudProvider {
+    public func provider(id: UUID, usageRecorder: ProviderUsageRecorder?, space: AppSpace? = nil) async throws -> CloudProvider {
         guard let config = try await getAll().first(where: { $0.id == id && $0.isEnabled }) else { throw AgentModelError.providerUnavailable }
         try EndpointSafety.validate(config.endpoint)
-        return CloudProvider(config: config, apiKey: KeychainService.loadAPIKey(for: id) ?? "", usageRecorder: usageRecorder, parameterService: modelParameters)
+        return CloudProvider(config: config, apiKey: KeychainService.loadAPIKey(for: id) ?? "", usageRecorder: usageRecorder, parameterService: modelParameters, space: space)
     }
 
     /// Automatic graph work stays pinned to the provider/model explicitly enabled by the user.
-    public func graphProvider(id: UUID, model: String, usageRecorder: ProviderUsageRecorder?) async throws -> CloudProvider {
+    public func graphProvider(id: UUID, model: String, usageRecorder: ProviderUsageRecorder?, space: AppSpace? = nil) async throws -> CloudProvider {
         guard let config = try await getAll().first(where: { $0.id == id && $0.isEnabled && $0.model == model }) else {
             throw KnowledgeGraphError.configurationChanged
         }
-        return CloudProvider(config: config, apiKey: KeychainService.loadAPIKey(for: id) ?? "", usageRecorder: usageRecorder, parameterService: modelParameters)
+        return CloudProvider(config: config, apiKey: KeychainService.loadAPIKey(for: id) ?? "", usageRecorder: usageRecorder, parameterService: modelParameters, space: space)
     }
 
     public func delete(id: UUID) async throws {
@@ -189,6 +197,7 @@ private struct ProviderRow: Codable, FetchableRecord, MutablePersistableRecord {
     var endpoint: String
     var model: String
     var isEnabled: Bool
+    var promptCachingEnabled: Bool
     var createdAt: Date
     var sortOrder: Int
 
@@ -198,6 +207,7 @@ private struct ProviderRow: Codable, FetchableRecord, MutablePersistableRecord {
         self.alias = config.alias
         self.endpoint = config.endpoint
         self.model = config.model
+        self.promptCachingEnabled = config.promptCachingEnabled
         self.isEnabled = config.isEnabled
         self.createdAt = config.createdAt
         self.sortOrder = 0
@@ -211,7 +221,7 @@ private struct ProviderRow: Codable, FetchableRecord, MutablePersistableRecord {
             endpoint: endpoint,
             model: model,
             isEnabled: isEnabled,
-            alias: alias
+            alias: alias, promptCachingEnabled: promptCachingEnabled
         )
         config.createdAt = createdAt
         return config

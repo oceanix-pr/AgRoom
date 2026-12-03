@@ -5,6 +5,7 @@ import GRDB
 
 public enum TeamRetryAction: Equatable, Sendable {
     case rerun, revise
+    case resume
 }
 
 /// 任务板读取的一条任务记录：计划 + 最近一次报告快照。
@@ -58,6 +59,7 @@ public struct TeamTaskRecord: Codable, Sendable, Identifiable, Equatable {
            !report.subtasks.isEmpty, report.subtasks.allSatisfy({ $0.outcome == .succeeded }) {
             return .revise
         }
+        if report?.subtasks.contains(where: { $0.outcome == .succeeded }) == true { return .resume }
         return .rerun
     }
 }
@@ -78,9 +80,10 @@ public extension TeamTaskStatus {
 /// 团队任务持久化：绑定单一空间 `DatabaseQueue`，不存在跨空间查询入口。
 /// 保存计划与报告快照，供任务板展示和重启后回看；P1 不做运行中恢复。
 public final class TeamTaskStore: @unchecked Sendable {
-    private let databaseQueue: DatabaseQueue
+    public static let didChange = Notification.Name("agroom.team.taskChanged")
+    private let databaseQueue: any DatabaseWriter
 
-    public init(databaseQueue: DatabaseQueue) {
+    public init(databaseQueue: any DatabaseWriter) {
         self.databaseQueue = databaseQueue
     }
 
@@ -186,6 +189,7 @@ public final class TeamTaskStore: @unchecked Sendable {
                 try row.insert(db)
             }
         }
+        await MainActor.run { NotificationCenter.default.post(name: Self.didChange, object: report.taskID) }
     }
 
     /// 重启后没有宿主进程的非终态任务：标记为 interrupted，不能长期显示 running。
@@ -213,6 +217,19 @@ public final class TeamTaskStore: @unchecked Sendable {
         }
     }
 
+    func applyVerification(plan: TeamPlan, previous: TeamTaskReport, updated: TeamTaskReport, runID: UUID) async throws {
+        try await databaseQueue.maintenanceWrite { db in
+            guard var row = try TeamTaskRow.fetchOne(db, key: previous.taskID.uuidString),
+                  let record = Self.record(from: row), record.isFinished, record.plan == plan,
+                  record.report == previous, record.runID == runID else { throw TeamError.retryUnavailable }
+            row.reportJSON = String(decoding: try JSONEncoder().encode(updated), as: UTF8.self)
+            row.status = updated.status.rawValue; row.finishedAt = updated.finishedAt
+            row.updatedAt = Date(); row.runVersion += 1
+            try row.update(db)
+        }
+        await MainActor.run { NotificationCenter.default.post(name: Self.didChange, object: updated.taskID) }
+    }
+
     /// 最近任务（按更新时间倒序）；损坏的 JSON 行跳过并记录日志，不阻断任务板。
     public func listTasks(limit: Int = 100) async throws -> [TeamTaskRecord] {
         let capped = min(max(limit, 1), 500)
@@ -237,6 +254,28 @@ public final class TeamTaskStore: @unchecked Sendable {
         return Self.record(from: row)
     }
 
+    /// Extract numeric metadata inside SQLite; analytics never load artifact bodies.
+    public func executionStatistics() async throws -> [TeamExecutionStatistic] {
+        let samples = try await databaseQueue.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT COALESCE(json_extract(planJSON, '$.originalWorkflow'), json_extract(planJSON, '$.workflow'),
+                    CASE WHEN EXISTS(SELECT 1 FROM json_each(planJSON, '$.subtasks') AS node
+                        WHERE json_array_length(json_extract(node.value, '$.dependsOn')) > 0)
+                        THEN 'custom' ELSE 'parallel' END) AS workflow,
+                    status, json_extract(reportJSON, '$.usage.tokens') AS tokens,
+                    json_extract(reportJSON, '$.usage.duration') AS seconds
+                FROM team_tasks WHERE reportJSON IS NOT NULL AND json_valid(planJSON) AND json_valid(reportJSON)
+                    AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
+                ORDER BY updatedAt DESC LIMIT 100
+                """).map { row in
+                    TeamExecutionSample(workflow: TeamWorkflow(rawValue: row["workflow"]) ?? .custom,
+                        completed: (row["status"] as String) == "completed", tokens: (row["tokens"] as Int?) ?? 0,
+                        seconds: (row["seconds"] as Double?) ?? 0)
+                }
+        }
+        return TeamExecutionSample.summarize(samples)
+    }
+
     /// Resolve the source in this space at confirmation time. A write can have a
     /// durable receipt even if the process stopped before saving its artifact.
     func planForRetry(id: UUID, expectedPlan: TeamPlan, revisionTitle: String?) async throws -> TeamPlan {
@@ -249,7 +288,16 @@ public final class TeamTaskStore: @unchecked Sendable {
         guard let source = Self.record(from: row), source.plan == expectedPlan,
               let action = source.retryAction else { throw TeamError.retryUnavailable }
         guard action == .revise, let report = source.report, let review = report.verification else {
-            return source.plan
+            var plan = source.plan
+            plan.reuseCheckpoint = nil
+            if action == .resume, let report = source.report {
+                let succeeded = Set(report.subtasks.filter { $0.outcome == .succeeded }.map(\.id))
+                let artifacts = report.artifacts.filter { succeeded.contains($0.subtaskID)
+                    && $0.taskID == source.id && $0.writeRecordID == nil && $0.kind != "file-change" }
+                plan.reuseCheckpoint = TeamReuseCheckpoint(sourceTaskID: source.id, sourceVersion: report.sourceVersion,
+                    observedAt: report.finishedAt, subtasks: report.subtasks.filter { succeeded.contains($0.id) }, artifacts: artifacts)
+            }
+            return plan
         }
 
         var seen = Set([source.plan.goal])
@@ -259,7 +307,11 @@ public final class TeamTaskStore: @unchecked Sendable {
                                  role: .synthesizer, acceptance: requirements,
                                  estimatedTokens: source.plan.subtasks.map(\.estimatedTokens).max() ?? 0)
         var plan = TeamPlan(goal: source.plan.goal, acceptance: source.plan.acceptance,
-                            subtasks: [editor], maxConcurrency: 1)
+                            subtasks: [editor], maxConcurrency: 1, checks: source.plan.checks?.map { check in
+                                var retained = check
+                                if retained.subtaskID != nil { retained.subtaskID = editor.id }
+                                return retained
+                            })
         plan.retryScope = source.plan.retryScope
         plan.revision = TeamRevision(reviewSummary: review.summary, issues: review.issues,
                                      material: TeamReviewMaterial(subtasks: report.subtasks, artifacts: report.artifacts),

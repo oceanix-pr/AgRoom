@@ -7,7 +7,7 @@ import AgRoomCore
 @MainActor @Observable
 final class MailTransferModel {
     let request: MailTransferRequest
-    private let hub: Hub
+    private let spaceScope: SpaceScope
     private let space: AppSpace
     var format = MailExportFormat.eml { didSet { scheduleLayout() } }
     var naming = MailExportNaming.subject { didSet { scheduleLayout() } }
@@ -46,13 +46,17 @@ final class MailTransferModel {
     var makeSyncService: @MainActor () -> MailSyncService?
     var mboxPartByteLimit = MailService.rawMessageByteLimit
 
-    init(request: MailTransferRequest, hub: Hub, space: AppSpace) {
-        self.request = request; self.hub = hub; self.space = space
+    convenience init(request: MailTransferRequest, hub: Hub, space: AppSpace) {
+        self.init(request: request, spaceScope: hub.scope(for: space), space: space)
+    }
+
+    init(request: MailTransferRequest, spaceScope: SpaceScope, space: AppSpace) {
+        self.request = request; self.spaceScope = spaceScope; self.space = space
         let ids: [UUID]
         switch request.content { case .messages(let values), .attachments(_, let values): ids = values }
         var seen = Set<UUID>(); selectedIDs = ids.filter { seen.insert($0).inserted }
         directoryName = Self.freshDirectoryName()
-        makeSyncService = { hub.makeMailSyncService(for: space) }
+        makeSyncService = { spaceScope.makeMailSyncService() }
     }
 
     private static func freshDirectoryName() -> String {
@@ -83,7 +87,7 @@ final class MailTransferModel {
         prepared = false; error = nil; needsReview = false; layout = nil; review = nil
         visiblePaths = []; matchingPaths = 0; preparation = nil; canDownload = false
         do {
-            guard let mail = hub.makeMailService(for: space) else { throw MailSyncError.accountNotFound }
+            guard let mail = spaceScope.makeMailService() else { throw MailSyncError.accountNotFound }
             switch request.content {
             case .messages:
                 let value = try await mail.reviewExport(ids: selectedIDs)
@@ -185,7 +189,7 @@ final class MailTransferModel {
     private func execute(ids: [UUID], layout: MailExportLayout?, review: MailExportReview?, fill: Bool, mboxLimit: Int) async {
         defer { if !closed { busy = false; task = nil; panel = nil } }
         do {
-            guard let mail = hub.makeMailService(for: space), let sync = makeSyncService() else { throw MailSyncError.accountNotFound }
+            guard let mail = spaceScope.makeMailService(), let sync = makeSyncService() else { throw MailSyncError.accountNotFound }
             let directoryOutput = layout?.isDirectory ?? (ids.count > 1)
             let chosen = directoryOutput ? NSOpenPanel() : NSSavePanel()
             chosen.title = L.string("mail.export.choose")
@@ -301,7 +305,7 @@ final class MailTransferModel {
                         data = raw.data; kind = raw.kind.rawValue
                     } else {
                         let body = try await sync.bodyForExport(messageId: id, downloadIfNeeded: download, review: review)
-                        let images = MailInlineImageSource(hub: hub, space: space, messageID: id, downloadMissing: download,
+                        let images = MailInlineImageSource(spaceScope: spaceScope, space: space, messageID: id, downloadMissing: download,
                             exportReview: review, syncService: sync)
                         data = try await MailPDFRenderer().render(message: source.message, body: body, space: space, inlineImages: images)
                         kind = "pdf"

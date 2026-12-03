@@ -148,10 +148,10 @@ public actor DocumentationStore {
     static let maxDiscovered = 160
     static let maxCharacters = 2_000_000
 
-    public init(skillsDirectory: URL) {
+    public init(skillsDirectory: URL, space: AppSpace? = nil) {
         directoryURL = skillsDirectory.appendingPathComponent(".documentation", isDirectory: true).standardizedFileURL
         parentIdentity = skillsDirectory.resolvingSymlinksInPath().standardizedFileURL
-        self.loader = WebDocumentLoader()
+        self.loader = WebDocumentLoader(space: space)
     }
 
     init(skillsDirectory: URL, loader: WebDocumentLoader) {

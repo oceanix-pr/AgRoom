@@ -245,7 +245,7 @@ public final class WorkspaceRegistry {
         for entry in entries {
             guard entry.space == space, !entry.isDefault, !entry.name.isEmpty,
                   entry.folderURLs.allSatisfy({ FileAreaService.isInside($0, root: root) }) else { throw WorkspaceError.unsafeLocation(entry.path) }
-            for url in entry.folderURLs { _ = try AppDirectory(url: url, create: false); try validateFolder(url, for: space) }
+            for url in entry.folderURLs { _ = try SafeDirectoryHandle(url: url, create: false); try validateFolder(url, for: space) }
             if let current = list.first(where: { $0.id == entry.id }) {
                 guard current == entry else { throw WorkspaceError.registryUnavailable }
             } else {
@@ -349,11 +349,11 @@ public final class WorkspaceRegistry {
     }
 
     /// 文件页改名目录后同步：登记路径与显示名跟随目录新位置
-    public func relocate(from oldPath: String, to newPath: String) {
+    public func relocate(from oldPath: String, to newPath: String, in space: AppSpace? = nil) {
         let old = Self.normalized(oldPath)
         let new = Self.normalized(newPath)
         var list = allWorkspaces()
-        guard let index = list.firstIndex(where: { $0.path == old }), !list[index].isDefault else { return }
+        guard let index = list.firstIndex(where: { $0.path == old && (space == nil || $0.space == space) }), !list[index].isDefault else { return }
         list[index].path = new
         list[index].name = URL(fileURLWithPath: new).lastPathComponent
         persist(list)
@@ -361,11 +361,11 @@ public final class WorkspaceRegistry {
     }
 
     /// 文件页删除目录后同步：移出指向该目录的工作区登记（默认工作区不受影响）
-    public func unregister(path: String) {
+    public func unregister(path: String, in space: AppSpace? = nil) {
         let target = Self.normalized(path)
         var list = allWorkspaces()
         let before = list.count
-        list.removeAll { !$0.isDefault && $0.path == target }
+        list.removeAll { !$0.isDefault && $0.path == target && (space == nil || $0.space == space) }
         guard list.count != before else { return }
         persist(list)
         cache = list

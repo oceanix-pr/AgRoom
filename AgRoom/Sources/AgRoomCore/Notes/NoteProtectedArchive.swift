@@ -14,6 +14,18 @@ public enum NoteProtectedArchive {
     struct Manifest: Codable { let version: Int; let created: Date; let files: [File]; let skipped: Int }
     private struct Native: Codable { let note: WorkNote; let mediaNames: [UUID: String]; var displayNames: [UUID: String]?; var visual: NoteFilePackage.IndexVisual? }
     private static let textNames: Set<String> = ["source.txt", "ocr.txt", "summary.md", "visual.md", "transcript.json", "todos.json"]
+    /// Both producers use v1 headers and identical chunk authentication. The manifest's
+    /// authenticated context changed when Memonta became Memozia. Never trust the suffix.
+    private static func openManifest(_ bytes: Data, key: SymmetricKey) throws -> Manifest {
+        let box = try AES.GCM.SealedBox(combined: bytes)
+        let plain: Data
+        do {
+            plain = try AES.GCM.open(box, using: key, authenticating: Data("Memozia-backup-v1".utf8))
+        } catch CryptoKitError.authenticationFailure {
+            plain = try AES.GCM.open(box, using: key, authenticating: Data("Memonta-backup-v1".utf8))
+        }
+        return try JSONDecoder().decode(Manifest.self, from: plain)
+    }
     static func key(password: String, salt: Data) throws -> SymmetricKey {
         guard password.count >= 12, password.utf8.count <= 4096, salt.count == 16 else { throw NoteStoreError.invalidContent }
         let input = Array(password.utf8)
@@ -101,8 +113,7 @@ public enum NoteProtectedArchive {
         guard header.version == 1, header.iterations == rounds else { throw NoteStoreError.invalidContent }
         let key = try key(password: password, salt: header.salt)
         let sealed = try NoteCaptureRecovery.read(archive.appendingPathComponent("manifest.bin"), maximum: 32 * 1024 * 1024)
-        let decoded = try AES.GCM.open(AES.GCM.SealedBox(combined: sealed), using: key, authenticating: Data("Memonta-backup-v1".utf8))
-        let manifest = try JSONDecoder().decode(Manifest.self, from: decoded)
+        let manifest = try openManifest(sealed, key: key)
         guard manifest.version == 1, !manifest.files.isEmpty, manifest.files.count <= 10_000 else { throw NoteStoreError.tooLarge }
         var paths = Set<String>(), chunks = Set<String>(), total = 0
         for file in manifest.files {
@@ -232,12 +243,32 @@ extension NoteProtectedArchive {
         try Task.checkCancellation(); try FileManager.default.moveItem(at: staging,to: destination)
     }
     public static func stageFiles(from archive: URL, password: String) async throws -> (URL,[URL]) {
+        let staged = try await stageArchive(from: archive, password: password)
+        return (staged.directory, staged.entries)
+    }
+
+    public struct StagedArchive: Sendable {
+        public let directory: URL
+        public let entries: [URL]
+        fileprivate let digest: String
+        fileprivate let entrySet: Set<URL>
+
+        public func preview(_ entry: URL) async throws -> NoteFilePackage {
+            guard entrySet.contains(entry) else { throw NoteStoreError.invalidContent }
+            var package = try await NoteProtectedArchive.previewFileEntry(entry)
+            let relative = entry.pathComponents.dropFirst(directory.pathComponents.count).joined(separator: "/")
+            package.sourceIdentity = "archive:" + NoteMediaTranscriber.sourceHash(Data((digest + "/" + relative).utf8))
+            return package
+        }
+    }
+
+    public static func stageArchive(from archive: URL, password: String) async throws -> StagedArchive {
         try NoteCaptureRecovery.regularDirectory(archive)
         let header = try JSONDecoder().decode(Header.self,from: NoteCaptureRecovery.read(archive.appendingPathComponent("header.json"),maximum: 4096))
         guard header.version == 1, header.iterations == rounds else { throw NoteStoreError.invalidContent }
         let key = try key(password: password,salt: header.salt)
         let sealed = try NoteCaptureRecovery.read(archive.appendingPathComponent("manifest.bin"),maximum: 32 * 1024 * 1024)
-        let manifest = try JSONDecoder().decode(Manifest.self,from: AES.GCM.open(AES.GCM.SealedBox(combined: sealed),using: key,authenticating: Data("Memonta-backup-v1".utf8)))
+        let manifest = try openManifest(sealed, key: key)
         guard manifest.version == 1, !manifest.files.isEmpty, manifest.files.count <= 100_000 else { throw NoteStoreError.invalidContent }
         var paths = Set<String>(), blobs = Set<String>(), total = 0
         for file in manifest.files {
@@ -273,7 +304,8 @@ extension NoteProtectedArchive {
         }
         guard !entries.isEmpty else { throw NoteStoreError.missing }
         success = true
-        return (root,entries.sorted { $0.path < $1.path })
+        return StagedArchive(directory: root, entries: entries.sorted { $0.path < $1.path },
+                             digest: NoteMediaTranscriber.sourceHash(sealed), entrySet: entries)
     }
     public static func previewFileEntry(_ directory: URL) async throws -> NoteFilePackage {
         let metadata = directory.appendingPathComponent("agroom-note.json")

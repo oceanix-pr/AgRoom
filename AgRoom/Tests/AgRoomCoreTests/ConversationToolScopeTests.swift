@@ -33,6 +33,33 @@ struct ConversationWorkspaceScopeTests {
 
     private func arguments(_ path: URL) throws -> String { try MCPJSON.string(["path": path.path]) }
 
+    @Test("Only named uploads, explicit references and adjacent follow-ups select old files")
+    func turnAttachmentSelection() {
+        let old = ChatAttachment(name: "old.pdf", path: "/archive/01.pdf", isImage: false)
+        let screen = ChatAttachment(name: "printer.png", path: "/archive/02.png", isImage: true)
+        let failed = ChatAttachment(name: "bad.png", path: "/host/bad.png", isImage: true, importWarning: true)
+        let current = ChatAttachment(name: "new.png", path: "/archive/03.png", isImage: true)
+        func select(_ request: String, current: [ChatAttachment] = []) -> [ChatAttachment] {
+            ConversationTurnAttachments(request: request, current: current, previous: [[old], [screen, failed]]).files
+        }
+        for query in ["这张图", "上一张图", "刚才的截图", "上面的文件", "刚才那个", "再识别一下", "第二个选项",
+                      "那第二个是什么", "继续", "帮我把图里的字提取出来", "Read the previous screenshot",
+                      "What about the second option?", "Continue.", "this image", "the file above"] {
+            #expect(select(query) == [screen], "\(query)")
+        }
+        for query in ["What does ‘on paper’ mean?", "翻译“刚才的截图”", "什么是打印机？", "bad.png",
+                      "画一张图", "翻译：Read the previous screenshot.", "otherprinter.png", "old.pdf.bak"] {
+            #expect(select(query).isEmpty, "\(query)")
+        }
+        #expect(select("翻译 Old.PDF") == [old])
+        #expect(select("识别 02.png") == [screen])
+        #expect(select("读取 /archive/01.pdf") == [old])
+        #expect(select("分析这张图", current: [current]) == [current])
+        #expect(select("对比上一张图", current: [current]) == [current, screen])
+        #expect(ConversationTurnAttachments(request: "继续", current: [], previous: [[old], []]).files.isEmpty)
+        #expect(ConversationTurnAttachments(request: "编辑后重发", current: [screen], previous: [[old]]).current == [screen])
+    }
+
     @Test("A conversation reads its referenced folders and cannot read another registered workspace")
     func fileToolsEnforceScope() async throws {
         let f = try fixture()
@@ -79,7 +106,7 @@ struct ConversationWorkspaceScopeTests {
         #expect(throws: FileAreaService.AreaError.unsafePath) { try service.resolveManaged(f.reference.path) }
     }
 
-    @Test("Explicit attachments get workspace copies without making their original folder readable")
+    @Test("Explicit attachments are read-only for one run and leave the workspace untouched")
     func attachedFilesStayReadable() async throws {
         let f = try fixture()
         defer { try? FileManager.default.removeItem(at: f.directory) }
@@ -87,11 +114,19 @@ struct ConversationWorkspaceScopeTests {
         let repository = try RepositoryReader(root: f.primary, service: service, space: .work)
         let revision = try repository.revision()
         let source = f.other.appendingPathComponent("note.txt")
-        let replacements = try AttachmentService.stageForConversation([source], service: service)
+        let store = ConversationAttachmentStore(archive: f.other, audio: f.directory.appendingPathComponent("audio"))
+        let runID = UUID()
+        let replacements = try store.stage([source], runID: runID, workspace: service)
         let path = try #require(replacements[source.path])
-        #expect(FileAreaService.isInside(URL(fileURLWithPath: path), root: f.primary))
-        #expect(try await FilesReadTool(service: service).execute(argumentsJSON: MCPJSON.string(["path": path])).contains("Memonta"))
-        #expect(throws: FileAreaService.AreaError.unsafePath) { try service.resolveManaged(source.path) }
+        let mounted = try store.mounting(runID: runID, on: service)
+        #expect(!FileAreaService.isInside(URL(fileURLWithPath: path), root: f.primary))
+        #expect(!FileManager.default.fileExists(atPath: f.primary.appendingPathComponent(".agroom-attachments").path))
+        #expect(try await FilesReadTool(service: mounted).execute(argumentsJSON: MCPJSON.string(["path": path])).contains("Memonta"))
+        #expect(throws: FileAreaService.AreaError.unsafePath) { try mounted.writeText(at: path, content: "no") }
+        #expect(throws: FileAreaService.AreaError.unsafePath) { try mounted.resolveReadable(source.path) }
+        #expect(throws: FileAreaService.AreaError.unsafePath) { try service.resolveReadable(path) }
+        store.discard(runID: runID)
+        #expect(!FileManager.default.fileExists(atPath: path))
         #expect(try repository.revision() == revision)
     }
 

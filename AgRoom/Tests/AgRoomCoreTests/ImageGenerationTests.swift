@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import CoreGraphics
 import ImageIO
@@ -8,11 +9,13 @@ import Testing
 
 @Suite("Image model requests and conversation results")
 struct ImageGenerationTests {
-    private func png() throws -> Data {
-        let context = try #require(CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8,
-            bytesPerRow: 8, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    private func png() throws -> Data { try bitmap(type: "public.png", size: 2) }
+
+    private func bitmap(type: String, size: Int) throws -> Data {
+        let context = try #require(CGContext(data: nil, width: size, height: size, bitsPerComponent: 8,
+            bytesPerRow: size * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         let result = NSMutableData()
-        let target = try #require(CGImageDestinationCreateWithData(result, "public.png" as CFString, 1, nil))
+        let target = try #require(CGImageDestinationCreateWithData(result, type as CFString, 1, nil))
         CGImageDestinationAddImage(target, try #require(context.makeImage()), nil)
         try #require(CGImageDestinationFinalize(target))
         return result as Data
@@ -26,14 +29,186 @@ struct ImageGenerationTests {
     }
 
     private func provider(endpoint: String = "https://relay.invalid/prefix/v1/chat/completions?tenant=fixture",
+                          model: String = "gpt-image-2.6-sunburst",
                           replies: [CompatibilityProtocol.Reply]) -> (CloudProvider, String) {
         let id = UUID().uuidString
         CompatibilityProtocol.register(id, replies: replies)
         let session = URLSessionConfiguration.ephemeral
         session.protocolClasses = [CompatibilityProtocol.self]
         session.httpAdditionalHeaders = ["X-AgRoom-Test-Fixture": id]
-        return (CloudProvider(config: .init(name: "Image fixture", endpoint: endpoint, model: "gpt-image-2.6-sunburst"),
+        return (CloudProvider(config: .init(name: "Image fixture", endpoint: endpoint, model: model),
             apiKey: "fixture-key", session: URLSession(configuration: session)), id)
+    }
+
+    @Test("A large TIFF is normalized within the provider limit and invalid images are rejected")
+    func normalizedChatImage() throws {
+        let tiff = try bitmap(type: "public.tiff", size: 1500)
+        #expect(tiff.count > ConversationImage.maximumEncodedBytes)
+        let image = try ConversationImage.prepare(tiff)
+        #expect(image.mimeType == "image/png" && image.data.count < ConversationImage.maximumEncodedBytes)
+        #expect(CGImageSourceCreateWithData(image.data as CFData, nil) != nil)
+        #expect(throws: (any Error).self) { try ConversationImage.prepare(tiff, byteLimit: 1) }
+        #expect(throws: (any Error).self) { try ConversationImage.prepare(Data("not an image".utf8)) }
+    }
+
+    @Test("Image input uses the actual encoding and reports corrupt and excess files without claiming they were sent")
+    func imageContentAndBudget() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = FileAreaService(baseDirectory: root, scopedRoots: [root])
+        let store = ConversationAttachmentStore(archive: root.appendingPathComponent("archive"),
+            audio: root.appendingPathComponent("audio"), space: .work)
+        let data = try png()
+        let disguised = root.appendingPathComponent("screen.jpg")
+        try data.write(to: disguised)
+        let valid = ChatAttachment(name: "screen.jpg", path: disguised.path, isImage: true)
+        let broken = root.appendingPathComponent("broken.png")
+        try Data("invalid".utf8).write(to: broken)
+        let invalid = ChatAttachment(name: "broken.png", path: broken.path, isImage: true)
+        let inputs = [invalid] + Array(repeating: valid, count: ConversationMediaInput.maximumImages + 1)
+        let result = try await store.prepareMedia(inputs, paths: [:], runID: UUID(), workspace: files)
+        #expect(result.omitted == ["broken.png", "screen.jpg"])
+        #expect(result.images.count == ConversationMediaInput.maximumImages)
+        #expect(result.images.allSatisfy { $0.data == data && $0.mimeType == "image/png" })
+        #expect(result.prompt.contains("No visual input for \(broken.path)"))
+    }
+
+    @Test("A text-only endpoint gets a single accurate fallback without visual data")
+    func rejectedChatImage() async throws {
+        let response = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let (p, id) = provider(model: "fixture", replies: [
+            .init(status: 400, body: #"{"error":{"message":"image unsupported"}}"#), .init(body: response)])
+        defer { CompatibilityProtocol.remove(id) }
+        let engine = DispatcherEngine(provider: p, tools: [], systemPrompt: "")
+        _ = try await engine.run(userMessage: "Inspect this screenshot", history: [], images: [try ConversationImage.prepare(png())])
+        let requests = CompatibilityProtocol.requests(id)
+        try #require(requests.count == 2)
+        #expect(String(decoding: requests[0].body, as: UTF8.self).contains("image_url"))
+        let fallback = String(decoding: requests[1].body, as: UTF8.self)
+        #expect(!fallback.contains("image_url") && fallback.contains("endpoint rejected visual input"))
+        #expect(engine.requestReport.imageCount == 0)
+    }
+
+    @MainActor
+    @Test("Paste, retry, topic switches and screenshot follow-ups use only the requested attachments")
+    func chatPasteAndRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("chat-paste-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(queue)
+        let store = ConversationAttachmentStore(archive: root.appendingPathComponent("work/attachments"),
+            audio: root.appendingPathComponent("audio"), space: .work)
+        let response = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let (p, id) = provider(model: "q-kimi-k3.1-pro", replies: Array(repeating: .init(body: response), count: 4))
+        defer { CompatibilityProtocol.remove(id) }
+        var mounted: [Bool] = []
+        let registry = WorkspaceRegistry(fileURL: root.appendingPathComponent("workspaces.json"),
+            fileAreaService: FileAreaService(baseDirectory: root.appendingPathComponent("files")))
+        let model = ChatViewModel(hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue)),
+            space: .work, workspaceRegistry: registry, observeHostServices: false,
+            handoffStore: DaemonHandoffStore(baseDirectory: root.appendingPathComponent("handoffs")), draftDefaults: nil,
+            makeEngine: { request in
+                let staged = FileManager.default.fileExists(atPath: store.directory(request.runID).path)
+                mounted.append(staged)
+                #expect(request.routingInput.hasImage == staged)
+                return DispatcherEngine(provider: p, tools: [], systemPrompt: "")
+            },
+            generateTitle: { _, _ in "Screenshot" }, attachmentStore: store,
+            importAttachment: { url, space in
+                #expect(space == "work")
+                return try AttachmentService.importFile(at: url, destinationDirectory: store.archive)
+            })
+        await model.load()
+        model.newSession()
+        let session = try #require(model.activeSessionId)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let data = try png()
+        try #require(board.setData(data, forType: .png))
+        model.inputText = "Read this screenshot"
+        try #require(model.handlePasteboard(board))
+        #expect(!model.canSendAfterCurrent)
+        model.send()
+        #expect(model.inputText == "Read this screenshot" && !model.isAnyRunning)
+        let deadline = ContinuousClock.now + .seconds(10)
+        while model.pendingAttachments.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let paste = try #require(model.pendingAttachments.first, "\(model.errorMessage ?? "")")
+        defer { SpaceTemporaryImages().discardPaste(paste, space: .work) }
+        func waitForTurn() async throws {
+            let end = ContinuousClock.now + .seconds(15)
+            while model.attachmentPreparations[session] != nil || model.isAnyRunning {
+                try #require(ContinuousClock.now < end)
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        model.send()
+        try await waitForTurn()
+        let messages = try #require(model.session(id: session)?.messages)
+        let answer = try #require(messages.last, "\(model.errorMessage ?? "no messages")")
+        try #require(answer.role == .assistant && answer.runStatus == .succeeded, "\(answer.content)")
+        #expect(answer.contextReport?.imageCount == 1 && answer.contextReport?.omittedImages == [])
+        let file = try #require(messages.first?.attachments?.first)
+        #expect(file.importWarning != true && file.isImage)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: file.path)) == data)
+        SpaceTemporaryImages().discardPaste(paste, space: .work)
+        model.retryAnswer(messageId: answer.id)
+        try await waitForTurn()
+        let requests = CompatibilityProtocol.requests(id)
+        try #require(requests.count == 2)
+        for request in requests {
+            let body = try #require(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+            let wire = try #require(body["messages"] as? [[String: Any]])
+            let parts = try #require(wire.last?["content"] as? [[String: Any]])
+            let urls = parts.compactMap { ($0["image_url"] as? [String: Any])?["url"] as? String }
+            #expect(urls == ["data:image/png;base64," + data.base64EncodedString()])
+            #expect(!parts.compactMap { $0["text"] as? String }.joined().contains("import failed"))
+        }
+        model.inputText = "请翻译成英语：祝你旅途愉快。"
+        model.send()
+        try await waitForTurn()
+        model.inputText = "帮我把刚才截图里的字提取出来"
+        model.send()
+        try await waitForTurn()
+        #expect(mounted == [true, true, false, true])
+        let turns = CompatibilityProtocol.requests(id)
+        try #require(turns.count == 4)
+        let plain = try #require(JSONSerialization.jsonObject(with: turns[2].body) as? [String: Any])
+        let history = try #require(plain["messages"] as? [[String: Any]])
+        #expect(history.suffix(3).compactMap { $0["role"] as? String } == ["user", "assistant", "user"])
+        let contents = history.compactMap { $0["content"] as? String }.joined()
+        #expect(contents.contains("旅途愉快") && contents.contains("archived"))
+        #expect(!contents.contains(file.path) && !contents.contains("[Attached files]") && !contents.contains("staged-attachments"))
+        let followUp = try #require(JSONSerialization.jsonObject(with: turns[3].body) as? [String: Any])
+        let last = try #require((followUp["messages"] as? [[String: Any]])?.last?["content"] as? String)
+        #expect(last.contains("[Attached files]") && last.contains("staged-attachments") && !last.contains(file.path))
+        #expect(model.session(id: session)?.messages.first?.attachments?.first == file)
+        let missing = root.appendingPathComponent("gone.png")
+        model.addAttachments([missing])
+        model.inputText = "Keep this draft"
+        model.send()
+        try await waitForTurn()
+        #expect(model.pendingAttachments == [missing] && model.inputText == "Keep this draft")
+        #expect(model.errorMessage != nil && CompatibilityProtocol.requests(id).count == 4)
+        model.removeAttachment(missing)
+        model.errorMessage = nil
+        let broken = root.appendingPathComponent("corrupt.png")
+        try Data("invalid".utf8).write(to: broken)
+        model.addAttachments([broken])
+        model.send()
+        try await waitForTurn()
+        let failure = try #require(model.session(id: session)?.messages.last)
+        #expect(failure.role == .error && failure.content.contains("corrupt.png"))
+        #expect(CompatibilityProtocol.requests(id).count == 4)
+
+        try #require(model.handlePasteboard(board))
+        model.newSession()
+        let expiry = ContinuousClock.now + .seconds(5)
+        while !model.loadingAttachmentBatches.isEmpty, ContinuousClock.now < expiry {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.loadingAttachmentBatches.isEmpty && model.pendingAttachments.isEmpty && model.managedPastes.isEmpty)
     }
 
     @Test("Images use a same-origin image route with no text generation parameters", arguments: [

@@ -7,14 +7,20 @@ struct RepositorySymbolTests {
     func framing() throws {
         let frame = try SourceKitLSPTransport.Framer.encode(["id": 1, "result": "中文"])
         var framer = SourceKitLSPTransport.Framer(), packets: [Data] = []
-        for byte in frame { packets += try framer.append(Data([byte])) }
+        for byte in frame {
+            try Data([byte]).withUnsafeBytes { try framer.feed($0) }
+            while let packet = try framer.nextFrame() { packets.append(packet) }
+        }
         #expect(packets.count == 1)
         let object = try #require(JSONSerialization.jsonObject(with: packets[0]) as? [String: Any])
         #expect(object["result"] as? String == "中文")
-        #expect(try framer.append(frame + frame).count == 2)
-        #expect(throws: ToolExecutionFailure.self) { try framer.append(Data("Content-Length: 1\r\nContent-Length: 2\r\n\r\nx".utf8)) }
+        try (frame + frame).withUnsafeBytes { try framer.feed($0) }
+        #expect(try framer.nextFrame() == packets[0])
+        #expect(try framer.nextFrame() == packets[0])
+        #expect(try framer.nextFrame() == nil)
+        #expect(throws: ToolExecutionFailure.self) { try Data("Content-Length: 1\r\nContent-Length: 2\r\n\r\nx".utf8).withUnsafeBytes { try framer.feed($0) }; _ = try framer.nextFrame() }
         var large = SourceKitLSPTransport.Framer()
-        #expect(throws: ToolExecutionFailure.self) { try large.append(Data("Content-Length: 9999999999\r\n\r\n".utf8)) }
+        #expect(throws: ToolExecutionFailure.self) { try Data("Content-Length: 9999999999\r\n\r\n".utf8).withUnsafeBytes { try large.feed($0) }; _ = try large.nextFrame() }
     }
 
     @Test("Text navigation never starts LSP and native navigation retains host execution approval")
@@ -102,5 +108,42 @@ struct RepositorySymbolTests {
         #expect(object["backend"] as? String == "sourcekit_lsp")
         #expect(object["symbol"] as? String == "Account")
         #expect((object["lines"] as? [Any])?.count == 3)
+        _ = try f.file("Account.swift", "struct UpdatedAccount {\n let balance = 43\n}\n")
+        let updated = try await tool.execute(argumentsJSON: #"{"action":"read_symbol","backend":"sourcekit_lsp","path":"Account.swift","symbol":"UpdatedAccount"}"#)
+        let second = try #require(try JSONSerialization.jsonObject(with: Data(updated.utf8)) as? [String: Any])
+        #expect(second["backend"] as? String == "sourcekit_lsp")
+        #expect(second["symbol"] as? String == "UpdatedAccount")
+    }
+}
+
+extension RepositorySymbolTests {
+    @Test("A real LSP mount reclaims stale work without following symlinks or removing leased directories",
+          .enabled(if: ProcessInfo.processInfo.environment["AGROOM_TEST_SOURCEKIT_LSP"] == "1"))
+    func leasedCacheCleanup() async throws {
+        let f = try CodingWorkflowTests.Fixture()
+        defer { try? FileManager.default.removeItem(at: f.base) }
+        let caches = try SafeDirectoryHandle(url: f.base.appendingPathComponent("caches"), create: true)
+        let root = try caches.kernelURL()
+        let stale = "lsp-" + UUID().uuidString, active = "lsp-" + UUID().uuidString, link = "lsp-" + UUID().uuidString
+        _ = try caches.child(stale, create: true)
+        let lease = try caches.child(active, create: true)
+        try #require(flock(lease.fd, LOCK_EX | LOCK_NB) == 0)
+        defer { flock(lease.fd, LOCK_UN) }
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(link), withDestinationURL: f.reader.root)
+        let text = "struct Sample { let n = 7 }\n"
+        let file = try f.file("Sample.swift", text)
+        let response = try await SourceKitLSPTransport.query(.init(root: f.reader.root, file: file, text: text,
+            method: "textDocument/documentSymbol", line: 0, character: 0, space: .personal, cacheRoot: root))
+        defer { SourceKitLSPTransport.invalidate(.personal) }
+        #expect(String(decoding: response, as: UTF8.self).contains("Sample"))
+        let names = try caches.names(limit: 100)
+        #expect(!names.contains(stale) && names.contains(active) && names.contains(link) && names.contains("clang-modules"))
+        let scratch = try #require(names.first { $0.hasPrefix("lsp-") && $0 != active && $0 != link })
+        SourceKitLSPTransport.invalidate(.personal)
+        let deadline = Date().addingTimeInterval(5)
+        while FileManager.default.fileExists(atPath: root.appendingPathComponent(scratch).path), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(scratch).path))
     }
 }

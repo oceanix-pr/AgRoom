@@ -7,14 +7,43 @@ import AVFoundation
 public actor NoteWhisperEngine {
     private var model: WhisperKit?
     private var busy = false
+    private var unloadWhenIdle = false
+    private var idleUnloadTask: Task<Void, Never>?
+    private var useGeneration: UInt64 = 0
+
+    private func scheduleIdleUnload() {
+        let generation = useGeneration
+        idleUnloadTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(90)) } catch { return }
+            await self?.releaseIfIdle(generation)
+        }
+    }
+    private func releaseIfIdle(_ generation: UInt64) {
+        guard !busy, useGeneration == generation else { return }
+        model = nil
+        idleUnloadTask = nil
+    }
+    deinit { idleUnloadTask?.cancel() }
+
+    func releaseForMemoryPressure() {
+        if busy { unloadWhenIdle = true } else { model = nil }
+    }
     private let folder: URL
     public init(folder: URL) { self.folder = folder }
     public func transcribe(url: URL, locale: String) async throws -> NoteTranscriptionChunk {
         guard !busy else { throw NoteStoreError.conflict }
-        busy = true; defer { busy = false }
+        idleUnloadTask?.cancel()
+        useGeneration &+= 1
+        busy = true
+        defer {
+            busy = false
+            if unloadWhenIdle { model = nil; unloadWhenIdle = false }
+            else if model != nil { scheduleIdleUnload() }
+        }
+        await NoteInferenceGate.shared.register(self)
         try Task.checkCancellation()
         let ticket = try await NoteInferenceGate.shared.acquire()
-        defer { Task { await NoteInferenceGate.shared.release(ticket) } }
+        defer { ticket.release() }
         if model == nil {
             model = try await WhisperKit(WhisperKitConfig(modelFolder: folder.path, tokenizerFolder: folder,
                 verbose: false, logLevel: .none, prewarm: true, load: true, download: false))
@@ -48,14 +77,6 @@ public actor NoteWhisperEngine {
 
 extension NoteMediaTranscriber {
     public static func whisper(folder: URL) -> NoteMediaTranscriber {
-        let engine = NoteWhisperEngine(folder: folder)
-        return NoteMediaTranscriber(duration: { url in try await AVURLAsset(url: url).load(.duration).seconds }, recognize: { url, start, length, locale in
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            defer { try? FileManager.default.removeItem(at: root) }
-            let target = root.appendingPathComponent("slice.m4a")
-            try await exportAudioSlice(source: url, target: target, start: start, length: length)
-            return try await engine.transcribe(url: target, locale: locale)
-        })
+        NoteMediaTranscriber(coordinator: .whisper(folder: folder))
     }
 }

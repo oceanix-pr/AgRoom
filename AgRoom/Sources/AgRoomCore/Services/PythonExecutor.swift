@@ -294,7 +294,7 @@ public final class PythonExecutor: @unchecked Sendable {
     }
 
     private static func createRun(in dir: URL) throws -> URL {
-        let parent = try AppDirectory(url: dir, create: true)
+        let parent = try SafeDirectoryHandle(url: dir, create: true)
         Self.cleanExpiredEmptyRuns(in: try parent.kernelURL())
         let runName = UUID().uuidString
         let run = try parent.child(runName, create: true)
@@ -362,12 +362,12 @@ public final class PythonExecutor: @unchecked Sendable {
         let dir = try workspaceDir()
         var returned = false
         defer { if !returned { try? FileManager.default.removeItem(at: dir) } }
-        let root = try AppDirectory(url: dir, create: false)
+        let root = try SafeDirectoryHandle(url: dir, create: false)
         try root.write(Data(source.utf8), name: "function.py")
         try root.write(payload, name: "input.json")
         let inputs = try root.child("inputs", create: true)
         for (key, bytes) in files {
-            guard NativeAppDefinition.validID(key) else { throw NativeAppError(.unsafePath) }
+            guard NativeAppDefinition.validID(key) else { throw SafeFileError.unsafePath }
             try inputs.write(bytes, name: key)
         }
         _ = try root.child("output", create: false).child("artifacts", create: true)
@@ -393,6 +393,8 @@ public final class PythonExecutor: @unchecked Sendable {
         'files': {key: dict(info, path=str(root / 'inputs' / key)) for key, info in payload['files'].items()},
         'outputDirectory': str(root / 'output' / 'artifacts')
     }
+    context['fileGroups'] = {key: [context['files'][name] for name in names]
+                            for key, names in (payload.get('fileGroups') or {}).items()}
     main = runpy.run_path(str(root / 'function.py'), run_name='__zhiapp__')['main']
     result = main(payload['inputs'], context)
     with (root / 'output' / 'result.json').open('x', encoding='utf-8') as handle:
@@ -560,9 +562,9 @@ public final class PythonExecutor: @unchecked Sendable {
             }
             canCleanTransfer = !download.indeterminate
             guard download.succeeded else { return download }
-            let lock = try AppDirectory(url: wheels, create: false).read("requirements.lock", limit: 128 * 1024)
+            let lock = try SafeDirectoryHandle(url: wheels, create: false).read("requirements.lock", limit: 128 * 1024)
             try Self.validateWheelManifest(lock)
-            try AppDirectory(url: dir, create: false).write(lock, name: "requirements.lock")
+            try SafeDirectoryHandle(url: dir, create: false).write(lock, name: "requirements.lock")
             pipArguments = ["install", "--no-index", "--no-deps", "--only-binary=:all:", "--require-hashes",
                             "--find-links", wheels.path, "-r", dir.appendingPathComponent("requirements.lock").path]
         }

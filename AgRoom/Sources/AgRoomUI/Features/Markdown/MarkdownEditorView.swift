@@ -76,7 +76,7 @@ enum MarkdownSnippets {
 
 /// Markdown 编辑器：左编辑（NSTextView）右预览（实时渲染），⌘S 原子保存
 public struct MarkdownEditorView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     private let space: AppSpace
     @State private var savedText = ""
     @State private var busy = false
@@ -90,8 +90,12 @@ public struct MarkdownEditorView: View {
     private let handle = MarkdownEditorHandle()
 
     public init(hub: Hub) {
-        self.hub = hub
-        self.space = hub.spaceStore.current
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current))
+    }
+
+    public init(spaceScope: SpaceScope) {
+        self.spaceScope = spaceScope
+        self.space = spaceScope.space
     }
 
     public var body: some View {

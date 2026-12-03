@@ -19,7 +19,7 @@ final class MailAttachmentQueue {
         var error: String?
         var terminal: Bool { state != .queued && state != .running }
     }
-    private let hub: Hub
+    private let spaceScope: SpaceScope
     private let space: AppSpace
     private(set) var entries: [Entry] = []
     private(set) var paused = false
@@ -35,8 +35,12 @@ final class MailAttachmentQueue {
     var activeCount: Int { entries.filter { !$0.terminal }.count + preparingCount }
     var hasFailures: Bool { error != nil || entries.contains { $0.state == .failed } }
 
-    init(hub: Hub, space: AppSpace) {
-        self.hub = hub; self.space = space; makeSyncService = { hub.makeMailSyncService(for: space) }
+    convenience init(hub: Hub, space: AppSpace) {
+        self.init(spaceScope: hub.scope(for: space), space: space)
+    }
+
+    init(spaceScope: SpaceScope, space: AppSpace) {
+        self.spaceScope = spaceScope; self.space = space; makeSyncService = { spaceScope.makeMailSyncService() }
     }
 
     func request(_ attachment: MailAttachment, source: MailMessage?) async -> URL? {
@@ -50,7 +54,7 @@ final class MailAttachmentQueue {
                 guard entries.count + preparingCount < 200 else { error = L.string("mail.downloads.full"); return nil }
                 preparingCount += 1
                 defer { preparingCount -= 1 }
-                guard let mail = hub.makeMailService(for: space) else { throw MailExportError.changed }
+                guard let mail = spaceScope.makeMailService() else { throw MailExportError.changed }
                 let review = try await mail.reviewExport(ids: [source.id])
                 guard let actual = review.source(source.id)?.message, actual.accountId == source.accountId,
                       actual.folderId == source.folderId, actual.uid == source.uid, actual.messageId == source.messageId else { throw MailExportError.changed }
@@ -112,7 +116,7 @@ final class MailAttachmentQueue {
               let url = entry.url, let expected = entry.sha256 else { return }
         let epoch = generation
         do {
-            guard let mail = hub.makeMailService(for: space) else { throw MailExportError.changed }
+            guard let mail = spaceScope.makeMailService() else { throw MailExportError.changed }
             try await mail.validateExport(entry.review, messageID: entry.source.id)
             let digest = try await Task.detached { Self.digest(try MailAttachmentFile.read(url)) }.value
             guard digest == expected else { throw MailExportError.changed }
@@ -130,7 +134,7 @@ final class MailAttachmentQueue {
                   let index = entries.firstIndex(where: { $0.state == .queued }) {
                 let entry = entries[index]; entries[index].state = .running
                 let download = Task { () throws -> URL in
-                    guard let sync = makeSyncService(), let mail = hub.makeMailService(for: space) else { throw MailExportError.changed }
+                    guard let sync = makeSyncService(), let mail = spaceScope.makeMailService() else { throw MailExportError.changed }
                     try await mail.validateExport(entry.review, messageID: entry.source.id)
                     return try await sync.downloadAttachment(messageId: entry.source.id, attachmentID: entry.attachment.id,
                         exportReview: entry.review, expectedAttachment: entry.attachment)

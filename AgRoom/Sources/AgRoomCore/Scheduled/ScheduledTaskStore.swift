@@ -6,9 +6,9 @@ import GRDB
 /// 定时任务定义：绑定单一空间 `DatabaseQueue`，不存在跨空间查询入口。
 /// `scheduleJSON` / `notificationJSON` 存快照；能力面只存版本号。
 public final class ScheduledTaskStore: @unchecked Sendable {
-    private let databaseQueue: DatabaseQueue
+    private let databaseQueue: any DatabaseWriter
 
-    public init(databaseQueue: DatabaseQueue) {
+    public init(databaseQueue: any DatabaseWriter) {
         self.databaseQueue = databaseQueue
     }
 

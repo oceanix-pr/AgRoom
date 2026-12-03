@@ -168,6 +168,10 @@ public struct SkillGenerator: Sendable {
         - "references": optional array of {"path": "references/<file>.md|.txt|.json|.csv", "content": "..."} — supporting documents that make the skill deeper: domain knowledge, templates, lookup tables, output format specs, checklists. The assistant reads them at runtime via the skill_file tool. If a skill benefits from ANY depth, put it here rather than in "content" so SKILL.md stays small (≤ ~1000 tokens): at least one reference is expected for most skills. Keep each reference focused (under 4000 chars).
         - "variables": optional array of placeholder names, e.g. ["department","meeting_date"] — use when the same skill serves different users/departments/etc. Write {{department}} style placeholders in "content" instead of hardcoding one-off values; list every placeholder name here. The agent fills them from conversation context at runtime.
 
+        - "input_schema": optional JSON Schema object for structured inputs. Scripts opting in MUST parse --agroom-parameters as one JSON object. Supported: type (object/array/string/integer/number/boolean/null), properties, required, additionalProperties (boolean), items, enum of scalars, minimum/maximum, minLength/maxLength, minItems/maxItems. Unsupported keywords are rejected. The root input type is object.
+        - "output_schemas": optional object mapping scratch/*.json paths to schemas with the same supported keywords. Use these for actual output types, ranges and nested required fields.
+        - "outputs": optional array of required scratch paths; "output_required_fields": optional array of legacy top-level JSON keys.
+
         Available built-in tools:
         \(Self.availableToolsBrief)
 
@@ -331,7 +335,7 @@ public struct SkillGenerator: Sendable {
         6. Reference depth: does the skill bury domain facts, templates, or lookup tables inside "content" (or omit them entirely)? Move bulky material into "references" files; add missing reference docs that would deepen the skill; ensure "content" points to them with relative paths.
         7. Size: the ENTIRE SKILL.md body ("content") must stay within ~1000 tokens (≈2500 chars). If it exceeds this, trim the body and push the details into "references".
         Then output the REVISED package as ONE JSON object with exactly these fields:
-        - "name", "alias", "description", "allowed_tools", "content", "scripts", "references" (same schema as the draft).
+        - "name", "alias", "description", "allowed_tools", "content", "scripts", "references", "variables", "outputs", "output_required_fields", "input_schema", "output_schemas", "workspace_folder" (same schema as the draft). Preserve input/output contracts and workspace constraints; do not drop them.
         Output ONLY the JSON object. No markdown fences, no commentary.
         """
         var userText = """
@@ -355,7 +359,7 @@ public struct SkillGenerator: Sendable {
         guard case .package(let revised) = result else {
             throw GeneratorError.invalidJSON
         }
-        return revised
+        return GeneratedSkillPackage(skill: revised.skill.preservingMetadata(from: package.skill), scripts: revised.scripts, references: revised.references)
     }
 
     /// 修复未通过语法校验的脚本：把编译错误回喂模型，返回修复后的完整脚本内容
@@ -400,35 +404,21 @@ public struct SkillGenerator: Sendable {
 
     /// 序列化技能包为 JSON（审查阶段回喂初稿用）
     static func encodePackage(_ package: GeneratedSkillPackage) -> String {
-        struct ScriptPayload: Codable {
-            let path: String
-            let content: String
+        var payload: [String: Any] = [
+            "name": package.skill.name, "alias": package.skill.alias,
+            "description": package.skill.description, "allowed_tools": package.skill.allowedTools,
+            "content": package.skill.content, "variables": package.skill.variables,
+            "outputs": package.skill.outputs, "output_required_fields": package.skill.outputRequiredFields,
+            "scripts": package.scripts.map { ["path": $0.path, "content": $0.content] },
+            "references": package.references.map { ["path": $0.path, "content": $0.content] }
+        ]
+        if let schema = package.skill.inputSchema { payload["input_schema"] = try? JSONSerialization.jsonObject(with: Data(schema.utf8)) }
+        if !package.skill.outputSchemas.isEmpty {
+            payload["output_schemas"] = package.skill.outputSchemas.mapValues { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) ?? NSNull() }
         }
-        struct Payload: Codable {
-            let name: String
-            let alias: String
-            let description: String
-            let allowed_tools: String
-            let content: String
-            let scripts: [ScriptPayload]
-            let references: [ScriptPayload]
-        }
-        let payload = Payload(
-            name: package.skill.name,
-            alias: package.skill.alias,
-            description: package.skill.description,
-            allowed_tools: package.skill.allowedTools,
-            content: package.skill.content,
-            scripts: package.scripts.map { ScriptPayload(path: $0.path, content: $0.content) },
-            references: package.references.map { ScriptPayload(path: $0.path, content: $0.content) }
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(payload),
-              let json = String(data: data, encoding: .utf8) else {
-            return "{}"
-        }
-        return json
+        if let workspace = package.skill.workspaceFolder { payload["workspace_folder"] = workspace }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return "{}" }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// 重写已有技能：以现有 SKILL.md 与文件清单为上下文，按改进说明重新生成技能包。
@@ -457,6 +447,10 @@ public struct SkillGenerator: Sendable {
         - "scripts": optional array of {"path": "scripts/<file>.py", "content": "..."} — the FULL set of scripts the skill should have after rewriting (existing scripts are replaced); stdlib only; each under 200 lines; put outputs under scratch/
         - "references": optional array of {"path": "references/<file>.md|.txt|.json|.csv", "content": "..."} — the FULL set of reference docs after rewriting. Preserve the supplied reference contents unless the instruction says otherwise; add depth where useful; keep each under 4000 chars. Use references generously so SKILL.md stays small (≤ ~1000 tokens).
         - "variables": optional array of placeholder names that appear in "content" as {{name}}; preserve existing ones; the agent fills them from conversation context at runtime.
+
+        - "input_schema": optional JSON Schema object for structured inputs. Scripts opting in MUST parse --agroom-parameters as one JSON object. Supported: type (object/array/string/integer/number/boolean/null), properties, required, additionalProperties (boolean), items, enum of scalars, minimum/maximum, minLength/maxLength, minItems/maxItems. Unsupported keywords are rejected. The root input type is object.
+        - "output_schemas": optional object mapping scratch/*.json paths to schemas with the same supported keywords. Use these for actual output types, ranges and nested required fields.
+        - "outputs": optional array of required scratch paths; "output_required_fields": optional array of legacy top-level JSON keys.
 
         Available built-in tools:
         \(Self.availableToolsBrief)
@@ -500,6 +494,7 @@ public struct SkillGenerator: Sendable {
         }
         var skill = package.skill
         skill.name = skillName
+        skill = skill.preservingMetadata(from: try SkillDocument.parse(currentSKILLMD))
         return GeneratedSkillPackage(skill: skill, scripts: package.scripts, references: package.references)
     }
 
@@ -612,21 +607,14 @@ public struct SkillGenerator: Sendable {
     /// 容错链：剥思考块/围栏 → 双重编码解包 → 多候选平衡花括号截取 →
     /// 修复常见 LLM JSON 瑕疵（裸换行/制表符、尾逗号）→ JSON5 回退 → 截断抢救
     private static func decodePayload(_ raw: String) throws -> [String: Any] {
-        var text = Self.stripReasoningBlocks(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("```") {
-            text = text
-                .replacingOccurrences(of: "```json", with: "")
-                .replacingOccurrences(of: "```JSON", with: "")
-                .replacingOccurrences(of: "```", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        var text = StructuredModelOutput.cleaned(raw)
         // 双重编码：整体是一个 JSON 字符串字面量（内容才是技能包 JSON）→ 解一层再走常规链
         if text.hasPrefix("\""), let data = text.data(using: .utf8),
            let inner = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? String {
             text = inner.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        let candidates = Self.extractTopLevelJSONCandidates(from: text)
+        let candidates = StructuredModelOutput.extractTopLevelJSONCandidates(from: text)
         // 依次尝试每个候选（思考正文里的示例对象先失败，最终技能包对象随后命中）
         for candidate in candidates {
             if let object = Self.parseCandidate(candidate) {
@@ -658,74 +646,6 @@ public struct SkillGenerator: Sendable {
             return object
         }
         return nil
-    }
-
-    /// 剥离推理模型混入 content 的思考块（think / thinking / reasoning 标签对）。
-    /// 未闭合的开标签（截断发生在思考中）→ 丢弃标签起点之后的全部内容。
-    /// 标签字面量用拼接构造，避免被工具链的思考标记语法吞掉
-    static func stripReasoningBlocks(_ text: String) -> String {
-        var result = text
-        let thinkOpen = "<" + "think" + ">"
-        let thinkClose = "</" + "think" + ">"
-        let tagPairs = [
-            (thinkOpen, thinkClose),
-            ("<" + "thinking" + ">", "</" + "thinking" + ">"),
-            ("<" + "reasoning" + ">", "</" + "reasoning" + ">")
-        ]
-        for (open, close) in tagPairs {
-            while let openRange = result.range(of: open) {
-                if let closeRange = result.range(of: close, range: openRange.upperBound..<result.endIndex) {
-                    result.removeSubrange(openRange.lowerBound..<closeRange.upperBound)
-                } else {
-                    result.removeSubrange(openRange.lowerBound..<result.endIndex)
-                    break
-                }
-            }
-        }
-        return result
-    }
-
-    /// 提取文本中所有顶层平衡 JSON 对象候选（按出现顺序）。
-    /// 字符串感知：字符串字面量内的花括号不参与配对；括号深度防御性钳制。
-    /// 未闭合的尾段（多为输出被截断）作为最后一个候选保留，供截断抢救
-    static func extractTopLevelJSONCandidates(from text: String) -> [String] {
-        var candidates: [String] = []
-        var depth = 0
-        var inString = false
-        var escaped = false
-        var start: String.Index?
-        var index = text.startIndex
-        while index < text.endIndex {
-            let ch = text[index]
-            if escaped {
-                escaped = false
-            } else if ch == "\\" && inString {
-                escaped = true
-            } else if ch == "\"" {
-                inString.toggle()
-            } else if !inString {
-                if ch == "{" {
-                    if depth == 0 { start = index }
-                    depth += 1
-                }
-                if ch == "}" {
-                    depth -= 1
-                    if depth <= 0 {
-                        if depth == 0, let objectStart = start {
-                            candidates.append(String(text[objectStart...index]))
-                        }
-                        start = nil
-                        depth = 0
-                    }
-                }
-            }
-            index = text.index(after: index)
-        }
-        // 未闭合尾段（输出被截断）：从首个未闭合 { 到文本末尾
-        if let objectStart = start, depth > 0 {
-            candidates.append(String(text[objectStart...]))
-        }
-        return candidates
     }
 
     /// 截断 JSON 抢救：闭合未闭合的字符串/括号后解析；仍失败则回退到
@@ -923,7 +843,7 @@ public struct SkillGenerator: Sendable {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         let usedVariables = declaredVariables.filter { content.contains("{{\($0)}}") }
-        let skill = Skill(
+        var skill = Skill(
             name: slug.isEmpty ? "generated-skill" : slug,
             alias: String((payload.alias ?? "").prefix(32)),
             description: String((payload.description ?? "").prefix(Skill.Constants.descriptionLimit)),
@@ -931,6 +851,8 @@ public struct SkillGenerator: Sendable {
             allowedTools: (payload.allowedTools ?? "").trimmingCharacters(in: .whitespaces),
             variables: usedVariables
         )
+        try SkillJSONContract.apply(object, to: &skill)
+        skill.workspaceFolder = object["workspace_folder"] as? String ?? object["workspaceFolder"] as? String
         let scripts = (payload.scripts ?? []).compactMap { script -> GeneratedSkillPackage.ScriptFile? in
             guard let path = script["path"] as? String,
                   let content = script["content"] as? String else { return nil }

@@ -121,7 +121,7 @@ private final class SelectionOverlayView: NSView {
 
 /// OCR 页：文件 / 剪贴板 / 屏幕区域框选三种来源，结果可复制、可存知识库
 public struct OCRView: View {
-    let hub: Hub
+    private let spaceScope: SpaceScope
     private let space: AppSpace
     @State private var ocrTask: Task<Void, Never>?
     @State private var saveTask: Task<Void, Never>?
@@ -137,8 +137,12 @@ public struct OCRView: View {
     @State private var showErrorAlert = false
 
     public init(hub: Hub) {
-        self.hub = hub
-        self.space = hub.spaceStore.current
+        self.init(scope: hub.scope(for: hub.spaceStore.current))
+    }
+
+    public init(scope spaceScope: SpaceScope) {
+        self.spaceScope = spaceScope
+        self.space = spaceScope.space
     }
 
     public var body: some View {
@@ -316,7 +320,7 @@ public struct OCRView: View {
 
     private func saveToKnowledge() {
         // AI 结构化（可关）：整理为标题+要点；失败/关闭时回退原始文本
-        guard !isStructuring, let service = hub.makeKnowledgeService(for: space) else {
+        guard !isStructuring, let service = spaceScope.makeKnowledgeService() else {
             errorMessage = L.string("error.database"); showErrorAlert = true; return
         }
         let input = resultText
@@ -326,7 +330,7 @@ public struct OCRView: View {
             defer { isStructuring = false }
             var title = "OCR " + AppDate.string(from: Date())
             var content = input
-            if structure, let provider = try? await hub.makeActiveProvider(for: space, source: "ocr") {
+            if structure, let provider = try? await spaceScope.makeActiveProvider(source: "ocr") {
                 if let structured = try? await Self.structureOCR(text: input, provider: provider) {
                     title = structured.title
                     content = structured.content

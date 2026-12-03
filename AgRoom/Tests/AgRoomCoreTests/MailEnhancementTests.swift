@@ -214,7 +214,7 @@ struct MailEnhancementTests {
         await #expect(throws: MailComposePresetError.changed) { try await mail.saveComposePresets(.init(), replacing: .init()) }
         let hub = Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue))
         let draft = MailDraft(accountId: account.id, quotedText: "> Original quote")
-        let model = MailComposeViewModel(draft: draft, space: .work, hub: hub, fromDescription: account.emailAddress, isAIPanelVisible: false)
+        let model = MailComposeViewModel(draft: draft, spaceScope: hub.scope(for: .work), fromDescription: account.emailAddress, isAIPanelVisible: false)
         await model.loadComposePresets(applyDefault: true)
         #expect(model.bodyText == "\n\n-- \nUser signature" && model.quotedText == draft.quotedText)
         await model.loadComposePresets(applyDefault: true)
@@ -229,7 +229,7 @@ struct MailEnhancementTests {
         #expect(model.bodyText == "Manual edit" && model.presetStatus != nil && !model.canUndoPreset)
         var saved = draft; saved.id = UUID()
         try await mail.saveEditableDraft(saved)
-        let reopened = MailComposeViewModel(draft: saved, space: .work, hub: hub, fromDescription: account.emailAddress, isAIPanelVisible: false)
+        let reopened = MailComposeViewModel(draft: saved, spaceScope: hub.scope(for: .work), fromDescription: account.emailAddress, isAIPanelVisible: false)
         await reopened.loadComposePresets(applyDefault: true); #expect(reopened.bodyText.isEmpty)
         model.onWindowClosed(); reopened.onWindowClosed()
         let otherQueue = try DatabaseQueue(); try DatabaseBootstrap.prepareSpace(otherQueue)

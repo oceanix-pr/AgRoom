@@ -55,7 +55,7 @@ private struct UsageLoadKey: Hashable {
 
 /// Space-bound usage dashboard. All sections share the selected request-start date range.
 public struct UsageView: View {
-    let hub: Hub
+    private let spaceScope: SpaceScope
     private let space: AppSpace
     @State private var period: UsagePeriod = .all
     @State private var customStart = Calendar.current.startOfDay(for: Date())
@@ -76,8 +76,12 @@ public struct UsageView: View {
     @State private var providersLoadID = UUID()
 
     public init(hub: Hub) {
-        self.hub = hub
-        self.space = hub.spaceStore.current
+        self.init(scope: hub.scope(for: hub.spaceStore.current))
+    }
+
+    public init(scope spaceScope: SpaceScope) {
+        self.spaceScope = spaceScope
+        self.space = spaceScope.space
     }
 
     private var query: UsageQuery {
@@ -127,8 +131,8 @@ public struct UsageView: View {
                         VStack(alignment: .leading, spacing: MeetSpacing.xl) {
                             rangeControls
                             if section == .overview || section == .models {
-                                ProductCostView(service: hub.makeProductPreferencesService(for: space), models: usageStats.modelGroups, providers: providers,
-                                    usageService: hub.makeUsageService(for: space), interval: query.interval, revision: refreshID)
+                                ProductCostView(service: spaceScope.makeProductPreferencesService(), models: usageStats.modelGroups, providers: providers,
+                                    usageService: spaceScope.makeUsageService(), interval: query.interval, revision: refreshID)
                             }
                             if let error {
                                 HStack(spacing: MeetSpacing.sm) {
@@ -198,15 +202,15 @@ public struct UsageView: View {
         let id = UUID()
         loadID = id; loading = true; loadingMoreID = nil; error = nil
         defer { if loadID == id { loading = false } }
-        guard let service = hub.makeUsageService(for: space) else { error = L.string("error.database"); return }
+        guard let service = spaceScope.makeUsageService() else { error = L.string("error.database"); return }
         do {
             let stats = try await service.getStats(in: query.interval)
             let page = try await service.getRecords(in: query.interval, filter: query.filter)
-            guard !Task.isCancelled, loadID == id, self.query == query, hub.spaceStore.current == space else { return }
+            guard !Task.isCancelled, loadID == id, self.query == query, spaceScope.isCurrent else { return }
             usageStats = stats; records = page; hasMore = page.count == 50
             loadedQuery = query; updatedAt = Date(); error = nil
         } catch {
-            guard !Task.isCancelled, loadID == id, self.query == query, hub.spaceStore.current == space else { return }
+            guard !Task.isCancelled, loadID == id, self.query == query, spaceScope.isCurrent else { return }
             self.error = L.string("settings.usage.error")
         }
     }
@@ -214,18 +218,18 @@ public struct UsageView: View {
     private func loadMore() async {
         let query = query, generation = loadID
         guard !loading, loadingMoreID == nil, loadedQuery == query, hasMore,
-              let cursor = records.last, let service = hub.makeUsageService(for: space) else { return }
+              let cursor = records.last, let service = spaceScope.makeUsageService() else { return }
         let id = UUID(); loadingMoreID = id
         defer { if loadingMoreID == id { loadingMoreID = nil } }
         do {
             let page = try await service.getRecords(in: query.interval, filter: query.filter, before: cursor)
             guard !Task.isCancelled, generation == loadID, loadedQuery == query, self.query == query,
-                  hub.spaceStore.current == space else { return }
+                  spaceScope.isCurrent else { return }
             let existing = Set(records.map(\.id))
             records += page.filter { !existing.contains($0.id) }
             hasMore = page.count == 50; error = nil
         } catch {
-            guard !Task.isCancelled, generation == loadID, self.query == query, hub.spaceStore.current == space else { return }
+            guard !Task.isCancelled, generation == loadID, self.query == query, spaceScope.isCurrent else { return }
             self.error = L.string("settings.usage.error")
         }
     }
@@ -233,11 +237,11 @@ public struct UsageView: View {
     private func loadProviders() async {
         let ticket = UUID(); providersLoadID = ticket
         do {
-            let values = try await hub.providerService?.getAll() ?? []
-            guard !Task.isCancelled, providersLoadID == ticket, hub.spaceStore.current == space else { return }
+            let values = try await spaceScope.providerService?.getAll() ?? []
+            guard !Task.isCancelled, providersLoadID == ticket, spaceScope.isCurrent else { return }
             providers = values
         } catch {
-            guard !Task.isCancelled, providersLoadID == ticket, hub.spaceStore.current == space else { return }
+            guard !Task.isCancelled, providersLoadID == ticket, spaceScope.isCurrent else { return }
             self.error = L.string("error.database")
         }
     }

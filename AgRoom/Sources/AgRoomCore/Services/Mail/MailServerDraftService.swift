@@ -60,7 +60,7 @@ public struct MailServerDraftRecord: Codable, Sendable, Equatable {
 }
 public struct MailServerDraftSaveReview: Sendable, Identifiable {
     public let id = UUID()
-    fileprivate let queue: DatabaseQueue
+    fileprivate let queue: any DatabaseWriter
     public let record: MailServerDraftRecord
     public let version: MailServerDraftVersion
     fileprivate let raw: Data
@@ -70,7 +70,7 @@ public struct MailServerDraftSaveReview: Sendable, Identifiable {
 }
 public struct MailServerDraftReadReview: Sendable, Identifiable {
     public let id = UUID()
-    fileprivate let queue: DatabaseQueue
+    fileprivate let queue: any DatabaseWriter
     public let record: MailServerDraftRecord
     public let version: MailServerDraftVersion
     public var draft: MailDraft { version.draft }

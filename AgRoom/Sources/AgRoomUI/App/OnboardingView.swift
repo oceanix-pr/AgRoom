@@ -5,22 +5,22 @@ import AgRoomCore
 /// A resumable first task: choose an outcome, verify the configured model, select sources,
 /// then run through the same chat, approval and artifact flow as every subsequent task.
 struct OnboardingView: View {
-    let hub: Hub
+    let scope: SpaceScope
     let onFinish: (FirstTaskRequest?) -> Void
     var onConfigureMail: (() -> Void)?
     @State private var setup: FirstTaskSetupModel
     @State private var showingProvider = false
     @State private var sourcePanel: NSOpenPanel?
 
-    init(hub: Hub, onFinish: @escaping (FirstTaskRequest?) -> Void, onConfigureMail: (() -> Void)? = nil) {
-        self.hub = hub
+    init(scope: SpaceScope, onFinish: @escaping (FirstTaskRequest?) -> Void, onConfigureMail: (() -> Void)? = nil) {
+        self.scope = scope
         self.onFinish = onFinish
         self.onConfigureMail = onConfigureMail
-        self._setup = State(initialValue: FirstTaskSetupModel(hub: hub, space: hub.spaceStore.current))
+        self._setup = State(initialValue: FirstTaskSetupModel(scope: scope))
     }
 
-    init(hub: Hub, setup: FirstTaskSetupModel, onFinish: @escaping (FirstTaskRequest?) -> Void) {
-        self.hub = hub
+    init(scope: SpaceScope, setup: FirstTaskSetupModel, onFinish: @escaping (FirstTaskRequest?) -> Void) {
+        self.scope = scope
         self.onFinish = onFinish
         self._setup = State(initialValue: setup)
     }
@@ -117,7 +117,7 @@ struct OnboardingView: View {
             setup.configurationChanged()
         }
         .sheet(isPresented: $showingProvider) {
-            ProviderFormSheet(hub: hub, provider: nil) {
+            ProviderFormSheet(spaceScope: scope, provider: nil) {
                 showingProvider = false
                 setup.configurationChanged()
             }

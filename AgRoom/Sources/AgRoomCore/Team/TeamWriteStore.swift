@@ -93,9 +93,9 @@ public struct TeamApprovalAuditRecord: Codable, Sendable, Identifiable, Equatabl
 /// 团队写快照存储：绑定单一空间库，供回滚和变更审阅使用。
 /// 大内容直接存 SQLite 文本；P2b 只做单文件回滚，不做自动备份链。
 public final class TeamWriteStore: @unchecked Sendable {
-    private let databaseQueue: DatabaseQueue
+    private let databaseQueue: any DatabaseWriter
 
-    public init(databaseQueue: DatabaseQueue) {
+    public init(databaseQueue: any DatabaseWriter) {
         self.databaseQueue = databaseQueue
     }
 

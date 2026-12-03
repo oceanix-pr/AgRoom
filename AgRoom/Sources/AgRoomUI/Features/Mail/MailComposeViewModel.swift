@@ -28,7 +28,7 @@ enum MailAIPanelMode: String, CaseIterable {
 /// 从 `MailComposeView` 提取出来的理由：独立窗口会经历缩放、全屏、面板折叠与语言重建，
 /// 这些都不应重新初始化草稿；同时 AI 生成、自动保存与发送需要同一份可撤销的编辑状态。
 ///
-/// 空间绑定：`space` 在 init 时固定，之后不再读 `hub.spaceStore.current`，因此主窗口
+/// 空间绑定：`space` 在 init 时固定，之后不再读 `spaceScope.selectedSpace`，因此主窗口
 /// 切换空间 / 账号 / 选中邮件都不会改变本窗口的发件人与上下文。
 @MainActor
 @Observable
@@ -85,7 +85,7 @@ final class MailComposeViewModel {
     /// 被回复 / 被转发的原邮件本地 ID（AI 与引用都按它读取）。
     private(set) var sourceMessageId: UUID?
 
-    private let hub: Hub
+    private let spaceScope: SpaceScope
     /// 草稿的固定骨架（id / 账号 / 来源 / 回复头 / 投递凭证），编辑字段另行持有。
     private var base: MailDraft
 
@@ -108,6 +108,8 @@ final class MailComposeViewModel {
     func setStyledBody(_ text: String, styles: [MailStyleSpan]) {
         writtenText = text
         bodyStyles = styles
+        let used = Set(styles.compactMap(\.inlineImageID))
+        attachments.removeAll { $0.contentID.map { !used.contains($0) } ?? false }
     }
     /// 原文引用块。
     private(set) var quotedText: String
@@ -146,9 +148,9 @@ final class MailComposeViewModel {
     private var presetGeneration = UUID()
     private var windowClosed = false
     private var attemptedDefaultSignature = false
-    private var managedSignature: String?
-    private var presetUndo: (before: String, styles: [MailStyleSpan], signature: String?, after: String, afterStyles: [MailStyleSpan])?
-    var canUndoPreset: Bool { presetUndo?.after == bodyText && presetUndo?.afterStyles == bodyStyles && !isBusy && !isSendLocked && !isGeneratingAI }
+    private var managedSignature: MailDraftSignature?
+    private var presetUndo: (before: String, styles: [MailStyleSpan], signature: MailDraftSignature?, attachments: [MailDraftAttachment], after: String, afterStyles: [MailStyleSpan], afterAttachments: [MailDraftAttachment])?
+    var canUndoPreset: Bool { presetUndo?.after == bodyText && presetUndo?.afterStyles == bodyStyles && presetUndo?.afterAttachments == attachments && !isBusy && !isSendLocked && !isGeneratingAI }
 
     private(set) var serverDraftRecord: MailServerDraftRecord?
     private(set) var serverDraftError: String?
@@ -200,6 +202,7 @@ final class MailComposeViewModel {
     /// 应用 AI 结果前的一版正文，用于一次撤销。
     private(set) var undoBodySnapshot: String?
     private var undoBodyStyles: [MailStyleSpan] = []
+    private var undoBodyAttachments: [MailDraftAttachment] = []
 
     // MARK: - Callbacks
 
@@ -216,10 +219,11 @@ final class MailComposeViewModel {
 
     // MARK: - Init
 
-    init(draft: MailDraft, space: AppSpace, hub: Hub, fromDescription: String, isAIPanelVisible: Bool) {
+    init(draft: MailDraft, spaceScope: SpaceScope, fromDescription: String, isAIPanelVisible: Bool) {
+        let space = spaceScope.space
         self.draftID = draft.id
         self.space = space
-        self.hub = hub
+        self.spaceScope = spaceScope
         self.base = draft
         self.composeKind = draft.composeKind
         self.sourceMessageId = draft.sourceMessageId
@@ -230,10 +234,11 @@ final class MailComposeViewModel {
         self.subject = draft.subject
         self.writtenText = draft.bodyText
         self.bodyStyles = draft.bodyStyles
+        self.managedSignature = draft.signature
         self.quotedText = draft.quotedText
         self.showCarbonCopy = !draft.cc.isEmpty || !draft.bcc.isEmpty
         self.attachments = draft.attachments; self.forwardAttachmentsState = draft.forwardAttachmentsState
-        self.makeAttachmentSyncService = { hub.makeMailSyncService(for: space) }
+        self.makeAttachmentSyncService = { spaceScope.makeMailSyncService() }
         self.isAIPanelVisible = isAIPanelVisible
         self.sendLock = Self.initialSendLock(for: draft)
         self.hasSavedSnapshot = draft.deliveryState != .none || draft.deliveredAt != nil
@@ -259,9 +264,10 @@ final class MailComposeViewModel {
     /// 内容指纹：包含引用部分，任一部分变化都触发自动保存。
     var fingerprint: String {
         let fields = [toText, ccText, bccText, subject, bodyText, quotedText, String(showCarbonCopy)]
-        let files = attachments.map { $0.id.uuidString + $0.sha256 + $0.filename + $0.mimeType }.joined(separator: ",")
-        let styles = bodyStyles.map { "\($0.range.location):\($0.range.length):\($0.style.rawValue)" }.joined(separator: ",")
-        return (fields + [forwardAttachmentsState.rawValue, files, styles]).joined(separator: "\u{1F}")
+        let files = attachments.map { $0.id.uuidString + $0.sha256 + $0.filename + $0.mimeType + ($0.contentID ?? "") }.joined(separator: ",")
+        let styles = (try? JSONEncoder().encode(bodyStyles).base64EncodedString()) ?? ""
+        let signature = (try? JSONEncoder().encode(managedSignature).base64EncodedString()) ?? ""
+        return (fields + [forwardAttachmentsState.rawValue, files, styles, signature]).joined(separator: "\u{1F}")
     }
 
     var attachmentsBlockSending: Bool { isLoadingAttachments || (composeKind == .forward && forwardAttachmentsState == .pending) }
@@ -293,6 +299,13 @@ final class MailComposeViewModel {
     }
 
     var isGeneratingAI: Bool { aiState == .generating || aiState == .preparing }
+
+    var authoredBodyForAI: String {
+        let suffixLength = managedSignature.flatMap { bodyText.hasSuffix($0.text) ? $0.text.utf16.count : nil } ?? 0
+        let rich = MailRichText(text: bodyText, styles: bodyStyles)
+        guard let content = try? rich.selection(NSRange(location: 0, length: bodyText.utf16.count - suffixLength)) else { return "" }
+        return content.plainText(attachments: attachments, includeLinkTargets: true)
+    }
 
     var sendButtonHelp: String {
         if isSendLocked { return L.string("mail.compose.locked.help") }
@@ -331,7 +344,7 @@ final class MailComposeViewModel {
     }
 
     func makePresetManager(importFromAccount: Bool = false) -> MailComposePresetManager {
-        .init(hub: hub, space: space, importAccountID: importFromAccount ? base.accountId : nil)
+        .init(spaceScope: spaceScope, space: space, importAccountID: importFromAccount ? base.accountId : nil)
     }
 
     func loadComposePresets(applyDefault: Bool = false) async {
@@ -341,7 +354,7 @@ final class MailComposeViewModel {
         let shouldApply = applyDefault && !attemptedDefaultSignature
         if applyDefault { attemptedDefaultSignature = true }
         do {
-            guard let service = hub.makeMailService(for: space) else { throw MailComposePresetError.changed }
+            guard let service = spaceScope.makeMailService() else { throw MailComposePresetError.changed }
             let values = try await service.composePresets()
             let saved = shouldApply ? try await service.draft(id: draftID) : nil
             guard presetGeneration == token, !windowClosed, !Task.isCancelled else { return }
@@ -349,9 +362,8 @@ final class MailComposeViewModel {
             guard shouldApply, saved == nil, base.bodyText.isEmpty, initialBody.isEmpty, bodyText.isEmpty,
                   !isBusy, !isSendLocked, !isGeneratingAI,
                   let signature = values.defaultSignature(accountID: base.accountId) else { return }
-            let suffix = "\n\n-- \n" + signature.body
-            bodyText = suffix; managedSignature = suffix
-            presetUndo = ("", [], nil, suffix, [])
+            previewPreset(signature)
+            if let preview = presetPreview { applyPreset(preview, replacing: false) }
         } catch {
             if presetGeneration == token, !windowClosed, !Task.isCancelled { presetStatus = MailErrorText.message(for: error) }
         }
@@ -362,7 +374,7 @@ final class MailComposeViewModel {
               composePresets.items.contains(preset) else { return }
         presetStatus = nil
         presetPreview = .init(preset: preset, originalBody: bodyText, originalStyles: bodyStyles,
-                              canReplaceSignature: managedSignature.map { bodyText.hasSuffix($0) } ?? false)
+                              canReplaceSignature: managedSignature.map { bodyText.hasSuffix($0.text) } ?? false)
     }
 
     func applyPreset(_ preview: PresetPreview, replacing: Bool) {
@@ -372,33 +384,59 @@ final class MailComposeViewModel {
         }
         let old = bodyText
         let oldSignature = managedSignature
-        let suffix = managedSignature.flatMap { bodyText.hasSuffix($0) ? $0 : nil }
+        let oldAttachments = attachments
+        let suffix = managedSignature.flatMap { bodyText.hasSuffix($0.text) ? $0.text : nil }
+        do {
+        let (fragment, files) = freshPreset(preview.preset)
+        var nextText = MailRichText(text: bodyText, styles: bodyStyles)
         switch preview.preset.kind {
         case .signature:
-            let next = "\n\n-- \n" + preview.preset.body
+            let prefix = "\n\n-- \n"
+            let next = MailRichText(text: prefix + fragment.text, styles: fragment.styles.map { $0.relocated(to: NSRange(location: $0.range.location + prefix.utf16.count, length: $0.range.length)) })
             if replacing {
                 guard preview.canReplaceSignature, let suffix else { presetStatus = L.string("mail.presets.bodyChanged"); presetPreview = nil; return }
-                bodyText = String(bodyText.dropLast(suffix.count)) + next
-            } else if !bodyText.hasSuffix(next) { bodyText += next }
-            managedSignature = next
+                nextText = try nextText.replacing(NSRange(location: bodyText.utf16.count - suffix.utf16.count, length: suffix.utf16.count), with: next)
+            } else {
+                if managedSignature?.presetID == preview.preset.id, suffix != nil { presetPreview = nil; return }
+                nextText = try nextText.replacing(NSRange(location: bodyText.utf16.count, length: 0), with: next)
+            }
+            managedSignature = .init(presetID: preview.preset.id, text: next.text, inlineImageIDs: files.compactMap(\.contentID))
         case .reply:
-            let content = suffix.map { String(bodyText.dropLast($0.count)) } ?? bodyText
-            bodyText = (replacing ? preview.preset.body : content + (content.isEmpty ? "" : "\n\n") + preview.preset.body) + (suffix ?? "")
+            let contentLength = bodyText.utf16.count - (suffix?.utf16.count ?? 0)
+            let prefix = replacing || contentLength == 0 ? "" : "\n\n"
+            let insert = MailRichText(text: prefix + fragment.text, styles: fragment.styles.map { $0.relocated(to: NSRange(location: $0.range.location + prefix.utf16.count, length: $0.range.length)) })
+            nextText = try nextText.replacing(NSRange(location: replacing ? 0 : contentLength, length: replacing ? contentLength : 0), with: insert)
         }
-        if bodyText != old { presetUndo = (old, preview.originalStyles, oldSignature, bodyText, bodyStyles) }
+        let imageIDs = Set(nextText.styles.compactMap(\.inlineImageID))
+        let nextAttachments = (attachments + files).filter { $0.contentID.map(imageIDs.contains) ?? true }
+        try MailDraftAttachment.validate(nextAttachments)
+        attachments = nextAttachments
+        setStyledBody(nextText.text, styles: nextText.styles)
+        if bodyText != old || bodyStyles != preview.originalStyles {
+            presetUndo = (old, preview.originalStyles, oldSignature, oldAttachments, bodyText, bodyStyles, attachments)
+        }
+        } catch { managedSignature = oldSignature; presetStatus = MailErrorText.message(for: error) }
         presetPreview = nil
+    }
+
+    private func freshPreset(_ preset: MailComposePreset) -> (MailRichText, [MailDraftAttachment]) {
+        let mapping = Dictionary(uniqueKeysWithValues: preset.attachments.compactMap(\.contentID).map { ($0, UUID().uuidString.lowercased() + "@agroom.local") })
+        let files = preset.attachments.map { MailDraftAttachment(filename: $0.filename, mimeType: $0.mimeType, data: $0.data, contentID: $0.contentID.flatMap { mapping[$0] }) }
+        let spans = preset.bodyStyles.map { MailStyleSpan(range: $0.range, style: $0.style, link: $0.link, inlineImageID: $0.inlineImageID.flatMap { mapping[$0] }) }
+        return (.init(text: preset.body, styles: spans), files)
     }
 
     func undoPreset() {
         guard canUndoPreset, let undo = presetUndo else { return }
         setStyledBody(undo.before, styles: undo.styles)
+        attachments = undo.attachments
         managedSignature = undo.signature; presetUndo = nil
     }
 
     private func loadServerDraftRecord() async {
         let token = serverGeneration
         do {
-            let record = try await hub.makeMailService(for: space)?.serverDraftRecord(id: draftID)
+            let record = try await spaceScope.makeMailService()?.serverDraftRecord(id: draftID)
             guard token == serverGeneration, !windowClosed, !Task.isCancelled else { return }
             serverDraftRecord = record
             if var saved = record?.current?.draft {
@@ -415,7 +453,7 @@ final class MailComposeViewModel {
         guard canStartServerAction, invalidRecipients.isEmpty else { return }
         let snapshot = composedDraft(), identity = fingerprint
         runServerAction {
-            guard let mail = self.hub.makeMailService(for: self.space), let sync = self.hub.makeMailSyncService(for: self.space) else { throw MailServerDraftError.changed }
+            guard let mail = self.spaceScope.makeMailService(), let sync = self.spaceScope.makeMailSyncService() else { throw MailServerDraftError.changed }
             try await mail.saveEditableDraft(snapshot)
             let review = try await sync.serverDrafts().reviewSave(snapshot)
             guard !self.windowClosed, self.fingerprint == identity else { throw MailServerDraftError.changed }
@@ -433,7 +471,7 @@ final class MailComposeViewModel {
         serverSaveReview = nil
         let identity = serverReviewFingerprint
         runServerAction {
-            guard let sync = self.hub.makeMailSyncService(for: self.space) else { throw MailServerDraftError.changed }
+            guard let sync = self.spaceScope.makeMailSyncService() else { throw MailServerDraftError.changed }
             let result = try await sync.serverDrafts().save(review)
             guard !self.windowClosed else { return }
             self.serverDraftRecord = result; self.serverSavedFingerprint = identity
@@ -443,7 +481,7 @@ final class MailComposeViewModel {
         guard canStartServerAction else { return }
         let snapshot = composedDraft(), identity = fingerprint
         runServerAction {
-            guard let mail = self.hub.makeMailService(for: self.space), let sync = self.hub.makeMailSyncService(for: self.space) else { throw MailServerDraftError.changed }
+            guard let mail = self.spaceScope.makeMailService(), let sync = self.spaceScope.makeMailSyncService() else { throw MailServerDraftError.changed }
             try await mail.saveEditableDraft(snapshot)
             let review = try await sync.serverDrafts().reviewRead(draftID: self.draftID)
             guard !self.windowClosed, self.fingerprint == identity else { throw MailServerDraftError.changed }
@@ -456,7 +494,7 @@ final class MailComposeViewModel {
               let local = serverLocalSnapshot else { serverReadReview = nil; serverDraftError = L.string("mail.serverDraft.error.changed"); return }
         serverReadReview = nil
         runServerAction {
-            guard let sync = self.hub.makeMailSyncService(for: self.space) else { throw MailServerDraftError.changed }
+            guard let sync = self.spaceScope.makeMailSyncService() else { throw MailServerDraftError.changed }
             let draft = try await sync.serverDrafts().adopt(review, replacing: local)
             guard !self.windowClosed else { return }
             self.cancelAttachmentLoading(); self.stopAI()
@@ -473,7 +511,7 @@ final class MailComposeViewModel {
     func reconcileServerDraft() {
         guard canRunServerMaintenance else { return }
         runServerAction {
-            guard let sync = self.hub.makeMailSyncService(for: self.space) else { throw MailServerDraftError.changed }
+            guard let sync = self.spaceScope.makeMailSyncService() else { throw MailServerDraftError.changed }
             let result = try await sync.serverDrafts().reconcile(draftID: self.draftID)
             if !self.windowClosed { self.serverDraftRecord = result }
         }
@@ -482,7 +520,7 @@ final class MailComposeViewModel {
         guard canRunServerMaintenance, serverConfirmation?.id == confirmation.id else { return }
         serverConfirmation = nil
         runServerAction {
-            guard let sync = self.hub.makeMailSyncService(for: self.space) else { throw MailServerDraftError.changed }
+            guard let sync = self.spaceScope.makeMailSyncService() else { throw MailServerDraftError.changed }
             let service = sync.serverDrafts()
             let result: MailServerDraftRecord
             switch confirmation {
@@ -511,7 +549,13 @@ final class MailComposeViewModel {
         }
     }
 
-    func addAttachmentFiles(_ urls: [URL]) {
+    func addInlineImages(_ images: [MailDraftAttachment]) throws {
+        guard !isBusy, !isSendLocked, !windowClosed, images.allSatisfy({ $0.contentID != nil && $0.mimeType.lowercased().hasPrefix("image/") }) else { throw MailAttachmentError.sourceNotReady }
+        try MailDraftAttachment.validate(attachments + images)
+        attachments += images
+    }
+
+    func addAttachmentFiles(_ urls: [URL], inline: Bool = false, onLoaded: @escaping @MainActor ([MailDraftAttachment]) -> Void = { _ in }) {
         guard !isBusy, !isSendLocked, !isLoadingAttachments, !urls.isEmpty else { return }
         let ticket = UUID(); attachmentGeneration = ticket
         isLoadingAttachments = true; attachmentError = nil; attachmentProgress = 0
@@ -526,14 +570,18 @@ final class MailComposeViewModel {
                     for (url, type) in selected {
                         try Task.checkCancellation()
                         let data = try MailAttachmentFile.read(url)
-                        result.append(.init(filename: MailExportDestination.safeName(url.lastPathComponent), mimeType: type, data: data))
+                        if inline, !type.lowercased().hasPrefix("image/") { throw MailAttachmentError.invalidMetadata }
+                        result.append(.init(filename: MailExportDestination.safeName(url.lastPathComponent), mimeType: type, data: data,
+                                            contentID: inline ? UUID().uuidString.lowercased() + "@agroom.local" : nil))
                         try MailDraftAttachment.validate(existing + result)
                     }
                     return result
                 }
                 let loaded = try await withTaskCancellationHandler { try await read.value } onCancel: { read.cancel() }
                 guard ticket == attachmentGeneration, !Task.isCancelled, !isSendLocked else { return }
+                try MailDraftAttachment.validate(attachments + loaded)
                 attachments += loaded
+                if inline { onLoaded(loaded) }
             } catch { if ticket == attachmentGeneration, !Task.isCancelled {
                 attachmentError = error is NativeAppError ? L.string("mail.compose.attachments.error.read") : MailErrorText.message(for: error)
             } }
@@ -548,7 +596,7 @@ final class MailComposeViewModel {
         isLoadingAttachments = true; attachmentError = nil; attachmentProgress = 0
         attachmentTask = Task {
             do {
-                guard let mail = hub.makeMailService(for: space), let sync = makeAttachmentSyncService(),
+                guard let mail = spaceScope.makeMailService(), let sync = makeAttachmentSyncService(),
                       let source = try await mail.message(id: sourceMessageId) else { throw MailSyncError.messageNotFound }
                 if source.bodyState != .ready { _ = try await sync.loadBody(messageId: sourceMessageId) }
                 let metadata = try await mail.attachments(messageId: sourceMessageId)
@@ -585,6 +633,14 @@ final class MailComposeViewModel {
 
     func removeAttachment(_ id: UUID) {
         guard !isBusy, !isSendLocked, !isLoadingAttachments else { return }
+        if let image = attachments.first(where: { $0.id == id })?.contentID {
+            var rich = MailRichText(text: bodyText, styles: bodyStyles)
+            for span in bodyStyles.reversed() where span.inlineImageID == image {
+                guard let updated = try? rich.replacing(span.range, with: .init(text: "")) else { return }
+                rich = updated
+            }
+            setStyledBody(rich.text, styles: rich.styles)
+        }
         attachments.removeAll { $0.id == id }
     }
 
@@ -599,8 +655,8 @@ final class MailComposeViewModel {
         guard let sourceMessageId, composeKind.hasSource else { return }
         if !force, sourceStatus == .ready, sourceContext != nil { return }
         sourceStatus = .loading
-        let mail = hub.makeMailService(for: space)
-        let sync = hub.makeMailSyncService(for: space)
+        let mail = spaceScope.makeMailService()
+        let sync = spaceScope.makeMailSyncService()
         guard let mail else {
             sourceStatus = .failed(L.string("mail.error.serviceUnavailable"))
             return
@@ -612,10 +668,12 @@ final class MailComposeViewModel {
                 includeThread: includeThread
             )
             guard !Task.isCancelled else { return }
-            sourceContext = context
             if quotedText.isEmpty, !context.body.isEmpty {
-                quotedText = Self.quoted(context.body)
+                let original = try await service.quoteText(messageId: sourceMessageId)
+                guard !Task.isCancelled else { return }
+                quotedText = Self.quoted(original)
             }
+            sourceContext = context
             sourceStatus = .ready
         } catch is CancellationError {
             sourceStatus = .none
@@ -636,7 +694,7 @@ final class MailComposeViewModel {
         guard !isSendLocked, !isBusy else { return }
         let requirement = aiRequirement.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !requirement.isEmpty else { return }
-        if activeAIKind == .polish, bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if activeAIKind == .polish, authoredBodyForAI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return
         }
         if activeAIKind == .reply, sourceStatus != .ready || (includeThread && (sourceContext?.thread.isEmpty ?? true)) {
@@ -664,7 +722,7 @@ final class MailComposeViewModel {
             language: aiLanguage,
             tone: aiTone,
             length: aiLength,
-            existingBody: activeAIKind == .polish ? bodyText : nil,
+            existingBody: activeAIKind == .polish ? authoredBodyForAI : nil,
             original: activeAIKind == .reply ? sourceContext : nil,
             senderName: "",
             senderAddress: ""
@@ -719,7 +777,8 @@ final class MailComposeViewModel {
         guard !text.isEmpty else { return }
         undoBodySnapshot = bodyText
         undoBodyStyles = bodyStyles
-        let suffix = managedSignature.flatMap { bodyText.hasSuffix($0) ? $0 : nil } ?? ""
+        undoBodyAttachments = attachments
+        let suffix = managedSignature.flatMap { bodyText.hasSuffix($0.text) ? $0.text : nil } ?? ""
         let content = String(bodyText.dropLast(suffix.count))
         let result = replace || content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : content + "\n\n" + text
         bodyText = !suffix.isEmpty && !result.hasSuffix(suffix) ? result + suffix : result
@@ -735,6 +794,7 @@ final class MailComposeViewModel {
     /// 撤销上一次 AI 应用。
     func undoAIApply() {
         guard let snapshot = undoBodySnapshot else { return }
+        attachments = undoBodyAttachments
         setStyledBody(snapshot, styles: undoBodyStyles)
         undoBodySnapshot = nil
     }
@@ -742,7 +802,7 @@ final class MailComposeViewModel {
     // MARK: - Providers
 
     private func loadProviders() async {
-        let all = (try? await hub.providerService?.getAll()) ?? []
+        let all = (try? await spaceScope.providerService?.getAll()) ?? []
         availableProviders = all.filter { $0.isEnabled }
         if selectedProviderId == nil {
             let preferred = UserDefaults.standard.string(forKey: "agroom.chat.providerId")
@@ -764,13 +824,13 @@ final class MailComposeViewModel {
     }
 
     private func makeProvider() async -> CloudProvider? {
-        guard let service = hub.providerService else { return nil }
+        guard let service = spaceScope.providerService else { return nil }
         let all = (try? await service.getAll()) ?? []
         let enabled = all.filter { $0.isEnabled }
         let config = enabled.first { $0.id == selectedProviderId } ?? enabled.first
         guard let config else { return nil }
         let key = KeychainService.loadAPIKey(for: config.id) ?? ""
-        return CloudProvider(config: config, apiKey: key, usageRecorder: hub.makeUsageRecorder(for: space, source: "mail-compose"))
+        return CloudProvider(config: config, apiKey: key, usageRecorder: spaceScope.makeUsageRecorder(source: "mail-compose"), space: spaceScope.space)
     }
 
     // MARK: - Send / Save
@@ -779,7 +839,7 @@ final class MailComposeViewModel {
     func saveDraft(silently: Bool = false) async -> Bool {
         // 已投递：草稿已由发送流程清理，不再回写
         guard !didSendSuccessfully else { return true }
-        guard let mail = hub.makeMailService(for: space) else { return false }
+        guard let mail = spaceScope.makeMailService() else { return false }
         if !silently {
             isBusy = true
             notice = nil
@@ -816,7 +876,7 @@ final class MailComposeViewModel {
         isBusy = true
         notice = nil
         defer { isBusy = false }
-        let outcome = await MailSendCoordinator.shared.send(composedDraft(), space: space, hub: hub)
+        let outcome = await MailSendCoordinator.shared.send(composedDraft(), space: space, spaceScope: spaceScope)
         switch outcome {
         case .sent:
             // 草稿已被发送流程清理：标记为已发送，避免收尾时再自动保存回写
@@ -898,6 +958,7 @@ final class MailComposeViewModel {
         value.subject = subject
         value.bodyText = bodyText
         value.bodyStyles = bodyStyles
+        value.signature = managedSignature.flatMap { bodyText.hasSuffix($0.text) ? $0 : nil }
         value.quotedText = quotedText
         value.attachments = attachments; value.forwardAttachmentsState = forwardAttachmentsState
         value.updatedAt = Date()

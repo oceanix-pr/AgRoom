@@ -33,6 +33,9 @@ enum ResourceMaintenance {
     }
     static func withExclusive<T: Sendable>(_ keys: [String], operation: () async throws -> T) async throws -> T {
         let keys = Set(keys)
+        for key in keys.subtracting(owned) where key.hasPrefix("directory:") {
+            for disk in NativeAppDisk.registry.instances(for: key) { await disk.closeDatabase() }
+        }
         let leases = try keys.subtracting(owned).sorted().map { try Lease(key: $0, exclusive: true) }
         defer { withExtendedLifetime(leases) {} }
         return try await $owned.withValue(owned.union(keys)) { try await operation() }
@@ -49,7 +52,7 @@ enum ResourceMaintenance {
     }
 }
 
-extension DatabaseQueue {
+extension DatabaseWriter {
     var maintenanceKey: String { path == ":memory:" ? "memory:\(ObjectIdentifier(self))" : path }
     func maintenanceWrite<T: Sendable>(_ updates: @Sendable (Database) throws -> T) async throws -> T {
         let lease = ResourceMaintenance.owned.contains(maintenanceKey) ? nil : try ResourceMaintenance.Lease(key: maintenanceKey, exclusive: false)

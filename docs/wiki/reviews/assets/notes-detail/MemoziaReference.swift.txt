@@ -1,0 +1,90 @@
+
+import XCTest
+import SwiftUI
+import SwiftData
+import AVFoundation
+
+@MainActor
+final class EntryReference: XCTestCase {
+    private func recordingFixture(in directory: URL) throws -> URL {
+        let url = directory.appendingPathComponent("晨光计划.wav")
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 96_000))
+        buffer.frameLength = buffer.frameCapacity
+        let samples = try #require(buffer.floatChannelData?[0])
+        for i in 0..<Int(buffer.frameLength) {
+            let time = Double(i) / format.sampleRate
+            samples[i] = Float(sin(2 * .pi * 220 * time) * (0.25 + 0.2 * cos(5 * time)))
+        }
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        try file.write(from: buffer)
+        return url
+    }
+
+
+    func testCompare() async throws {
+        let checkout = (0..<6).reduce(URL(fileURLWithPath: #filePath)) { location, _ in location.deletingLastPathComponent() }
+        let output = checkout.appendingPathComponent("docs/wiki/reviews/assets/notes-detail/reference")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { AudioRecording.setRuntimeStorageOverride(nil); try? FileManager.default.removeItem(at: root) }
+        AudioRecording.setRuntimeStorageOverride(root)
+        setenv("MEMOZIA_EPHEMERAL_TEST_ENCRYPTION", "1", 1)
+        let data = try ModelContainer(for: QuickNote.self, AudioRecording.self, TranscriptSegment.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let note = QuickNote(title: "晨光计划 · 预览安排", textContent: "晨光计划 · 预览安排\n周五前完成首次使用流程，下周一收集反馈。", folderName: "fixture-note")
+        let meeting = AudioRecording(fileName: "晨光计划 · 产品周会", fileExtension: "wav", duration: 6, storedFileName: "晨光计划.wav", folderName: "fixture-recording")
+        note.createdAt = Date(timeIntervalSince1970: 1_794_623_400)
+        meeting.createdAt = note.createdAt.addingTimeInterval(300)
+        try FileManager.default.createDirectory(at: meeting.folderURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: note.folderURL, withIntermediateDirectories: true)
+        _ = try recordingFixture(in: meeting.folderURL)
+        meeting.transcriptionStatus = .completed
+        meeting.summary = "首版欢迎页已完成。团队将在下周一收集预览反馈。"
+        meeting.segments = [TranscriptSegment(startTime: 0, endTime: 2, speaker: "周宁 · 产品", text: "今天讨论晨光计划的预览范围。"), TranscriptSegment(startTime: 2, endTime: 6, speaker: "林悦 · 设计", text: "首版欢迎页已经完成，下周一收集反馈。")]
+        try TodoDocument(source: "summary", model: "fixture", generatedAt: meeting.createdAt,
+                         items: [.init(title: "下周一收集预览反馈")]).save(to: meeting.folderURL)
+        data.mainContext.insert(note); data.mainContext.insert(meeting)
+        try data.mainContext.save()
+        let vm = RecordingViewModel()
+        let settings = SettingsViewModel(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let quick = QuickNoteViewModel()
+        for name in ["note", "recording"] {
+            let isNote = name == "note"
+            let list = RecordingListView(recordings: [meeting], quickNotes: [note], selectedListItems: .constant(isNote ? [.quickNote(note)] : [.recording(meeting)]), onDeleteRecording: { _ in }, onRecordingTitleChange: { _,_ in }, experience: .standard, editingItemID: .constant(nil))
+            let desk = HStack(spacing: 0) {
+                list.frame(width: 320)
+                Divider()
+                if isNote {
+                    QuickNoteDetailView(quickNote: note, viewModel: quick, llmConfigs: [], selectedLLMConfig: .constant(nil), defaultReminderListID: "", isProMode: false, onOneClick: {})
+                } else {
+                    RecordingDetailView(recording: meeting, viewModel: vm, settingsVM: settings, llmConfigs: [], experience: .standard, onTranscribe: {}, onOneClick: {})
+                }
+            }.modelContainer(data).environment(\.locale, Locale(identifier: "zh_Hans_CN")).background(Color(nsColor: .windowBackgroundColor))
+            let host = NSHostingView(rootView: desk)
+            let window = NSWindow(contentRect: CGRect(x: 0,y: 0,width: 1480,height: 900), styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false; window.appearance = NSAppearance(named: .aqua); window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(900))
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent(name + ".png"))
+            if !isNote {
+                func picker(in view: NSView) -> NSSegmentedControl? {
+                    if let control = view as? NSSegmentedControl, control.segmentCount == 2 { return control }
+                    return view.subviews.lazy.compactMap { picker(in: $0) }.first
+                }
+                do {
+                    let control = try XCTUnwrap(picker(in: host))
+                    control.selectedSegment = 1
+                    XCTAssertTrue(control.sendAction(control.action, to: control.target))
+                    try await Task.sleep(for: .milliseconds(500))
+                    host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                    host.cacheDisplay(in: host.bounds, to: bitmap)
+                    try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent("summary.png"))
+                }
+            }
+            window.close()
+        }
+    }
+}

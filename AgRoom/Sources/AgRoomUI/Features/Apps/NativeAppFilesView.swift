@@ -32,10 +32,8 @@ final class NativeAppFilesModel {
         busy = true; error = nil
         let request = generation
         task = Task {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
-                let data = try await NativeAppWorkspace.readSelectedFile(url)
+                let data = try await NativeAppWorkspace.readSelectedFile(url, space: space)
                 try Task.checkCancellation()
                 guard active, request == generation else { return }
                 let command = try workspace.makeSaveFileCommand(space: space, name: url.lastPathComponent, data: data, recordID: recordID)

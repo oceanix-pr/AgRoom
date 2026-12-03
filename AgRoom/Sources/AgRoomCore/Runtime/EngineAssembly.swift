@@ -8,6 +8,7 @@ public struct EngineHostCapabilities: Sendable, Equatable {
         case browser
         case nativeAppDrafts
         case imageOCR
+        case videoFrames
         case audioTranscription
         case workspaceFolderDraft
     }
@@ -16,7 +17,7 @@ public struct EngineHostCapabilities: Sendable, Equatable {
 
     public init(supported: Set<Capability>) { self.supported = supported }
 
-    public static let foregroundApp = Self(supported: [.browser, .nativeAppDrafts, .imageOCR, .audioTranscription, .workspaceFolderDraft])
+    public static let foregroundApp = Self(supported: [.browser, .nativeAppDrafts, .imageOCR, .videoFrames, .audioTranscription, .workspaceFolderDraft])
     public static let headless = Self(supported: [])
 
     public static let browserToolNames: Set<String> = [
@@ -25,7 +26,7 @@ public struct EngineHostCapabilities: Sendable, Equatable {
     ]
     public static let nativeAppToolNames: Set<String> = ["apps_schema", "apps_prepare"]
     public static let platformToolNames = browserToolNames
-        .union(nativeAppToolNames).union(["ocr_recognize", "transcribe_audio", "workspace_folder_draft"])
+        .union(nativeAppToolNames).union(["ocr_recognize", "video_frames", "transcribe_audio", "workspace_folder_draft"])
 
     public var unsupportedToolNames: Set<String> {
         Self.platformToolNames.filter { !supportsTool(named: $0) }
@@ -39,6 +40,8 @@ public struct EngineHostCapabilities: Sendable, Equatable {
             Self.nativeAppToolNames.contains(name) && supported.contains(.nativeAppDrafts)
         case _ where name.hasPrefix("ocr_"):
             name == "ocr_recognize" && supported.contains(.imageOCR)
+        case _ where name.hasPrefix("video_"):
+            name == "video_frames" && supported.contains(.videoFrames)
         case _ where name.hasPrefix("transcribe_"):
             name == "transcribe_audio" && supported.contains(.audioTranscription)
         case _ where name.hasPrefix("workspace_folder_"):
@@ -202,17 +205,67 @@ public enum EngineAssembly {
         goalScope: GoalScope? = nil,
         teamRetryScope: TeamRetryScope? = nil,
         restoredIntentToolNames: Set<String>? = nil,
+        restoredDisclosureOrder: [String]? = nil,
         restoredCodingTaskActive: Bool = false,
         intentClassifier: (any IntentClassifying)? = nil
     ) async throws -> DispatcherEngine {
-        guard let globalQueue = spaceStore.globalQueue else {
+        try await build(scope: Hub(spaceStore: spaceStore).scope(for: space),
+            settings: settings, hostCapabilities: hostCapabilities, hostTools: hostTools,
+            allowsImageGeneration: allowsImageGeneration, allowsRemoteMCP: allowsRemoteMCP, mcpFailureMessages: mcpFailureMessages,
+            shellApprovalPolicy: shellApprovalPolicy, excludedToolNames: excludedToolNames, allowsWorkspaceAutoApproval: allowsWorkspaceAutoApproval,
+            allowsTeamWrites: allowsTeamWrites, allowedToolNames: allowedToolNames, scheduledContext: scheduledContext,
+            sessionID: sessionID, runID: runID, parentRunID: parentRunID,
+            workspaceID: workspaceID, taskRequest: taskRequest, routingInput: routingInput,
+            inputArtifactVersionIDs: inputArtifactVersionIDs, goalProgress: goalProgress, goalScope: goalScope,
+            teamRetryScope: teamRetryScope, restoredIntentToolNames: restoredIntentToolNames, restoredDisclosureOrder: restoredDisclosureOrder,
+            restoredCodingTaskActive: restoredCodingTaskActive, intentClassifier: intentClassifier)
+    }
+
+    @MainActor
+    public static func build(
+        scope spaceScope: SpaceScope,
+        settings: DaemonRunSettings,
+        hostCapabilities: EngineHostCapabilities = .headless,
+        hostTools: [any DispatcherTool] = [],
+        allowsImageGeneration: Bool = false,
+        // Remote MCP is opt-in by the foreground host. Background/scheduled builds stay closed.
+        allowsRemoteMCP: Bool = false,
+        mcpFailureMessages: [String: String] = [:],
+        shellApprovalPolicy: ShellApprovalPolicy = .persistentPerSpace,
+        excludedToolNames: Set<String> = [],
+        // 守护进程传 false：后台不新增工作区免确认入口，仍按既有确认/自动审核挂起
+        allowsWorkspaceAutoApproval: Bool = true,
+        // 守护进程传 false：无头进程没有任务板审批人，不能启用团队写。
+        allowsTeamWrites: Bool = true,
+        // 定时运行等无人值守场景：显式白名单构造工具面；nil = 不限（常规对话）。
+        allowedToolNames: Set<String>? = nil,
+        // 非 nil 时使用定时运行的专用系统提示，必须与 allowedToolNames 一起使用。
+        scheduledContext: ScheduledPromptContext? = nil,
+        sessionID: UUID? = nil,
+        runID: UUID = UUID(),
+        parentRunID: UUID? = nil,
+        workspaceID: UUID? = nil,
+        taskRequest: String? = nil,
+        routingInput: TurnRoutingInput = .init(),
+        inputArtifactVersionIDs: [UUID] = [],
+        goalProgress: GoalProgressState? = nil,
+        goalScope: GoalScope? = nil,
+        teamRetryScope: TeamRetryScope? = nil,
+        restoredIntentToolNames: Set<String>? = nil,
+        restoredDisclosureOrder: [String]? = nil,
+        restoredCodingTaskActive: Bool = false,
+        intentClassifier: (any IntentClassifying)? = nil
+    ) async throws -> DispatcherEngine {
+        let space = spaceScope.space
+        guard let globalQueue = spaceScope.globalDatabase else {
             throw LLMError.providerUnavailable
         }
-        guard let queue = spaceStore.queue(for: space) else { throw LLMError.providerUnavailable }
+        guard let queue = spaceScope.database else { throw LLMError.providerUnavailable }
         var settings = settings
         if let frozenMode = settings.modelParameters?.workflowMode { settings.chatMode = frozenMode }
-        let query = settings.taskAuthorization?.userRequest ?? taskRequest ?? ""
-        var constraints = TaskConstraintExtractor.detect(in: query).union(settings.taskAuthorization?.constraints ?? [])
+        let fullRequest = settings.taskAuthorization?.userRequest ?? taskRequest ?? ""
+        let query = ToolRoutingHints.routingDirective(fullRequest)
+        var constraints = TaskConstraintExtractor.detect(in: fullRequest).union(settings.taskAuthorization?.constraints ?? [])
         if let sessionID, let stored = try await SessionService(databaseQueue: queue).executionAccess(id: sessionID) {
             constraints.formUnion(stored.dataPolicy.constraints)
             settings.allowsHostExecution = settings.allowsHostExecution && stored.allowsHost
@@ -222,25 +275,26 @@ public enum EngineAssembly {
         let resolvesWorkflow = settings.automaticWorkflow && settings.modelParameters == nil
             && scheduledContext == nil && parentRunID == nil && allowedToolNames == nil && hostCapabilities != .headless
         let usageRecorder = ProviderUsageRecorder(service: UsageService(databaseQueue: queue),
-            source: scheduledContext == nil ? "chat" : "scheduled", sessionID: sessionID)
+            source: scheduledContext == nil ? "chat" : "scheduled", sessionID: sessionID, space: space)
         let providerService = ProviderConfigService(databaseQueue: globalQueue)
         let selectedProvider: CloudProvider?
         if let frozen = settings.modelParameters, frozen.providerID != nil {
-            selectedProvider = try await providerService.provider(matching: frozen, usageRecorder: usageRecorder, mode: settings.chatMode)
+            selectedProvider = try await providerService.provider(matching: frozen, usageRecorder: usageRecorder, mode: settings.chatMode, space: space)
         } else {
-            selectedProvider = try await providerService.activeProvider(usageRecorder: usageRecorder, mode: settings.chatMode)
+            selectedProvider = try await providerService.activeProvider(usageRecorder: usageRecorder, mode: settings.chatMode, space: space)
         }
         guard let selectedProvider else {
             throw LLMError.providerUnavailable
         }
         var provider = try selectedProvider.restricted(to: dataPolicy)
-        var intentRoute: LocalIntentRoute?
+        let canRoute = scheduledContext == nil && parentRunID == nil && allowedToolNames == nil
+            && hostCapabilities != .headless && restoredIntentToolNames == nil && restoredDisclosureOrder == nil
+            && !CloudProvider.isImageGenerationModel(provider.model)
+            && (resolvesWorkflow || (!settings.automaticWorkflow && settings.chatMode != .coding))
+        let textRoute = canRoute && goalProgress == nil ? LocalIntentRoute.textQuestion(fullRequest) : nil
+        var intentRoute = textRoute
         var ranIntentClassifier = false
-        if scheduledContext == nil, parentRunID == nil, allowedToolNames == nil,
-           hostCapabilities != .headless, restoredIntentToolNames == nil,
-           !CloudProvider.isImageGenerationModel(provider.model),
-           resolvesWorkflow || (!settings.automaticWorkflow && settings.chatMode != .coding),
-           let classifier = intentClassifier ?? LocalIntentRouter.available() {
+        if canRoute, intentRoute == nil, let classifier = intentClassifier ?? LocalIntentRouter.available() {
             do {
                 let remaining = min(8, settings.taskBudget?.deadline?.timeIntervalSinceNow ?? 8)
                 if remaining > 0 {
@@ -297,13 +351,10 @@ public enum EngineAssembly {
                 .appendingPathComponent("skills", isDirectory: true)
         )
         var skills: [Skill] = []
-        if let legacy = try? await SkillService(databaseQueue: queue).getAll(), !legacy.isEmpty {
-            skillStore.migrateFromLegacy(legacy)
-        }
         // 后台扫描不可变快照：不在此（MainActor 组装点）逐个读盘解析 SKILL.md
         // 本轮注册表、工具声明和工作区映射统一只使用启用技能。
         // 工具调用时仍实时复查停用标记，以覆盖装配后关闭技能的情况。
-        skills = await skillStore.listSnapshot().filter(\.isEnabled)
+        skills = await skillStore.metadataSnapshot().filter(\.isEnabled)
 
         let memoryService = MemoryService(databaseQueue: queue)
         let knowledgeService = KnowledgeService(databaseQueue: queue)
@@ -356,7 +407,7 @@ public enum EngineAssembly {
         let taskFileRecoveryStore = TaskFileRecoveryStore(space: space, databaseQueue: queue)
         var extraTools: [any DispatcherTool] = [
             PythonExecuteTool(executor: pythonExecutor),
-            WebFetchTool()
+            WebFetchTool(space: space)
         ]
         // WebKit 与小应用预览依赖前台 UI；只有本进程声明的已知工具可注入。
         extraTools.append(contentsOf: hostTools.filter { hostCapabilities.supportsInjectedTool(named: $0.definition.name) })
@@ -367,9 +418,12 @@ public enum EngineAssembly {
         extraTools.append(MySQLMetadataTool(service: mysql, configurations: try await mysql.connections()))
         // 本空间登记的工作区目录：既作为受管根（技能 workspace-folder 可指向其中任一），
         // 也是会话工作区的授权集合——任意目录需先登记才能作为写入根
-        let fileAreaService = FileAreaService.standard.scoped(to: workspaceRoots)
+        let fileAreaService = try ConversationAttachmentStore(space: space).mounting(runID: runID, on: .standard.scoped(to: workspaceRoots))
         if hostCapabilities.supported.contains(.imageOCR) {
             extraTools.append(OCRTool(fileAreaService: fileAreaService))
+        }
+        if hostCapabilities.supported.contains(.videoFrames), scheduledContext == nil, parentRunID == nil {
+            extraTools.append(VideoFramesTool(files: fileAreaService, space: space))
         }
         if hostCapabilities.supported.contains(.audioTranscription) {
             extraTools.append(TranscribeAudioTool(fileAreaService: fileAreaService))
@@ -444,8 +498,10 @@ public enum EngineAssembly {
             defaultWriteRoots: defaultWriteRoots,
             spaceWriteRoots: spaceWriteRoots
         )
+        let role: RuntimeProfile.Role = scheduledContext != nil ? .scheduled : (hostCapabilities == .headless ? .daemon : .conversation)
+        let runtime = RuntimeProfile(role, host: hostCapabilities, allowedNames: allowedToolNames)
         let permissionPolicy = PermissionPolicy(
-            mode: settings.permissionMode,
+            mode: settings.permissionMode.restricted(to: runtime.maxPermissionMode),
             fileAreaPolicy: fileAreaPolicy
         )
         var currentScope = TaskExecutionScope.make(
@@ -455,7 +511,7 @@ public enum EngineAssembly {
             parentRunID: parentRunID,
             workspaceID: registeredWorkspace.id,
             workspacePath: shellWorkspaceURL?.path ?? "",
-            readRoots: workspaceRoots,
+            readRoots: fileAreaService.readableRoots,
             writeRoots: defaultWriteRoots,
             artifactRoots: [pythonExecutor.runStorageRoot],
             mode: settings.permissionMode,
@@ -463,7 +519,7 @@ public enum EngineAssembly {
                 && settings.permissionMode != .readOnly,
             allowsDeterministicApproval: allowsWorkspaceAutoApproval,
             policyVersion: AutoReviewService.ruleVersion,
-            userRequest: query, dataPolicy: dataPolicy, allowsHostExecution: settings.allowsHostExecution
+            userRequest: fullRequest, dataPolicy: dataPolicy, allowsHostExecution: settings.allowsHostExecution
         )
         if let sessionID, scheduledContext == nil, parentRunID == nil, goalProgress == nil,
            hostCapabilities != .headless, allowedToolNames == nil, settings.taskAuthorization == nil,
@@ -632,12 +688,8 @@ public enum EngineAssembly {
 
         // 白名单优先：定时任务等无人值守入口不能靠排除名单控制能力面，
         // 否则将来新增的写工具会默认暴露。
-        let tools = Self.filterTools(
-            candidateTools,
-            allowedToolNames: allowedToolNames,
-            excludedToolNames: excludedToolNames,
-            hostCapabilities: hostCapabilities
-        ).filter { resourceContext.permitsTool(named: $0.definition.name) && taskScope.allowsTool(named: $0.definition.name) }
+        let tools = runtime.tools(candidateTools, excluding: excludedToolNames, resource: resourceContext)
+            .filter { taskScope.allowsTool(named: $0.definition.name) }
         let availableToolNames = Set(tools.map { $0.definition.name })
 
         let contextMemories: [MemoryItem]
@@ -652,7 +704,7 @@ public enum EngineAssembly {
         } else { contextMemories = [] }
         let preferredSkills = Set(resourceContext.project?.configuration.preferredSkillNames ?? [])
         var contextSkills = PromptContextSelection.skills(skills, query: query, preferred: preferredSkills)
-        let contextAgents = PromptContextSelection.agents(agents, query: query)
+        var chatOnly = false
         var toolDisclosure: ToolDisclosurePolicy = settings.chatMode == .coding && scheduledContext == nil ? .coding : .all
         if scheduledContext == nil, settings.chatMode != .coding {
             if let restoredIntentToolNames {
@@ -663,17 +715,20 @@ public enum EngineAssembly {
                 var companions: Set<String> = []
                 if taskScope.mailTarget != nil { companions.formUnion(["ask_user", "mail_read"]) }
                 if routingInput.hasAudio { companions.insert("transcribe_audio") }
-                if routingInput.hasImage, ToolCatalog.aliasScore(name: "ocr_recognize", query: query.lowercased()) > 0 {
-                    companions.insert("ocr_recognize")
-                }
+                if routingInput.hasImage { companions.insert("ocr_recognize") }
+                if routingInput.hasVideo { companions.insert("video_frames") }
+                if routingInput.hasFile { companions.insert("files_read") }
+                let independent = goalProgress == nil && taskScope.mailTarget == nil
+                    && route.isIndependentChat(query: query, input: routingInput)
                 let previousSkillCount = contextSkills.count
                 let routedCandidates = PromptContextSelection.skills(skills,
                     query: query + " " + route.domains.map(\.description).joined(separator: " "), preferred: preferredSkills)
-                contextSkills = route.selectedSkills(from: routedCandidates, preferred: preferredSkills, query: query)
+                contextSkills = route.selectedSkills(from: routedCandidates, preferred: independent ? [] : preferredSkills, query: query)
                 if !contextSkills.isEmpty {
                     companions.formUnion(["skill_search", "skill_load", "skill_file"])
                 }
                 let direct = route.directToolNames(definitions: tools.map(\.definition), query: query, companions: companions)
+                chatOnly = independent && direct.isEmpty
                 toolDisclosure = .intentRouted(direct)
                 let before = TokenEstimator.estimate(messages: [], tools: tools.map(\.definition))
                 let visible = tools.map(\.definition).filter { direct.contains($0.name) }
@@ -684,6 +739,26 @@ public enum EngineAssembly {
         if goalProgress != nil {
             let direct = toolDisclosure.directToolNames ?? ToolCatalog.goalCore
             toolDisclosure = .goal(direct.union(["goal_checkpoint", "ask_user"]).intersection(availableToolNames))
+        }
+        var orderedDisclosure = restoredDisclosureOrder ?? []
+        if settings.chatMode == .coding {
+            var mediaTools: [String] = []
+            if routingInput.hasImage { mediaTools.append("ocr_recognize") }
+            if routingInput.hasVideo || ToolCatalog.aliasScore(name: "video_frames", query: String(query.prefix(4_000)).lowercased()) > 0 {
+                mediaTools.append("video_frames")
+            }
+            orderedDisclosure = ToolCatalog.orderedNames(orderedDisclosure, mediaTools.filter(availableToolNames.contains))
+        }
+        var persistDisclosures: (@Sendable ([String]) async throws -> Void)?
+        if let direct = toolDisclosure.directToolNames {
+            orderedDisclosure = ToolCatalog.orderedNames(orderedDisclosure, direct.sorted())
+            if let sessionID {
+                let sessions = SessionService(databaseQueue: queue)
+                orderedDisclosure = try await sessionDisclosureOrder(orderedDisclosure, sessions: sessions, sessionID: sessionID,
+                    available: availableToolNames, restored: restoredDisclosureOrder, chatOnly: chatOnly)
+                persistDisclosures = { additions in _ = try await sessions.mergeDisclosedTools(id: sessionID, appending: additions) }
+            }
+            if case .intentRouted = toolDisclosure { toolDisclosure = .intentRouted(Set(orderedDisclosure)) }
         }
         let promptToolNames: Set<String>
         if let names = toolDisclosure.directToolNames { promptToolNames = names.intersection(availableToolNames) }
@@ -725,7 +800,7 @@ public enum EngineAssembly {
                 replyLanguageInstruction: settings.replyLanguageInstruction,
                 personaInstruction: settings.personaInstruction,
                 dispatcherName: settings.dispatcherName, spaceName: space.rawValue,
-                availableToolNames: promptToolNames, includeResourceRegistry: false, includeToolGuidance: false
+                availableToolNames: availableToolNames, includeResourceRegistry: false, includeToolGuidance: false
             )
                 + "\n\n"
                 + permissionPolicy.systemPromptSection(workspacePath: shellWorkspaceURL?.path)
@@ -759,19 +834,24 @@ public enum EngineAssembly {
         }
 
         let contextPrompts: [String]
+        var turnReferences: [String] = []
         if scheduledContext == nil {
             let retrievalHints = [
                 promptToolNames.contains("skill_search") ? "Use skill_search for other enabled skills." : nil,
                 promptToolNames.contains("memory_search") ? "Use memory_search for relevant saved context." : nil
             ].compactMap { $0 }.joined(separator: " ")
+            let contextAgents = chatOnly ? [] : PromptContextSelection.agents(agents, query: query)
             let registry = DispatcherToolFactory.buildResourceRegistry(agents: contextAgents,
                 skills: contextSkills, memories: contextMemories, availableToolNames: promptToolNames,
                 includeToolGuidance: false)
             contextPrompts = [
                 try resourceContext.systemPrompt(availableSkillNames: Set(skills.filter(\.isEnabled).map(\.name))),
-                registry.isEmpty ? "" : registry + "\nThis registry is a bounded selection and never grants permissions. " + retrievalHints,
-                taskScope.systemPromptSection() + (settings.chatMode == .coding ? codingPrompt : "") + codingContextPrompt
-                    + (ToolRoutingHints.vagueReference(query) ? "\nThe request does not name an action or object. If the visible conversation does not identify both, ask a short clarifying question before using a business tool." : "")
+                taskScope.systemPromptSection() + (settings.chatMode == .coding ? codingPrompt : "")
+            ]
+            turnReferences = [
+                registry.isEmpty ? "" : registry + "\n" + retrievalHints,
+                chatOnly ? "" : codingContextPrompt,
+                ToolRoutingHints.vagueReference(query) ? "The current request may refer to an earlier object or action." : ""
             ]
         } else {
             contextPrompts = [try resourceContext.systemPrompt(availableSkillNames: [])]
@@ -813,13 +893,25 @@ public enum EngineAssembly {
             allowsImageGeneration: allowsImageGeneration && scheduledContext == nil
                 && parentRunID == nil && (settings.automaticWorkflow || settings.chatMode == .chat),
             toolDisclosure: toolDisclosure,
+            disclosedToolNames: orderedDisclosure, persistDisclosures: persistDisclosures,
             contextPrompts: contextPrompts,
+            turnReferences: turnReferences,
             toolPromptModules: toolPromptModules,
-            intentRoutingDomain: intentRoute?.domains.map(\.rawValue).sorted().joined(separator: ",")
+            intentRoutingDomain: intentRoute?.domains.map(\.rawValue).sorted().joined(separator: ","),
+            independentTextQuestion: chatOnly && textRoute != nil
         )
         engine.setContextMemoryIDs(contextMemories.map(\.id), contents: contextMemories.map(\.content))
         engine.setResourceContext(resourceContext)
         return engine
+    }
+
+    /// A fresh independent answer needs no previously published schemas. Keep the session
+    /// order intact for later follow-ups and the normal persistence hook for new discoveries.
+    nonisolated static func sessionDisclosureOrder(_ current: [String], sessions: SessionService, sessionID: UUID,
+        available: Set<String>, restored: [String]?, chatOnly: Bool) async throws -> [String] {
+        if chatOnly, restored == nil { return current }
+        let names = try await sessions.mergeDisclosedTools(id: sessionID, appending: current)
+        return ToolCatalog.orderedNames(restored ?? [], names).filter(available.contains)
     }
 
     nonisolated static func executionBudget(
@@ -863,12 +955,7 @@ public enum EngineAssembly {
         excludedToolNames: Set<String>,
         hostCapabilities: EngineHostCapabilities = .headless
     ) -> [any DispatcherTool] {
-        tools.filter { tool in
-            let name = tool.definition.name
-            if let allowedToolNames, !allowedToolNames.contains(name) { return false }
-            if !excludedToolNames.isEmpty, excludedToolNames.contains(name) { return false }
-            return hostCapabilities.supportsTool(named: name)
-        }
+        RuntimeProfile(.conversation, host: hostCapabilities, allowedNames: allowedToolNames).tools(tools, excluding: excludedToolNames)
     }
 
     /// The request card exists only in a foreground, unrestricted ordinary chat whose
@@ -980,11 +1067,26 @@ public enum EngineAssembly {
         space: AppSpace,
         plan: TeamPlan,
         parentTaskID: UUID,
+        workspacePath: String,
+        permissionMode: PermissionMode = .readOnly,
+        revisionTitle: String? = nil
+    ) async throws -> TeamTaskReport {
+        try await retryTeamPlan(scope: Hub(spaceStore: spaceStore).scope(for: space),
+            plan: plan, parentTaskID: parentTaskID, workspacePath: workspacePath,
+            permissionMode: permissionMode, revisionTitle: revisionTitle)
+    }
+
+    @MainActor
+    public static func retryTeamPlan(
+        scope spaceScope: SpaceScope,
+        plan: TeamPlan,
+        parentTaskID: UUID,
         workspacePath _: String,
         permissionMode: PermissionMode = .readOnly,
         revisionTitle: String? = nil
     ) async throws -> TeamTaskReport {
-        guard let queue = spaceStore.queue(for: space) else { throw LLMError.providerUnavailable }
+        let space = spaceScope.space
+        guard let queue = spaceScope.database else { throw LLMError.providerUnavailable }
         guard let scope = plan.retryScope, scope.resourceContext.space == space,
               let workspace = WorkspaceRegistry.shared.workspaces(for: space).first(where: { $0.id == scope.resourceContext.workspaceID }),
               scope.matches(workspace) else { throw TeamError.retryUnavailable }
@@ -1006,8 +1108,7 @@ public enum EngineAssembly {
         settings.resourceContext = scope.resourceContext
         settings.taskBudget = try await preferences.load(ProductTaskBudget.self, key: "task-budget")?.checkpoint()
         let engine = try await build(
-            spaceStore: spaceStore,
-            space: space,
+            scope: spaceScope,
             settings: settings,
             allowsWorkspaceAutoApproval: false,
             allowsTeamWrites: false,

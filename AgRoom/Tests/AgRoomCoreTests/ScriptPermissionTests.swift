@@ -165,6 +165,8 @@ struct ScriptPermissionTests {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = SkillStore(directoryURL: root.appendingPathComponent("skills"))
+        try store.save(Skill(name: "fixture", description: "Read explicitly selected workspace inputs.",
+            content: "Run scripts/main.py.", allowedTools: "skill_run_script"))
         let scripts = store.directoryURL.appendingPathComponent("fixture/scripts")
         try FileManager.default.createDirectory(at: scripts, withIntermediateDirectories: true)
         try "pass".write(to: scripts.appendingPathComponent("main.py"), atomically: true, encoding: .utf8)

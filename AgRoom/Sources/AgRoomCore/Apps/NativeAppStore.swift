@@ -44,33 +44,43 @@ public struct NativeAppStore: Sendable {
         self.directoryURL = directoryURL.standardizedFileURL; self.space = space
     }
 
+    func disk(for id: String) -> NativeAppDisk {
+        NativeAppDisk.registry.instance(root: directoryURL, space: space, appID: id)
+    }
+
     public func catalog() async throws -> NativeAppCatalog {
         try await NativeAppDisk.shared.catalog(root: directoryURL)
     }
     /// User-triggered visual preference, independent of the app definition and business state.
     public func setIconColor(_ color: NativeAppIconColor, id: String) async throws {
         try Task.checkCancellation()
-        try await ResourceMaintenance.withAsyncAccess(ResourceMaintenance.directoryKey(directoryURL)) { try await NativeAppDisk.shared.setIconColor(root: directoryURL, id: id, color: color) }
+        try await ResourceMaintenance.withAsyncAccess(ResourceMaintenance.directoryKey(directoryURL)) { try await disk(for: id).setIconColor(root: directoryURL, id: id, color: color) }
     }
     public func load(id: String) async throws -> NativeAppSnapshot {
-        try await NativeAppDisk.shared.load(root: directoryURL, id: id)
+        try await disk(for: id).load(root: directoryURL, id: id)
     }
     public func install(_ definition: NativeAppDefinition, replacing revision: String?) async throws {
         try Task.checkCancellation()
-        try await ResourceMaintenance.withAsyncAccess(ResourceMaintenance.directoryKey(directoryURL)) { try await NativeAppDisk.shared.install(root: directoryURL, definition: definition, expected: revision) }
+        try await disk(for: definition.id).maintain(root: directoryURL, id: definition.id) { disk in
+            try disk.install(root: directoryURL, definition: definition, expected: revision)
+        }
     }
     public func restore(id: String, replacing revision: String) async throws {
-        try await ResourceMaintenance.withAsyncAccess(ResourceMaintenance.directoryKey(directoryURL)) { try await NativeAppDisk.shared.restore(root: directoryURL, id: id, expected: revision) }
+        try await disk(for: id).maintain(root: directoryURL, id: id) { disk in
+            try disk.restore(root: directoryURL, id: id, expected: revision)
+        }
     }
     public func remove(id: String, revision: String, keepData: Bool = false) async throws {
-        try await ResourceMaintenance.withAsyncAccess(ResourceMaintenance.directoryKey(directoryURL)) { try await NativeAppDisk.shared.remove(root: directoryURL, id: id, expected: revision, keepData: keepData) }
+        try await disk(for: id).maintain(root: directoryURL, id: id) { disk in
+            try disk.remove(root: directoryURL, id: id, expected: revision, keepData: keepData)
+        }
     }
     public func loadState(for definition: NativeAppDefinition) async throws -> [String: NativeAppValue] {
-        try await NativeAppDisk.shared.loadState(root: directoryURL, definition: definition)
+        try await disk(for: definition.id).loadState(root: directoryURL, definition: definition)
     }
     public func saveState(_ values: [String: NativeAppValue], for definition: NativeAppDefinition) async throws {
         try Task.checkCancellation()
-        try await ResourceMaintenance.withAsyncAccess(ResourceMaintenance.directoryKey(directoryURL)) { try await NativeAppDisk.shared.saveState(root: directoryURL, definition: definition, values: values) }
+        try await ResourceMaintenance.withAsyncAccess(ResourceMaintenance.directoryKey(directoryURL)) { try await disk(for: definition.id).saveState(root: directoryURL, definition: definition, values: values) }
     }
 
     /// Called only for a URL explicitly selected by the user. Bounded even if the
@@ -87,7 +97,16 @@ public struct NativeAppStore: Sendable {
 }
 
 actor NativeAppDisk {
-    static let shared = NativeAppDisk()
+    static let shared = NativeAppDisk() // catalog enumeration only
+    static let registry = NativeAppDiskRegistry()
+    var cachedConnection: NativeAppConnection?
+    var releaseTask: Task<Void, Never>?
+
+    func closeDatabase() {
+        releaseTask?.cancel()
+        releaseTask = nil
+        cachedConnection = nil
+    }
 
     func catalog(root: URL) throws -> NativeAppCatalog {
         let directory: AppDirectory
@@ -253,154 +272,42 @@ actor NativeAppDisk {
     static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 }
 
-/// Descriptor-relative operations avoid check/use races through a renamed directory
-/// or symlink. No I/O occurs inside a state lock or on the main actor.
+/// Translate filesystem failures at the native application boundary.
 final class AppDirectory {
-    let fd: Int32
-    private init(fd: Int32) { self.fd = fd }
-    deinit { Darwin.close(fd) }
+    private let handle: SafeDirectoryHandle
+    var fd: Int32 { handle.fd }
 
+    private static func mapped<T>(_ action: () throws -> T) throws -> T {
+        do { return try action() }
+        catch let error as SafeFileError {
+            let code: NativeAppError.Code = switch error {
+            case .missing: .missing
+            case .unsafePath: .unsafePath
+            case .tooLarge: .tooLarge
+            case .capacity: .capacity
+            case .changed, .exists: .conflict
+            case .storage: .storage
+            }
+            throw NativeAppError(code)
+        }
+    }
+    private init(_ handle: SafeDirectoryHandle) { self.handle = handle }
     convenience init(url: URL, create: Bool) throws {
-        guard url.isFileURL, url.path.hasPrefix("/") else { throw NativeAppError(.unsafePath) }
-        var directory = AppDirectory(fd: Darwin.open("/", O_RDONLY | O_DIRECTORY))
-        guard directory.fd >= 0 else { throw NativeAppError(.storage) }
-        let rawPath = url.standardizedFileURL.path
-        // Foundation canonicalizes the system temp directory back to /var even
-        // after resolvingSymlinksInPath. Expand only these fixed macOS aliases;
-        // user-controlled links at any level remain forbidden.
-        let path = rawPath.hasPrefix("/var/") || rawPath.hasPrefix("/tmp/") ? "/private" + rawPath : rawPath
-        for component in path.split(separator: "/").map(String.init) {
-            directory = try directory.child(component, create: create)
-        }
-        let copied = dup(directory.fd)
-        guard copied >= 0 else { throw NativeAppError(.storage) }
-        self.init(fd: copied)
+        try self.init(Self.mapped { try SafeDirectoryHandle(url: url, create: create) })
     }
-
     func child(_ name: String, create: Bool, exclusive: Bool = false) throws -> AppDirectory {
-        if create, mkdirat(fd, name, 0o700) != 0, exclusive || errno != EEXIST { throw NativeAppError(.storage) }
-        let child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard child >= 0 else {
-            throw NativeAppError(errno == ENOENT ? .missing : .unsafePath)
-        }
-        return AppDirectory(fd: child)
+        try Self.mapped { AppDirectory(try handle.child(name, create: create, exclusive: exclusive)) }
     }
-
-    func exists(_ name: String) -> Bool {
-        var info = stat()
-        return fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0
-    }
-
-    func names(limit: Int = 512) throws -> [String] {
-        let copied = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard copied >= 0 else { throw NativeAppError(.storage) }
-        guard let stream = fdopendir(copied) else { Darwin.close(copied); throw NativeAppError(.storage) }
-        defer { closedir(stream) }
-        var result: [String] = []
-        // A corrupt or externally populated directory cannot cause an unbounded scan.
-        while let entry = readdir(stream) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) {
-                $0.withMemoryRebound(to: CChar.self, capacity: 1024) { String(cString: $0) }
-            }
-            if name != "." && name != ".." { result.append(name) }
-            guard result.count <= limit else { throw NativeAppError(.capacity) }
-        }
-        return result
-    }
-
-    func read(_ name: String, limit: Int) throws -> Data {
-        let file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard file >= 0 else { throw NativeAppError(errno == ENOENT ? .missing : .unsafePath) }
-        defer { Darwin.close(file) }
-        return try Self.read(fd: file, limit: limit)
-    }
-
-    static func read(fd: Int32, limit: Int) throws -> Data {
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { throw NativeAppError(.unsafePath) }
-        guard info.st_size <= limit else { throw NativeAppError(.tooLarge) }
-        guard info.st_size >= 0 else { throw NativeAppError(.storage) }
-        var data = Data()
-        data.reserveCapacity(Int(info.st_size))
-        var buffer = Data(count: min(64 * 1024, limit + 1))
-        while data.count <= limit {
-            let count = buffer.withUnsafeMutableBytes {
-                Darwin.read(fd, $0.baseAddress!, min($0.count, limit + 1 - data.count))
-            }
-            if count == 0 { break }
-            if count < 0 { if errno == EINTR { continue }; throw NativeAppError(.storage) }
-            data.append(buffer.prefix(count))
-        }
-        guard data.count <= limit else { throw NativeAppError(.tooLarge) }
-        return data
-    }
-
-    func write(_ data: Data, name: String) throws {
-        let temporary = ".pending-" + UUID().uuidString
-        let file = openat(fd, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-        guard file >= 0 else { throw NativeAppError(.storage) }
-        defer { Darwin.close(file); _ = unlinkat(fd, temporary, 0) }
-        try data.withUnsafeBytes { bytes in
-            var count = 0
-            while count < bytes.count {
-                let written = Darwin.write(file, bytes.baseAddress!.advanced(by: count), bytes.count - count)
-                if written < 0 { if errno == EINTR { continue }; throw NativeAppError(.storage) }
-                guard written > 0 else { throw NativeAppError(.storage) }
-                count += written
-            }
-        }
-        guard fsync(file) == 0, renameat(fd, temporary, fd, name) == 0 else { throw NativeAppError(.storage) }
-        guard fsync(fd) == 0 else { throw NativeAppError(.storage) }
-    }
-
+    func exists(_ name: String) -> Bool { handle.exists(name) }
+    func names(limit: Int = 512) throws -> [String] { try Self.mapped { try handle.names(limit: limit) } }
+    func read(_ name: String, limit: Int) throws -> Data { try Self.mapped { try handle.read(name, limit: limit) } }
+    static func read(fd: Int32, limit: Int) throws -> Data { try mapped { try SafeDirectoryHandle.read(fd: fd, limit: limit) } }
+    func write(_ data: Data, name: String) throws { try Self.mapped { try handle.write(data, name: name) } }
     func checkRegular(_ name: String, missingOK: Bool = true, limit: Int = 64 * 1024 * 1024) throws {
-        var info = stat()
-        if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
-            if missingOK && errno == ENOENT { return }
-            throw NativeAppError(.storage)
-        }
-        guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { throw NativeAppError(.unsafePath) }
-        guard info.st_size <= limit else { throw NativeAppError(.tooLarge) }
+        try Self.mapped { try handle.checkRegular(name, missingOK: missingOK, limit: limit) }
     }
-
-    /// macOS fdescfs does not support opening children through /dev/fd/<dirfd>.
-    /// SQLite needs a real pathname; obtain it from the already validated handle
-    /// and verify its directory identity before and after opening the connection.
-    func kernelURL() throws -> URL {
-        var path = [CChar](repeating: 0, count: Int(PATH_MAX))
-        guard path.withUnsafeMutableBufferPointer({ fcntl(fd, F_GETPATH, $0.baseAddress!) }) == 0 else {
-            throw NativeAppError(.unsafePath)
-        }
-        let bytes = path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
-        let url = URL(fileURLWithPath: String(decoding: bytes, as: UTF8.self), isDirectory: true)
-        try verifyIdentity(at: url)
-        return url
-    }
-
-    func verifyIdentity(at url: URL) throws {
-        let current = try AppDirectory(url: url, create: false)
-        var original = stat(), reopened = stat()
-        guard fstat(fd, &original) == 0, fstat(current.fd, &reopened) == 0,
-              original.st_dev == reopened.st_dev, original.st_ino == reopened.st_ino else {
-            throw NativeAppError(.unsafePath)
-        }
-    }
-
-    func removeFile(_ name: String, missingOK: Bool = false) throws {
-        if unlinkat(fd, name, 0) != 0, !(missingOK && errno == ENOENT) { throw NativeAppError(.storage) }
-    }
-
-    func removeTree(_ name: String, depth: Int = 0) throws {
-        guard depth < 8 else { throw NativeAppError(.unsafePath) }
-        var info = stat()
-        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw NativeAppError(.storage) }
-        if info.st_mode & S_IFMT == S_IFDIR {
-            let directory = try child(name, create: false)
-            for child in try directory.names() { try directory.removeTree(child, depth: depth + 1) }
-            guard unlinkat(fd, name, AT_REMOVEDIR) == 0 else { throw NativeAppError(.storage) }
-        } else {
-            // Unlink links themselves; never follow them during deletion.
-            try removeFile(name)
-        }
-    }
+    func kernelURL() throws -> URL { try Self.mapped { try handle.kernelURL() } }
+    func verifyIdentity(at url: URL) throws { try Self.mapped { try handle.verifyIdentity(at: url) } }
+    func removeFile(_ name: String, missingOK: Bool = false) throws { try Self.mapped { try handle.removeFile(name, missingOK: missingOK) } }
+    func removeTree(_ name: String, depth: Int = 0) throws { try Self.mapped { try handle.removeTree(name, depth: depth) } }
 }

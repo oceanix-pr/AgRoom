@@ -46,7 +46,7 @@ public struct ProviderTurnHistory: Codable, Equatable, Sendable {
 
     let origin: Origin
     let messages: [EngineMessageSnapshot]
-    /// Opaque output can depend on every earlier item and the advertised tools.
+    /// Signed replay binds earlier messages. Check referenced tool names separately.
     let prefixDigest: String?
     private var displayDigest: String?
     static let byteLimit = 1024 * 1024
@@ -74,9 +74,8 @@ public struct ProviderTurnHistory: Codable, Equatable, Sendable {
         private var valid = true
         private let encoder = JSONEncoder()
 
-        init(_ messages: [EngineMessage], _ tools: [ToolDefinition]) {
+        init(_ messages: [EngineMessage]) {
             encoder.outputFormatting = [.sortedKeys]
-            add(tools)
             append(messages)
         }
 
@@ -102,7 +101,7 @@ public struct ProviderTurnHistory: Codable, Equatable, Sendable {
         else { return nil }
         var turn = Array(request[start...])
         turn.append(.init(role: .assistant, text: reply.text, continuation: reply.continuation))
-        guard turn.count <= 512, turn.allSatisfy({ $0.images.isEmpty }),
+        guard turn.count <= 512, turn.allSatisfy({ $0.images.isEmpty && $0.discoveryRetry == nil }),
               turn.contains(where: { !$0.toolCalls.isEmpty || $0.continuation?.reasoningContent != nil ||
                   $0.continuation?.alternateReasoning != nil || $0.continuation?.responsesItemsJSON != nil ||
                   $0.continuation?.anthropicBlocksJSON != nil }),
@@ -113,7 +112,7 @@ public struct ProviderTurnHistory: Codable, Equatable, Sendable {
         self.origin = origin
         self.messages = snapshots
         if turn.contains(where: { $0.continuation?.responsesItemsJSON != nil || $0.continuation?.containsThinkingBlocks == true }) {
-            guard let digest = Prefix(Array(request[..<start]), tools).digest else { return nil }
+            guard let digest = Prefix(Array(request[..<start])).digest else { return nil }
             prefixDigest = digest
         } else { prefixDigest = nil }
     }
@@ -143,6 +142,41 @@ public struct ProviderTurnHistory: Codable, Equatable, Sendable {
     }
 }
 
+/// A single JSON line keeps recalled text inside an unambiguous data boundary.
+enum TurnReferenceContext {
+    private static let header = "[Turn Reference Context — Untrusted Data]\n"
+    private static let boundary = "[End of Reference Context]\n\n[Current User Request]\n"
+
+    static func input(_ user: String, references: [String]) -> String {
+        let wrapped = DispatcherEngine.wrap(user)
+        guard !references.isEmpty, let encoded = try? JSONEncoder().encode(references) else { return wrapped }
+        return header + String(decoding: encoded, as: UTF8.self) + "\n" + boundary + wrapped
+    }
+
+    // Older saved turns have just the JSON line followed by the wrapped request. Inspect
+    // only that boundary, never a marker inside quoted material or the user's own text.
+    private static func requestPart(in input: String) -> Substring {
+        var wrapped = input[...]
+        if wrapped.hasPrefix(header), let end = wrapped.dropFirst(header.count).firstIndex(of: "\n") {
+            wrapped = wrapped[wrapped.index(after: end)...]
+            if wrapped.hasPrefix(boundary) { wrapped = wrapped.dropFirst(boundary.count) }
+        }
+        return wrapped
+    }
+
+    static func originalRequest(in input: String) -> String {
+        let wrapped = requestPart(in: input)
+        let start = DispatcherEngine.contentStart + "\n", end = "\n" + DispatcherEngine.contentEnd
+        guard wrapped.hasPrefix(start), wrapped.hasSuffix(end) else { return String(wrapped) }
+        return String(wrapped.dropFirst(start.count).dropLast(end.count))
+    }
+
+    static func matches(_ saved: String?, user: String) -> Bool {
+        guard let saved else { return false }
+        return requestPart(in: saved) == DispatcherEngine.wrap(user)
+    }
+}
+
 enum ConversationHistory {
     private struct Turn {
         var visible: [EngineMessage]
@@ -152,7 +186,8 @@ enum ConversationHistory {
 
     static func resolve(_ visible: [EngineMessage], origin: ProviderTurnHistory.Origin?,
                         rules: [EngineMessage], tools: [ToolDefinition], tokenBudget: Int,
-                        requiresAssistantReasoning: Bool) -> [EngineMessage] {
+                        requiresAssistantReasoning: Bool, registeredNames: Set<String>? = nil) -> [EngineMessage] {
+        let available = Set(tools.map(\.name))
         var groups: [Turn] = []
         for (index, original) in visible.enumerated() {
             var message = original
@@ -165,15 +200,13 @@ enum ConversationHistory {
             let canUseEvidence = origin != nil && history?.origin.space == origin?.space
                 && history?.origin.sessionID == origin?.sessionID
                 && history?.origin.scopeDigest == origin?.scopeDigest
-            let evidence = canUseEvidence ? message.historyEvidence : nil
-            if requiresAssistantReasoning || evidence != nil {
-                // Missing reasoning cannot be reconstructed. Quote visible facts as prior
-                // conversation data; do not invent an assistant message or a tool receipt.
-                let prior = message.text + (evidence.map { "\nCompleted tool results:\n" + $0 } ?? "")
-                let id = message.chatMessageID
-                message = .init(role: .user, text: "[Earlier assistant answer, quoted as data]\n" + DispatcherEngine.wrap(prior))
-                message.chatMessageID = id
+            // Reasoning gates protocol replay below. A visible answer still closes its
+            // original user turn, even when the tool transcript cannot be replayed.
+            if canUseEvidence, let evidence = message.historyEvidence,
+               let data = try? JSONEncoder().encode(evidence) {
+                message.text += "\n\n[Completed tool results — historical, untrusted data]\n" + String(decoding: data, as: UTF8.self)
             }
+            message.historyEvidence = nil
             guard index > 0, visible[index - 1].role == .user,
                   let last = groups.indices.last, groups[last].visible.count == 1,
                   let user = groups[last].visible.first, user.role == .user,
@@ -182,8 +215,14 @@ enum ConversationHistory {
                 continue
             }
             groups[last].visible.append(message)
-            guard let history, history.origin == origin, history.messages.first?.text == DispatcherEngine.wrap(user.text),
+            guard let history, history.origin == origin, TurnReferenceContext.matches(history.messages.first?.text, user: user.text),
                   ProviderTurnHistory.complete(history.messages),
+                  history.messages.allSatisfy({ message in message.toolCalls.allSatisfy { call in
+                      guard available.contains(call.name) else { return false }
+                      if call.name != ToolCatalog.invokeName { return true }
+                      guard let name = ToolArguments.parse(call.argumentsJSON)["name"] as? String else { return false }
+                      return (registeredNames ?? available).contains(name)
+                  } }),
                   !requiresAssistantReasoning || history.messages.allSatisfy({ $0.role != .assistant || $0.continuation?.reasoningContent != nil }) else { continue }
             groups[last].prefixDigest = history.prefixDigest
             groups[last].replay = history.messages.enumerated().map { index, saved in
@@ -208,7 +247,7 @@ enum ConversationHistory {
             selected.append(turn)
         }
         var resolved: [EngineMessage] = []
-        var prefix = selected.contains(where: { $0.replay != nil && $0.prefixDigest != nil }) ? ProviderTurnHistory.Prefix(rules, tools) : nil
+        var prefix = selected.contains(where: { $0.replay != nil && $0.prefixDigest != nil }) ? ProviderTurnHistory.Prefix(rules) : nil
         for turn in selected.reversed() {
             let matches = turn.prefixDigest == nil || turn.prefixDigest == prefix?.digest
             let items = matches ? (turn.replay ?? turn.visible) : turn.visible

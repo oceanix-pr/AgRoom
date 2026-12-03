@@ -92,8 +92,8 @@ enum CodingTaskOwner: Equatable, Sendable {
 }
 
 public final class CodingTaskStore: Sendable {
-    let databaseQueue: DatabaseQueue
-    public init(databaseQueue: DatabaseQueue) { self.databaseQueue = databaseQueue }
+    let databaseQueue: any DatabaseWriter
+    public init(databaseQueue: any DatabaseWriter) { self.databaseQueue = databaseQueue }
 
     public static func createSchema(_ db: Database) throws {
         try db.create(table: "coding_tasks", ifNotExists: true) { t in

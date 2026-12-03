@@ -1,30 +1,26 @@
 import Foundation
 import CryptoKit
 import GRDB
+import AVFoundation
 import Darwin
 
 public struct NoteMediaFileStamp: Sendable, Equatable {
-    public let bytes: Int
-    let device: UInt64
-    let inode: UInt64
-    let modifiedSeconds: Int
-    let modifiedNanos: Int
-    let changedSeconds: Int
-    let changedNanos: Int
+    private let file: FileIdentityStamp
+    public var bytes: Int { file.bytes }
+    var modifiedSeconds: Int { file.modifiedSeconds }
+    var modifiedNanos: Int { file.modifiedNanos }
+
     public static func read(_ url: URL) throws -> Self {
-        var value = stat()
-        guard lstat(url.path, &value) == 0 else { throw NoteStoreError.invalidContent }
-        return try validated(value)
+        try Self(try? FileIdentityStamp.read(url))
     }
+
     static func opened(_ descriptor: Int32) throws -> Self {
-        var value = stat()
-        guard fstat(descriptor, &value) == 0 else { throw NoteStoreError.invalidContent }
-        return try validated(value)
+        try Self(try? FileIdentityStamp.opened(descriptor))
     }
-    private static func validated(_ value: stat) throws -> Self {
-        guard value.st_mode & S_IFMT == S_IFREG,
-              value.st_nlink == 1, value.st_size > 0, value.st_size <= NoteStore.maximumFileBytes else { throw NoteStoreError.invalidContent }
-        return .init(bytes: Int(value.st_size), device: UInt64(value.st_dev), inode: UInt64(value.st_ino), modifiedSeconds: value.st_mtimespec.tv_sec, modifiedNanos: value.st_mtimespec.tv_nsec,changedSeconds: value.st_ctimespec.tv_sec,changedNanos: value.st_ctimespec.tv_nsec)
+
+    private init(_ stamp: FileIdentityStamp?) throws {
+        guard let stamp, stamp.bytes > 0, stamp.bytes <= NoteStore.maximumFileBytes else { throw NoteStoreError.invalidContent }
+        file = stamp
     }
 }
 
@@ -37,7 +33,7 @@ private actor NoteMediaReader {
         catch { Darwin.close(descriptor); throw error }
         file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
-    func next() throws -> Data { try file.read(upToCount: NoteStore.mediaChunkBytes) ?? Data() }
+    func next(limit: Int = NoteStore.mediaChunkBytes) throws -> Data { try file.read(upToCount: limit) ?? Data() }
     func verify(_ stamp: NoteMediaFileStamp) throws {
         guard try NoteMediaFileStamp.opened(file.fileDescriptor) == stamp else { throw NoteStoreError.conflict }
     }
@@ -45,6 +41,19 @@ private actor NoteMediaReader {
 }
 
 extension NoteStore {
+    public static func duration(of file: URL) async -> Double? {
+        guard NoteMedia.isRecording(file.lastPathComponent),
+              let seconds = try? await AVURLAsset(url: file).load(.duration).seconds, seconds.isFinite, seconds > 0 else { return nil }
+        return seconds
+    }
+
+    public func cacheDuration(_ duration: Double, noteID: UUID, mediaID: UUID) async throws {
+        guard duration.isFinite, duration > 0 else { return }
+        try await queue.maintenanceWrite { db in
+            try db.execute(sql: "UPDATE note_media SET duration = ? WHERE id = ? AND noteID = ? AND isReady = 1 AND duration IS NULL",
+                           arguments: [duration, mediaID.uuidString, noteID.uuidString])
+        }
+    }
     static let mediaChunkBytes = 4 * 1024 * 1024
     static func createMediaFileSchema(_ db: Database) throws {
         let columns = try db.columns(in: "note_media").map(\.name)
@@ -71,7 +80,7 @@ extension NoteStore {
     }
 
     /// A partial file is invisible. Every chunk is bounded; a changed source rolls back the import.
-    public func addMediaFile(id: UUID = UUID(), noteID: UUID, name: String, file: URL, publish: Bool = true) async throws {
+    public func addMediaFile(id: UUID = UUID(), noteID: UUID, name: String, file: URL, publish: Bool = true, expectedDigest: String? = nil) async throws {
         let stamp = try await Task.detached { try NoteMediaFileStamp.read(file) }.value
         let safeName = URL(fileURLWithPath: name).lastPathComponent
         guard !safeName.isEmpty else { throw NoteStoreError.invalidContent }
@@ -81,6 +90,7 @@ extension NoteStore {
         if let existing {
             guard existing.0 == noteID.uuidString, existing.1 == safeName, existing.3 == stamp.bytes else { throw NoteStoreError.conflict }
             let hash = try await Self.digest(file)
+            if let expectedDigest, expectedDigest != hash { throw NoteStoreError.conflict }
             if let expected = existing.2 { guard expected == hash else { throw NoteStoreError.conflict } }
             else { guard NoteMediaTranscriber.sourceHash(try await mediaData(noteID: noteID,id: id)) == hash else { throw NoteStoreError.conflict } }
             return
@@ -91,7 +101,8 @@ extension NoteStore {
         do {
             try await queue.maintenanceWrite { db in
                 try db.execute(sql: "DELETE FROM note_media WHERE id = ? AND noteID = ? AND name = ? AND isReady = 0 AND sha256 IS NULL AND (uploadUntil IS NULL OR uploadUntil <= ?)",arguments: [id.uuidString,noteID.uuidString,safeName,Date()])
-                try db.execute(sql: "INSERT INTO note_media (id,noteID,name,contents,byteCount,isReady,uploadOwner,uploadUntil) VALUES (?,?,?,X'',?,0,?,?)", arguments: [id.uuidString,noteID.uuidString,safeName,stamp.bytes,owner,Date().addingTimeInterval(120)])
+                try db.execute(sql: "INSERT INTO note_media (id,noteID,name,contents,byteCount,isReady,uploadOwner,uploadUntil) VALUES (?,?,?,X'',?,0,?,?) ON CONFLICT(id) DO NOTHING", arguments: [id.uuidString,noteID.uuidString,safeName,stamp.bytes,owner,Date().addingTimeInterval(120)])
+                guard db.changesCount == 1 else { throw NoteStoreError.conflict }
             }
             inserted = true
             var index = 0, count = 0, hash = SHA256()
@@ -111,11 +122,13 @@ extension NoteStore {
             }
             try await reader.verify(stamp)
             try await reader.close()
+            let duration = await Self.duration(of: file)
             guard count == stamp.bytes, try await Task.detached(operation: { try NoteMediaFileStamp.read(file) }).value == stamp else { throw NoteStoreError.conflict }
             try Task.checkCancellation()
             let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+            if let expectedDigest, expectedDigest != digest { throw NoteStoreError.conflict }
             try await queue.maintenanceWrite { db in
-                try db.execute(sql: "UPDATE note_media SET isReady = ?, sha256 = ?, uploadOwner = NULL, uploadUntil = NULL WHERE id = ? AND isReady = 0 AND uploadOwner = ?", arguments: [publish,digest,id.uuidString,owner])
+                try db.execute(sql: "UPDATE note_media SET isReady = ?, sha256 = ?, duration = ?, uploadOwner = NULL, uploadUntil = NULL WHERE id = ? AND isReady = 0 AND uploadOwner = ?", arguments: [publish,digest,duration,id.uuidString,owner])
                 guard db.changesCount == 1 else { throw NoteStoreError.conflict }
             }
         } catch {
@@ -159,13 +172,14 @@ extension NoteStore {
         }
     }
 
-    public static func digest(_ file: URL) async throws -> String {
+    public static func digest(_ file: URL, maximum: Int = NoteStore.maximumFileBytes) async throws -> String {
         let stamp = try NoteMediaFileStamp.read(file), reader = try NoteMediaReader(file, stamp: stamp)
+        guard stamp.bytes <= maximum else { throw NoteStoreError.tooLarge }
         var hash = SHA256(), count = 0
         do {
             while true {
                 try Task.checkCancellation()
-                let chunk = try await reader.next(); if chunk.isEmpty { break }
+                let chunk = try await reader.next(limit: 64 * 1024); if chunk.isEmpty { break }
                 count += chunk.count; guard count <= stamp.bytes else { throw NoteStoreError.conflict }; hash.update(data: chunk)
             }
             try await reader.verify(stamp)

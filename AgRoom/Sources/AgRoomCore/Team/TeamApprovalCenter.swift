@@ -126,7 +126,26 @@ public actor TeamApprovalCenter {
 
     private var pending: [UUID: Pending] = [:]
 
+    private var subscribers: [String: [UUID: AsyncStream<Int>.Continuation]] = [:]
+
     public init() {}
+
+    public func counts(space: String) -> AsyncStream<Int> {
+        let id = UUID()
+        let (stream, sink) = AsyncStream<Int>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        subscribers[space, default: [:]][id] = sink
+        sink.onTermination = { [weak self] _ in Task { await self?.unsubscribe(id, space: space) } }
+        sink.yield(pending.values.filter { $0.request.space == space }.count)
+        return stream
+    }
+
+    private func unsubscribe(_ id: UUID, space: String) { subscribers[space]?[id] = nil }
+
+    private func publish(_ space: String) {
+        guard let sinks = subscribers[space] else { return }
+        let count = pending.values.filter { $0.request.space == space }.count
+        for sink in sinks.values { sink.yield(count) }
+    }
 
     /// 挂起等待用户决定。超时/取消/拒绝都会返回明确结果。
     public func request(
@@ -141,6 +160,7 @@ public actor TeamApprovalCenter {
         }
         pending[id] = Pending(request: request, waiter: waiter, timeoutTask: timeoutTask)
 
+        publish(request.space)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 waiter.install(continuation)
@@ -167,6 +187,7 @@ public actor TeamApprovalCenter {
             return false
         }
         pending.removeValue(forKey: id)
+        publish(entry.request.space)
         entry.timeoutTask.cancel()
         entry.waiter.finish(approved ? .approved : .denied)
         return true
@@ -184,12 +205,14 @@ public actor TeamApprovalCenter {
 
     private func cancel(_ id: UUID) {
         guard let entry = pending.removeValue(forKey: id) else { return }
+        publish(entry.request.space)
         entry.timeoutTask.cancel()
         entry.waiter.finish(.cancelled)
     }
 
     private func expire(_ id: UUID) {
         guard let entry = pending.removeValue(forKey: id) else { return }
+        publish(entry.request.space)
         entry.timeoutTask.cancel()
         entry.waiter.finish(.expired)
     }

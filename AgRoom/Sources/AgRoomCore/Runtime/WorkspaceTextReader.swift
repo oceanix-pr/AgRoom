@@ -278,7 +278,7 @@ struct WorkspaceTextReader {
     }
 
     static func page(path: String, service: FileAreaService, args: [String: Any]) throws -> String {
-        let url = try service.resolveManaged(path)
+        let url = try service.resolveReadable(path)
         guard let supplied = FileAreaService.expandHome(path),
               physicalURL(supplied.standardizedFileURL).path
                 == physicalURL(url.standardizedFileURL).path else {
@@ -286,7 +286,7 @@ struct WorkspaceTextReader {
             // subsequently accept a caller-controlled link even when it stays inside the root.
             throw FileAreaService.AreaError.unsafePath
         }
-        let root = service.managedRoots
+        let root = service.readableRoots
             .map { $0.standardizedFileURL.resolvingSymlinksInPath() }
             .filter { url.path.hasPrefix($0.path == "/" ? "/" : $0.path + "/") }
             .max { $0.path.count < $1.path.count }

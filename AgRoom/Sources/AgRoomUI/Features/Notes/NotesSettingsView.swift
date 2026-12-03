@@ -32,7 +32,7 @@ struct NotesSettingsView: View {
                 .task {
                     await model.loadTranscriptionSettings()
                     refreshLists()
-                    do { providers = try await model.hub.providerService?.getAll() ?? [] } catch {
+                    do { providers = try await model.spaceScope.providerService?.getAll() ?? [] } catch {
                         model.report(error)
                     }
                     loading = false
@@ -65,7 +65,7 @@ struct NotesSettingsView: View {
                 Text(error).foregroundStyle(.red).padding(.horizontal, 16)
             }
         }
-        .disabled(loading || model.hub.spaceStore.current != model.space)
+        .disabled(loading || model.spaceScope.selectedSpace != model.space)
         .onChange(of: model.processingPreferences) { saved = false }
     }
 
@@ -86,6 +86,10 @@ struct NotesSettingsView: View {
 
         case .transcription:
             Section {
+                Picker(L.string("notes.mode"), selection: $model.professionalMode) {
+                    Text(L.string("notes.mode.standard")).tag(false)
+                    Text(L.string("notes.mode.pro")).tag(true)
+                }
                 Picker(
                     L.string("notes.transcription.settings"), selection: $model.transcriptionEngine
                 ) {

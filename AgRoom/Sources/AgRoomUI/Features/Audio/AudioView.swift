@@ -94,9 +94,10 @@ final class AudioPlayerModel {
 
 /// 音频页：播放器 + 语音转写（系统引擎，明示来源）+ 分段点击跳转播放位置
 public struct AudioView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
 
     @State private var playerModel = AudioPlayerModel()
+    @State private var recordedFile: URL?
     @State private var transcription = TranscriptionService()
     @State private var operation: Task<Void, Never>?
     @State private var startingRecording = false
@@ -109,7 +110,11 @@ public struct AudioView: View {
     @State private var showErrorAlert = false
 
     public init(hub: Hub) {
-        self.hub = hub
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current))
+    }
+
+    public init(spaceScope: SpaceScope) {
+        self.spaceScope = spaceScope
     }
 
     public var body: some View {
@@ -128,6 +133,7 @@ public struct AudioView: View {
         .onDisappear {
             operation?.cancel()
             playerModel.dispose()
+            releaseRecording()
             if let url = transcription.stopRecording() { try? FileManager.default.removeItem(at: url) }
         }
         .alert(L.string("common.error"), isPresented: $showErrorAlert) {
@@ -329,19 +335,24 @@ public struct AudioView: View {
     }
 
     /// 录音 → 停止后自动转写
+    private func releaseRecording() {
+        if let recordedFile { try? FileManager.default.removeItem(at: recordedFile) }
+        recordedFile = nil
+    }
+
     private func toggleRecording() {
         if isRecording {
             isRecording = false
             guard let url = transcription.stopRecording() else { return }
             isTranscribing = true
             let locale = TranscriptionService.supportedLocales[localeIndex].locale
+            recordedFile = url
+            playerModel.open(url: url)
             operation = Task {
-                defer { try? FileManager.default.removeItem(at: url) }
                 do {
                     let result = try await transcription.transcribeFile(at: url, locale: locale)
                     try Task.checkCancellation()
                     transcriptResult = result
-                    try? FileManager.default.removeItem(at: url)
                 } catch is CancellationError {
                 } catch {
                     errorMessage = L.actionableError(error, fallbackKey: "error.actionable.audio_transcribe")
@@ -350,6 +361,7 @@ public struct AudioView: View {
                 isTranscribing = false
             }
         } else {
+            if recordedFile != nil { playerModel.dispose(); releaseRecording() }
             startingRecording = true
             operation = Task {
                 defer { startingRecording = false }
@@ -358,7 +370,7 @@ public struct AudioView: View {
                     try Task.checkCancellation()
                     isRecording = true
                 } catch is CancellationError {
-                    _ = transcription.stopRecording()
+                    if let url = transcription.stopRecording() { try? FileManager.default.removeItem(at: url) }
                 } catch {
                     errorMessage = L.actionableError(error, fallbackKey: "error.actionable.audio_record")
                     showErrorAlert = true

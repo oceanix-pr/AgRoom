@@ -6,9 +6,8 @@ import Foundation
 public final class CloudProvider: @unchecked Sendable {
 
     /// 以下属性对同模块扩展（工具调用协议）开放，模块外不可见
-    let session: URLSession
-    private let ownsSession: Bool
-    private let sessionOwner: CloudProvider?
+    private let injectedSession: URLSession?
+    let transportSpace: AppSpace?
     private let dataPolicy: TaskDataPolicy
     let apiKey: String
     let endpoint: String
@@ -19,6 +18,7 @@ public final class CloudProvider: @unchecked Sendable {
     let usageRecorder: ProviderUsageRecorder?
     let parameterService: ModelParameterService?
     let parameterMode: ChatMode
+    var promptCachingEnabled: Bool { providerConfiguration.promptCachingEnabled }
     private let providerConfiguration: LLMProviderConfig
 
     public var displayDestination: String {
@@ -32,45 +32,15 @@ public final class CloudProvider: @unchecked Sendable {
     private static let contentStartDelimiter = "<<<内容开始>>>"
     private static let contentEndDelimiter = "<<<内容结束>>>"
 
-    public init(config: LLMProviderConfig, apiKey: String, usageRecorder: ProviderUsageRecorder? = nil, parameterService: ModelParameterService? = nil, parameterMode: ChatMode = .chat) {
-        self.parameterService = parameterService
-        self.parameterMode = parameterMode
-        self.providerConfiguration = config
-        self.providerID = config.id
-        self.usageRecorder = usageRecorder
-        self.apiKey = apiKey
-        // 端点规范化：被截断的路径（如 …/v1/chat/）在这里补齐，
-        // 使「检查可用模型」与「测试 / 对话」指向同一语义的端点
-        self.endpoint = Self.normalizedEndpoint(config.endpoint)
-        self.providerName = config.name
-        self.model = config.model
-        self.isAnthropic = config.isAnthropic
-
-        let loopback = URL(string: endpoint).map(EndpointSafety.isLoopback) == true
-        let urlConfig = loopback ? URLSessionConfiguration.ephemeral : .default
-        if loopback {
-            urlConfig.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
-                                                   "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0]
-            urlConfig.httpCookieStorage = nil
-            urlConfig.urlCredentialStorage = nil
-        }
-        // 空闲超时（相邻两次数据到达的间隔上限；流式期间每个 chunk 都会重置）。
-        // 思考型模型可能在首个 token 前静默推理数分钟，过短会误杀。
-        // 放宽到 1 小时：长生成宁可慢等不被掐断（代价：真断连要等满才报错）
-        urlConfig.timeoutIntervalForRequest = 3600
-        // 资源总时长上限：单次 HTTP 请求的硬上限。
-        // 一次 16k token 的技能包生成（含推理 + 慢速网关）极端可达数十分钟，
-        // 同步放宽到 1 小时，避免正常进行中的流式生成被整体掐断
-        urlConfig.timeoutIntervalForResource = 3600
-        self.session = URLSession(configuration: urlConfig)
-        self.sessionOwner = nil
-        self.dataPolicy = .configuredServices
-        self.ownsSession = true
+    public convenience init(config: LLMProviderConfig, apiKey: String, usageRecorder: ProviderUsageRecorder? = nil,
+                            parameterService: ModelParameterService? = nil, parameterMode: ChatMode = .chat, space: AppSpace? = nil) {
+        self.init(config: config, apiKey: apiKey, session: nil, usageRecorder: usageRecorder, parameterService: parameterService,
+                  parameterMode: parameterMode, space: space)
     }
 
-    /// 指定 URLSession 的初始化（测试用）：让回归用例用 URLProtocol 桩件驱动流式协议，
-    /// 从而验证「副作用工具在什么条件下会被拒绝执行」这类只能端到端观察的行为。
-    init(config: LLMProviderConfig, apiKey: String, session: URLSession, usageRecorder: ProviderUsageRecorder? = nil, parameterService: ModelParameterService? = nil, parameterMode: ChatMode = .chat, dataPolicy: TaskDataPolicy = .configuredServices, sessionOwner: CloudProvider? = nil) {
+    init(config: LLMProviderConfig, apiKey: String, session: URLSession?, usageRecorder: ProviderUsageRecorder? = nil,
+         parameterService: ModelParameterService? = nil, parameterMode: ChatMode = .chat,
+         dataPolicy: TaskDataPolicy = .configuredServices, space: AppSpace? = nil) {
         self.parameterService = parameterService
         self.parameterMode = parameterMode
         self.providerConfiguration = config
@@ -81,14 +51,9 @@ public final class CloudProvider: @unchecked Sendable {
         self.providerName = config.name
         self.model = config.model
         self.isAnthropic = config.isAnthropic
-        self.session = session
-        self.sessionOwner = sessionOwner
+        self.injectedSession = session
+        self.transportSpace = space ?? usageRecorder?.space ?? ProviderRequestContext.current?.space
         self.dataPolicy = dataPolicy
-        self.ownsSession = false
-    }
-
-    deinit {
-        if ownsSession { session.invalidateAndCancel() }
     }
 
     /// One receipt per actual HTTP attempt, including adaptation retries. No request body is retained.
@@ -141,6 +106,7 @@ public final class CloudProvider: @unchecked Sendable {
 
             switch httpResponse.statusCode {
             case 200...299:
+                await ProviderConcurrencyGate.shared.recordSuccess(endpoint)
                 let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
                 let counts = Self.usageCounts(json?["usage"] as? [String: Any], anthropic: isAnthropic)
                 progress.observe(json ?? [:], anthropic: isAnthropic)
@@ -151,6 +117,7 @@ public final class CloudProvider: @unchecked Sendable {
             case 404:
                 throw Self.endpointPathError
             case 429:
+                await ProviderConcurrencyGate.shared.recordRateLimit(endpoint)
                 throw LLMError.rateLimited
             default:
                 let errorMessage = Self.parseErrorMessage(data: data) ?? "Unknown error"
@@ -196,7 +163,7 @@ public final class CloudProvider: @unchecked Sendable {
             throw LLMError.configurationError(reason: error.localizedDescription)
         }
         let request: URLRequest
-        let bytes: URLSession.AsyncBytes
+        let bytes: HTTPBodyChunks
         let response: URLResponse
         var handedOffToStream = false
         let progress = ProviderUsageProgress()
@@ -231,17 +198,17 @@ public final class CloudProvider: @unchecked Sendable {
         }
 
         guard httpResponse.statusCode == 200 else {
+            if httpResponse.statusCode == 429 {
+                await ProviderConcurrencyGate.shared.recordRateLimit(providerKey)
+                throw LLMError.rateLimited
+            }
             if httpResponse.statusCode == 404 {
                 throw Self.endpointPathError
             }
             if httpResponse.statusCode == 401 {
                 throw LLMError.invalidAPIKey
             }
-            var errorData = Data()
-            for try await byte in bytes {
-                errorData.append(byte)
-                if errorData.count > 4096 { break }
-            }
+            let errorData = try await bytes.prefix(4096)
             let errorMessage = Self.parseErrorMessage(data: errorData) ?? "HTTP \(httpResponse.statusCode)"
             throw LLMError.networkError(statusCode: httpResponse.statusCode, message: errorMessage)
         }
@@ -254,22 +221,13 @@ public final class CloudProvider: @unchecked Sendable {
                 }
                 do {
                     if isAnthropic {
-                        var currentEvent = ""
                         var sawStop = false
                         var stopReason: String?
-                        for try await line in BoundedLLMLines(bytes: bytes) {
-                            try Task.checkCancellation()
-                            if let event = Self.sseEvent(line) {
-                                currentEvent = event
-                                continue
-                            }
-                            guard let jsonString = Self.sseData(line) else { continue }
-                            if currentEvent == "message_stop" {
-                                sawStop = true
-                                break
-                            }
-                            if let jsonData = jsonString.data(using: .utf8),
-                               let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+                        for try await frame in SSEFrameStream(chunks: bytes.chunks) {
+                            guard case .event(let name, let jsonData) = frame else { continue }
+                            if name == "message_stop" { sawStop = true; break }
+                            if let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+                                if json["type"] as? String == "message_stop" { sawStop = true; break }
                                 progress.observe(json, anthropic: isAnthropic)
                                 if let errorObject = json["error"] as? [String: Any] {
                                     let message = (errorObject["message"] as? String) ?? "stream returned an error event"
@@ -292,15 +250,10 @@ public final class CloudProvider: @unchecked Sendable {
                     } else {
                         var sawDone = false
                         var finishReason: String?
-                        for try await line in BoundedLLMLines(bytes: bytes) {
-                            try Task.checkCancellation()
-                            guard let jsonString = Self.sseData(line) else { continue }
-                            if jsonString == "[DONE]" {
-                                sawDone = true
-                                break
-                            }
-                            if let jsonData = jsonString.data(using: .utf8),
-                               let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+                        for try await frame in SSEFrameStream(chunks: bytes.chunks) {
+                            guard case .event(_, let jsonData) = frame else { continue }
+                            if jsonData == Data("[DONE]".utf8) { sawDone = true; break }
+                            if let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
                                 progress.observe(json, anthropic: isAnthropic)
                                 if let errorObject = json["error"] as? [String: Any] {
                                     let message = (errorObject["message"] as? String) ?? "stream returned an error event"
@@ -321,18 +274,19 @@ public final class CloudProvider: @unchecked Sendable {
                             throw LLMError.streamIncomplete(partialCharacters: 0)
                         }
                     }
+                    try Task.checkCancellation()
                     if let usageID {
                         let observed = progress.snapshot
                         await usageRecorder?.finish(id: usageID, input: observed.input, output: observed.output, status: "succeeded", details: observed)
                     }
+                    await ProviderConcurrencyGate.shared.recordSuccess(providerKey)
                     continuation.finish()
-                } catch is CancellationError {
+                } catch where error is CancellationError || Task.isCancelled || (error as? URLError)?.code == .cancelled {
                     if let usageID {
                         let observed = progress.snapshot
                         await usageRecorder?.finish(id: usageID, input: observed.input, output: observed.output, status: "cancelled", details: observed)
                     }
-                    // 消费方取消：正常终止流，不当作错误
-                    continuation.finish()
+                    continuation.finish(throwing: CancellationError())
                 } catch {
                     if let usageID {
                         let observed = progress.snapshot
@@ -417,20 +371,21 @@ public final class CloudProvider: @unchecked Sendable {
             throw TaskDataPolicyError.localModelRequired
         }
         guard effective != dataPolicy else { return self }
-        return CloudProvider(config: providerConfiguration, apiKey: apiKey, session: session, usageRecorder: usageRecorder,
-            parameterService: parameterService, parameterMode: parameterMode, dataPolicy: effective, sessionOwner: sessionOwner ?? self)
+        return CloudProvider(config: providerConfiguration, apiKey: apiKey, session: injectedSession, usageRecorder: usageRecorder,
+            parameterService: parameterService, parameterMode: parameterMode, dataPolicy: effective, space: transportSpace)
     }
 
-    func responseBytes(for request: URLRequest) async throws -> (URLSession.AsyncBytes, URLResponse) {
-        guard dataPolicy != .configuredServices else { return try await session.bytes(for: request) }
+    func responseBytes(for request: URLRequest) async throws -> (HTTPBodyChunks, URLResponse) {
         guard let origin = URL(string: endpoint), let destination = request.url,
-              ModelOriginDelegate.matches(destination, origin) else { throw TaskDataPolicyError.outsideModelOrigin }
-        return try await session.bytes(for: request, delegate: ModelOriginDelegate(origin: origin))
+              HTTPBodyChunks.Redirect.sameOrigin(origin).allows(destination) else { throw TaskDataPolicyError.outsideModelOrigin }
+        let key = ScopedHTTPTransportPool.Key(space: transportSpace ?? ProviderRequestContext.current?.space, url: origin, policy: .cloud)
+        let session = try injectedSession ?? ScopedHTTPTransportPool.shared.session(for: key)
+        return try await HTTPBodyChunks.open(request, session: session, limit: LLMResponseLimits.responseBytes, redirect: .sameOrigin(origin))
     }
 
-    func withParameterMode(_ mode: ChatMode) -> CloudProvider {
-        CloudProvider(config: providerConfiguration, apiKey: apiKey, session: session, usageRecorder: usageRecorder,
-                      parameterService: parameterService, parameterMode: mode, dataPolicy: dataPolicy, sessionOwner: sessionOwner ?? self)
+    func withParameterMode(_ mode: ChatMode, inheriting space: AppSpace? = nil) -> CloudProvider {
+        CloudProvider(config: providerConfiguration, apiKey: apiKey, session: injectedSession, usageRecorder: usageRecorder,
+                      parameterService: parameterService, parameterMode: mode, dataPolicy: dataPolicy, space: space ?? transportSpace)
     }
 
     public func modelParameters(mode: ChatMode, modelName: String = "", refreshIfNeeded: Bool = false) async throws -> ResolvedModelParameters {
@@ -635,22 +590,5 @@ public enum TaskDataPolicyError: LocalizedError {
         case .localModelRequired: "Choose a loopback model endpoint to use local-only processing."
         case .outsideModelOrigin: "The task only allows requests to its configured model origin."
         }
-    }
-}
-
-final class ModelOriginDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    let origin: URL
-    init(origin: URL) { self.origin = origin }
-
-    static func matches(_ candidate: URL, _ origin: URL) -> Bool {
-        func port(_ url: URL) -> Int? { url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80) }
-        return candidate.user == nil && candidate.password == nil && candidate.host != nil
-            && candidate.scheme?.lowercased() == origin.scheme?.lowercased()
-            && candidate.host?.lowercased() == origin.host?.lowercased() && port(candidate) == port(origin)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(request.url.map { Self.matches($0, origin) } == true ? request : nil)
     }
 }

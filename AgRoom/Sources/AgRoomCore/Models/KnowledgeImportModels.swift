@@ -51,6 +51,9 @@ public struct KnowledgeExtraction: Codable, Equatable, Sendable {
     public var warnings: [String]
     public var parser: String
     public var metadata: [String: String]
+    /// Preview-only bytes. Revisions store references; the asset table owns bytes.
+    public var pendingAssets: [KnowledgeAsset] = []
+    private enum CodingKeys: String, CodingKey { case title, blocks, warnings, parser, metadata }
     public var content: String { blocks.map(\.text).joined(separator: "\n\n") }
     public init(title: String, blocks: [KnowledgeBlock], warnings: [String] = [],
                 parser: String, metadata: [String: String] = [:]) {
@@ -63,7 +66,7 @@ public struct KnowledgeExtraction: Codable, Equatable, Sendable {
 }
 
 public enum KnowledgeImportError: String, Error, LocalizedError, Sendable {
-    case unsupported, unreadable, empty, tooLarge, encrypted, archiveInvalid, encoding,
+    case unsupported, unreadable, empty, tooLarge, imageLimit, encrypted, archiveInvalid, encoding,
          targetMissing, changed, conflict, converterMissing, speechUnavailable, mediaUnsupported,
          permission, sourceMissing, corrupt, timedOut
     public var errorDescription: String? { "knowledge.import.error.\(rawValue)" }
@@ -163,6 +166,7 @@ public struct KnowledgeImportTask: Codable, Equatable, Identifiable, Sendable {
     public var state: State = .queued
     public var errorCode: String?
     public var revisionID: UUID?
+    public var retainedImageBytes: Int? = nil
     public var updatedAt = Date()
     public var isFinished: Bool { [.committed, .skipped].contains(state) }
 }

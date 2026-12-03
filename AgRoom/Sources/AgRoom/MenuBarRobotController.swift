@@ -16,6 +16,7 @@ final class MenuBarRobotController: NSObject, NSMenuDelegate {
     private var backgroundNeedsAttention = false
     private var animationsEnabled = true
     private var reducedMotion = false
+    private var lastWakeUptime = -Double.infinity
     private var screenAsleep = false
     private var menuOpen = false
     private var stopped = false
@@ -120,8 +121,11 @@ final class MenuBarRobotController: NSObject, NSMenuDelegate {
             restartAnimation()
         }
         let status = L.string(NotesRecordingStatus.shared.anyRecording ? "notes.recording" : state.localizationKey)
-        button?.toolTip = "\(L.string("app.name")) · \(status)"
-        button?.setAccessibilityLabel("\(L.string("app.name")) · \(status)")
+        let label = "\(L.string("app.name")) · \(status)"
+        if button?.toolTip != label {
+            button?.toolTip = label
+            button?.setAccessibilityLabel(label)
+        }
 
         if state == .ready {
             if idleTask == nil {
@@ -139,7 +143,8 @@ final class MenuBarRobotController: NSObject, NSMenuDelegate {
     }
 
     private func wake() {
-        machine.wake(at: ProcessInfo.processInfo.systemUptime)
+        lastWakeUptime = ProcessInfo.processInfo.systemUptime
+        machine.wake(at: lastWakeUptime)
         idleTask?.cancel()
         idleTask = nil
         refresh()
@@ -255,7 +260,10 @@ final class MenuBarRobotController: NSObject, NSMenuDelegate {
             }
         }
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
-            Task { @MainActor in self?.wake() }
+            MainActor.assumeIsolated {
+                guard let self, self.state == .sleeping || ProcessInfo.processInfo.systemUptime - self.lastWakeUptime >= 3 else { return }
+                self.wake()
+            }
             return event
         }
     }

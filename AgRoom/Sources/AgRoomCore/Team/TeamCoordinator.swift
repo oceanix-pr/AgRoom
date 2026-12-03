@@ -14,7 +14,7 @@ public actor TeamCoordinator {
     private let eventContinuation: AsyncStream<TeamTaskEvent>.Continuation
     private let taskID: UUID
     public let space: AppSpace
-    private let plan: TeamPlan
+    private var plan: TeamPlan
     private let budget: TeamBudget
     private let blackboard: TeamBlackboard
     private let factory: any TeamWorkerFactory
@@ -22,6 +22,7 @@ public actor TeamCoordinator {
     private let verifier: (any TeamVerifier)?
     private let progressCenter: TeamProgressCenter
     private let onReport: TeamReportObserver?
+    private let onPlanChanged: (@Sendable (TeamPlan) async -> Void)?
     private let parentBudget: ExecutionBudgetLedger?
     private let inheritedDeadline: Date?
     private var startedAt = Date()
@@ -44,7 +45,8 @@ public actor TeamCoordinator {
         maxSubtasks: Int = TeamPlanValidator.maximumSubtasks,
         onReport: TeamReportObserver? = nil,
         parentBudget: ExecutionBudgetLedger? = nil,
-        deadline: Date? = nil
+        deadline: Date? = nil,
+        onPlanChanged: (@Sendable (TeamPlan) async -> Void)? = nil
     ) {
         self.taskID = taskID
         self.space = space
@@ -56,6 +58,7 @@ public actor TeamCoordinator {
         self.progressCenter = progressCenter
         self.maxSubtasks = maxSubtasks
         self.onReport = onReport
+        self.onPlanChanged = onPlanChanged
         self.parentBudget = parentBudget
         self.inheritedDeadline = deadline
         let (stream, continuation) = AsyncStream.makeStream(
@@ -99,6 +102,7 @@ public actor TeamCoordinator {
             runTask = nil
             return report
         } catch {
+            await blackboard.removeAll(for: taskID)
             runTask = nil
             throw error
         }
@@ -108,6 +112,9 @@ public actor TeamCoordinator {
 
     private func execute() async throws -> TeamTaskReport {
         do {
+            plan = try plan.preparingWorkflow()
+            try TeamPlanValidator.validate(plan, budget: budget, maxSubtasks: maxSubtasks)
+            plan = try await factory.preparePlan(plan)
             try TeamPlanValidator.validate(plan, budget: budget, maxSubtasks: maxSubtasks)
         } catch {
             status = .failed
@@ -125,12 +132,13 @@ public actor TeamCoordinator {
         // 局部常量：Worker 任务只捕获 Sendable 值，避免把 actor 的隔离状态带进子任务。
         let factory = self.factory
         let taskID = self.taskID
-        let plan = self.plan
+        var plan = self.plan
         let budget = self.budget
         let blackboard = self.blackboard
         let verifier = self.verifier
         let progressCenter = self.progressCenter
         let onReport = self.onReport
+        let onPlanChanged = self.onPlanChanged
         let startedAt = self.startedAt
         let maxConcurrency = min(
             plan.maxConcurrency,
@@ -151,6 +159,7 @@ public actor TeamCoordinator {
 
         var pending = Set(plan.subtasks.map(\.id))
         var succeeded = Set<UUID>()
+        var skipped = Set<UUID>()
         var finished = Set<UUID>()
         var results: [UUID: TeamSubtaskResult] = [:]
         var reports: [UUID: TeamSubtaskReport] = [:]
@@ -162,6 +171,27 @@ public actor TeamCoordinator {
         var runningWorkers = 0
         var runningSubtasks = Set<UUID>()
         var budgetExceeded = false
+
+        if let checkpoint = plan.reuseCheckpoint {
+            let reusable = checkpoint.reusableSubtaskIDs(in: plan)
+            for stage in plan.subtasks where reusable.contains(stage.id) {
+                guard let previous = checkpoint.subtasks.first(where: { $0.id == stage.id }) else { continue }
+                let originals = checkpoint.artifacts.filter { $0.subtaskID == stage.id }
+                let drafts = originals.map { TeamArtifactDraft(kind: $0.kind, title: $0.title, content: $0.content) }
+                let committed = await blackboard.commit(taskID: taskID, subtaskID: stage.id,
+                    producer: previous.assignment?.name ?? stage.role.rawValue, drafts: drafts)
+                artifactsBySubtask[stage.id] = committed
+                pending.remove(stage.id); succeeded.insert(stage.id); finished.insert(stage.id)
+                results[stage.id] = TeamSubtaskResult(subtaskID: stage.id, summary: previous.summary,
+                    artifacts: drafts, evidence: previous.evidence)
+                var reused = TeamSubtaskReport(id: stage.id, title: stage.title, role: stage.role.rawValue,
+                    outcome: .succeeded, summary: previous.summary, artifacts: committed.map(\.ref), evidence: previous.evidence)
+                reused.assignment = previous.assignment
+                reused.reusedFromTaskID = checkpoint.sourceTaskID
+                reused.observedAt = previous.observedAt ?? checkpoint.observedAt
+                reports[stage.id] = reused
+            }
+        }
 
         // 任务板先看到“已启动”的记录；运行中每个子任务结束后再刷新一次快照。
         if let onReport {
@@ -216,7 +246,7 @@ public actor TeamCoordinator {
                     changed = false
                     for subtask in plan.subtasks where pending.contains(subtask.id) {
                         let dependencies = Set(subtask.dependsOn)
-                        guard dependencies.contains(where: { finished.contains($0) && !succeeded.contains($0) }) else {
+                        guard dependencies.contains(where: { finished.contains($0) && !succeeded.contains($0) && !skipped.contains($0) }) else {
                             continue
                         }
                         pending.remove(subtask.id)
@@ -236,11 +266,35 @@ public actor TeamCoordinator {
 
                 let ready = plan.subtasks.filter { subtask in
                     pending.contains(subtask.id)
-                        && Set(subtask.dependsOn).isSubset(of: succeeded)
+                        && Set(subtask.dependsOn).isSubset(of: succeeded.union(skipped))
                 }
                 var capacity = maxConcurrency - runningWorkers
                 for subtask in ready {
                     guard capacity > 0 else { break }
+                    let ancestors = plan.upstreamSubtaskIDs(for: subtask)
+                    let inputs = plan.subtasks.filter { ancestors.contains($0.id) }
+                        .flatMap { artifactsBySubtask[$0.id] ?? [] }
+                    var shouldRun = subtask.dependsOn.isEmpty || !Set(subtask.dependsOn).isSubset(of: skipped)
+                    var conditionError: String?
+                    if let condition = subtask.runCondition, shouldRun {
+                        if skipped.contains(condition.subtaskID) { shouldRun = false }
+                        else {
+                            do { shouldRun = try condition.evaluate(artifacts: inputs) }
+                            catch { conditionError = "The branch decision artifact could not be evaluated."; shouldRun = false }
+                        }
+                    }
+                    if !shouldRun {
+                        let outcome: TeamSubtaskOutcome = conditionError == nil ? .skipped : .failed
+                        let summary = conditionError ?? "Skipped because this workflow branch was not selected."
+                        pending.remove(subtask.id); finished.insert(subtask.id)
+                        if outcome == .skipped { skipped.insert(subtask.id) }
+                        results[subtask.id] = TeamSubtaskResult(subtaskID: subtask.id, outcome: outcome, summary: summary)
+                        reports[subtask.id] = TeamSubtaskReport(id: subtask.id, title: subtask.title,
+                            role: subtask.role.rawValue, outcome: outcome, summary: summary)
+                        if conditionError != nil { errors.append("\(subtask.title): \(summary)") }
+                        eventSink(.subtaskFinished(taskID: taskID, subtaskID: subtask.id, outcome: outcome, summary: summary))
+                        continue
+                    }
                     if let limit = budget.maxTokens {
                         guard subtask.estimatedTokens <= limit - usage.tokens - reservedTokens else {
                             pending.remove(subtask.id)
@@ -257,7 +311,6 @@ public actor TeamCoordinator {
                         }
                         reservedTokens += subtask.estimatedTokens
                     }
-                    let inputs = subtask.dependsOn.flatMap { artifactsBySubtask[$0] ?? [] }
                     pending.remove(subtask.id)
                     runningWorkers += 1
                     runningSubtasks.insert(subtask.id)
@@ -269,11 +322,12 @@ public actor TeamCoordinator {
                         role: subtask.role.rawValue,
                         agent: subtask.assignee ?? subtask.role.rawValue
                     ))
+                    let workerPlan = plan
                     group.addTask {
                         await Self.runWorker(
                             factory: factory,
                             taskID: taskID,
-                            plan: plan,
+                            plan: workerPlan,
                             subtask: subtask,
                             inputs: inputs,
                             budget: budget,
@@ -284,6 +338,7 @@ public actor TeamCoordinator {
 
                 if runningWorkers == 0 {
                     if pending.isEmpty { break }
+                    if !ready.isEmpty { continue }
                     // 走到这里说明剩余节点依赖未满足且没有被上面的 blocked 逻辑覆盖；
                     // 保守收尾，避免调度器死循环。
                     for id in pending {
@@ -382,6 +437,8 @@ public actor TeamCoordinator {
                         summary: message
                     ))
                 }
+                reports[subtask.id]?.assignment = completion.result?.assignment
+                reports[subtask.id]?.observedAt = Date()
                 if let onReport {
                     let snapshot = Self.makeReport(
                         taskID: taskID,
@@ -430,38 +487,107 @@ public actor TeamCoordinator {
             }
         }
 
-        let allSucceeded = plan.subtasks.allSatisfy { results[$0.id]?.outcome == .succeeded }
+        var allSucceeded = !succeeded.isEmpty && plan.subtasks.allSatisfy {
+            results[$0.id]?.outcome == .succeeded || results[$0.id]?.outcome == .skipped
+        }
 
         // 独立验证：只在全部子任务成功且未取消/未超预算时执行。
         // 验证者的 token 用量进入任务账本；结论失败或格式不可解析都按失败处理。
         var verification: TeamVerification?
         if !cancelRequested, !budgetExceeded, allSucceeded, let verifier {
             await budgetLedger.releaseVerificationReserve()
-            let artifactsForVerifier = await blackboard.artifacts(for: taskID)
-            let subtaskReports = plan.subtasks.compactMap { reports[$0.id] }
-            do {
-                verification = try await TaskDeadline.run(until: budgetLedger.deadline) { [plan, taskID] in
-                    await verifier.verify(taskID: taskID, plan: plan, artifacts: artifactsForVerifier,
-                                          subtasks: subtaskReports, budgetLedger: budgetLedger)
+            while true {
+                status = .verifying
+                let artifactsForVerifier = await blackboard.artifacts(for: taskID)
+                let subtaskReports = plan.subtasks.compactMap { reports[$0.id] }
+                await onReport?(Self.makeReport(taskID: taskID, plan: plan, status: .verifying,
+                    reports: reports, artifacts: artifactsForVerifier, usage: usage,
+                    openQuestions: openQuestions, errors: errors, startedAt: startedAt, finishedAt: Date(), verification: nil))
+                do {
+                    verification = try await TaskDeadline.run(until: budgetLedger.deadline) { [plan, taskID] in
+                        await verifier.verify(taskID: taskID, plan: plan, artifacts: artifactsForVerifier,
+                                              subtasks: subtaskReports, budgetLedger: budgetLedger)
+                    }
+                } catch {
+                    budgetExceeded = true
+                    errors.append("Verification exceeded the task deadline or was cancelled.")
+                    break
                 }
-            } catch {
-                budgetExceeded = true
-                errors.append("Verification exceeded the task deadline or was cancelled.")
-            }
-            if let verification {
-                usage = usage.adding(verification.usage)
-                if !verification.passed {
-                    errors.append("Verification failed: \(verification.summary)")
-                }
+                if let verdict = verification { usage = usage.adding(verdict.usage) }
+                if Task.isCancelled { cancelRequested = true; break }
                 if budget.maxTokens.map({ usage.tokens > $0 }) == true || usage.toolCalls > budget.maxToolCalls {
                     budgetExceeded = true
                     errors.append("Task budget exceeded after verification.")
+                    break
                 }
+                let round = plan.automaticRevisionCount ?? 0
+                guard let verdict = verification, verdict.rejectedDeliverables,
+                      round < (plan.automation?.maxRevisionRounds ?? 0), plan.subtasks.count < maxSubtasks else { break }
+
+                let previousSinks = plan.deliverableSubtaskIDs
+                var editor = TeamSubtask(title: "Automatic revision \(round + 1)", objective: plan.goal,
+                    role: .synthesizer, dependsOn: plan.subtasks.filter { previousSinks.contains($0.id) }.map(\.id),
+                    acceptance: plan.acceptance, estimatedTokens: plan.subtasks.map(\.estimatedTokens).max() ?? 12_000)
+                editor.revisionRound = round + 1
+                editor.repairMaterial = TeamRevision(reviewSummary: verdict.summary, issues: verdict.issues,
+                    material: TeamReviewMaterial(subtasks: subtaskReports, artifacts: artifactsForVerifier), openQuestions: openQuestions)
+                if plan.workflow == .parallel { plan.originalWorkflow = .parallel; plan.workflow = .custom }
+                plan.subtasks.append(editor)
+                plan.automaticRevisionCount = round + 1
+                plan.checks = plan.checks?.map { check in
+                    var moved = check
+                    if let id = moved.subtaskID, previousSinks.contains(id) { moved.subtaskID = editor.id }
+                    return moved
+                }
+                do {
+                    plan = try await factory.preparePlan(plan.preparingWorkflow())
+                    try TeamPlanValidator.validate(plan, budget: budget, maxSubtasks: maxSubtasks)
+                } catch {
+                    allSucceeded = false
+                    errors.append("Automatic revision could not be prepared.")
+                    break
+                }
+                self.plan = plan
+                await onPlanChanged?(plan)
+                guard let preparedEditor = plan.subtasks.last else { break }
+                status = .running
+                await onReport?(Self.makeReport(taskID: taskID, plan: plan, status: .running, reports: reports,
+                    artifacts: artifactsForVerifier, usage: usage, openQuestions: openQuestions, errors: errors,
+                    startedAt: startedAt, finishedAt: Date(), verification: verification))
+                let completion: WorkerCompletion
+                do {
+                    completion = try await TaskDeadline.run(until: budgetLedger.deadline) { [plan, taskID] in
+                        await Self.runWorker(factory: factory, taskID: taskID, plan: plan, subtask: preparedEditor,
+                            inputs: artifactsForVerifier, budget: budget, budgetLedger: budgetLedger)
+                    }
+                } catch {
+                    budgetExceeded = true
+                    errors.append("Automatic revision exceeded the task deadline or was cancelled.")
+                    break
+                }
+                if Task.isCancelled { cancelRequested = true; break }
+                guard let result = completion.result else {
+                    allSucceeded = false
+                    reports[preparedEditor.id] = TeamSubtaskReport(id: preparedEditor.id, title: preparedEditor.title,
+                        role: preparedEditor.role.rawValue, outcome: .failed, summary: "Automatic revision did not complete.")
+                    break
+                }
+                usage = usage.adding(result.usage)
+                let committed = await blackboard.commit(taskID: taskID, subtaskID: preparedEditor.id,
+                    producer: completion.workerName, drafts: result.artifacts)
+                var revisedReport = TeamSubtaskReport(id: preparedEditor.id, title: preparedEditor.title,
+                    role: preparedEditor.role.rawValue, outcome: result.outcome, summary: result.summary,
+                    artifacts: committed.map(\.ref), evidence: result.evidence, usage: result.usage)
+                revisedReport.assignment = result.assignment; revisedReport.observedAt = Date()
+                reports[preparedEditor.id] = revisedReport
+                results[preparedEditor.id] = result
+                openQuestions.append(contentsOf: result.openQuestions)
+                allSucceeded = result.outcome == .succeeded
+                if !allSucceeded { break }
             }
-            if Task.isCancelled {
-                cancelRequested = true
-            }
+            if let verification, !verification.passed { errors.append("Verification failed: \(verification.summary)") }
         }
+        if Task.isCancelled { cancelRequested = true }
         let finishedAt = Date()
 
         let finalStatus: TeamTaskStatus
@@ -484,7 +610,7 @@ public actor TeamCoordinator {
         let uniqueErrors = Self.unique(errors)
         let orderedReports = plan.subtasks.compactMap { reports[$0.id] }
 
-        let report = TeamTaskReport(
+        var report = TeamTaskReport(
             taskID: taskID,
             goal: plan.goal,
             status: finalStatus,
@@ -498,9 +624,15 @@ public actor TeamCoordinator {
             verification: verification,
             estimatedTokens: plan.estimatedTokens
         )
+        report.sourceVersion = plan.sourceVersion
+        report.budgetCheckpoint = budgetLedger.checkpoint
+        report.finalDeliverableSubtaskIDs = Array(plan.deliverableSubtaskIDs)
+        report.checks = verification?.checks ?? TeamDeterministicAcceptance.evaluate(plan: plan,
+            artifacts: artifacts, subtasks: orderedReports)
         status = finalStatus
         await progressCenter.clear(taskID: taskID)
         await onReport?(report)
+        await blackboard.removeAll(for: taskID)
         eventSink(.finished(report))
         eventContinuation.finish()
         return report
@@ -538,6 +670,10 @@ public actor TeamCoordinator {
             var result = try await worker.run()
             try Task.checkCancellation()
             result.subtaskID = subtask.id
+            if result.outcome == .skipped {
+                result.outcome = .failed
+                result.summary = "Only the coordinator may skip a workflow branch."
+            }
             result.usage.duration = Date().timeIntervalSince(started)
             if result.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 result.summary = "Worker returned no summary."
@@ -588,7 +724,7 @@ public actor TeamCoordinator {
         finishedAt: Date,
         verification: TeamVerification?
     ) -> TeamTaskReport {
-        TeamTaskReport(
+        var report = TeamTaskReport(
             taskID: taskID,
             goal: plan.goal,
             status: status,
@@ -602,6 +738,10 @@ public actor TeamCoordinator {
             verification: verification,
             estimatedTokens: plan.estimatedTokens
         )
+        report.sourceVersion = plan.sourceVersion
+        report.finalDeliverableSubtaskIDs = Array(plan.deliverableSubtaskIDs)
+        report.checks = verification?.checks ?? TeamDeterministicAcceptance.evaluate(plan: plan, artifacts: artifacts, subtasks: report.subtasks)
+        return report
     }
 
     private static func unique(_ values: [String]) -> [String] {

@@ -9,6 +9,15 @@ struct MarkdownSourceContext: Hashable, Sendable {
     var baseURL: URL?
     var allowedRoots: [URL] = []
     var forbiddenRoots: [URL] = []
+    var knowledgeAssets: KnowledgeAssetReader?
+
+    func includingKnowledgeAssets(_ reader: KnowledgeAssetReader?) -> Self {
+        var context = self; context.knowledgeAssets = reader; return context
+    }
+
+    static func knowledgeHistory(service: KnowledgeHistoryService, itemID: UUID) -> Self {
+        Self(allowsRemoteMedia: false, spaceID: service.space.rawValue, knowledgeAssets: service.assetReader(itemID: itemID))
+    }
 
     @MainActor
     static func scoped(to space: AppSpace, baseURL: URL? = nil, additionalRoots: [URL] = []) -> Self {
@@ -186,6 +195,10 @@ actor MarkdownImageLoader {
 
     func load(_ source: String, context: MarkdownSourceContext) async throws -> Data {
         try Task.checkCancellation()
+        if source.lowercased().hasPrefix("knowledge-asset:") {
+            guard let reader = context.knowledgeAssets else { throw MarkdownResourceError.denied }
+            return try await reader.read(source)
+        }
         let url = try context.resolveImage(source)
         if url.isFileURL {
             let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])

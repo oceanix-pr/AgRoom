@@ -4,6 +4,12 @@ import Foundation
 
 /// 智体（子 Agent）模型：存在于单一空间内，可被调度 Agent 编排调用
 public struct Agent: Codable, Identifiable, Equatable, Sendable {
+    public enum SkillAccessMode: String, Codable, CaseIterable, Sendable {
+        case all
+        case selected
+        case noSkills = "none"
+    }
+
     public let id: UUID
     public var name: String
     /// 昵称（选填）：UI 与委派名册中的显示名；空则显示 name
@@ -23,7 +29,9 @@ public struct Agent: Codable, Identifiable, Equatable, Sendable {
     /// 委派任务给该智体时，是否自动附带知识库相关条目（按智体开关，P2）
     public var knowledgeEnabled: Bool
     public var isEnabled: Bool
-    /// 挂载的技能名列表（空 = 不限制，全部可用技能；非空 = 仅列出的技能对智体开放）
+    /// 技能范围由独立模式表达，取消最后一个勾选不会扩大为全部技能。
+    public var skillAccessMode: SkillAccessMode
+    /// selected 模式允许的技能名；all / none 模式不使用此名单。
     public var skillNames: [String]
     public var createdAt: Date
     public var updatedAt: Date
@@ -46,7 +54,8 @@ public struct Agent: Codable, Identifiable, Equatable, Sendable {
         providerID: UUID? = nil,
         knowledgeEnabled: Bool = true,
         isEnabled: Bool = true,
-        skillNames: [String] = []
+        skillNames: [String] = [],
+        skillAccessMode: SkillAccessMode? = nil
     ) {
         self.id = id
         self.name = name
@@ -61,6 +70,7 @@ public struct Agent: Codable, Identifiable, Equatable, Sendable {
         self.knowledgeEnabled = knowledgeEnabled
         self.isEnabled = isEnabled
         self.skillNames = skillNames
+        self.skillAccessMode = skillAccessMode ?? (skillNames.isEmpty ? .all : .selected)
         self.createdAt = Date()
         self.updatedAt = Date()
     }
@@ -72,7 +82,7 @@ public struct Agent: Codable, Identifiable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, nickname, icon, description, systemPrompt, personality, speakingStyle, modelName
-        case knowledgeEnabled, isEnabled, skillNames, createdAt, updatedAt, providerID
+        case knowledgeEnabled, isEnabled, skillNames, skillAccessMode, createdAt, updatedAt, providerID
     }
 
     public init(from decoder: Decoder) throws {
@@ -90,17 +100,29 @@ public struct Agent: Codable, Identifiable, Equatable, Sendable {
         knowledgeEnabled = try c.decode(Bool.self, forKey: .knowledgeEnabled)
         isEnabled = try c.decode(Bool.self, forKey: .isEnabled)
         skillNames = try c.decodeIfPresent([String].self, forKey: .skillNames) ?? []
+        // 缺字段的旧配置保持原语义；未知的新模式失败关闭，不能隐式开放全部技能。
+        if let rawMode = try c.decodeIfPresent(String.self, forKey: .skillAccessMode) {
+            skillAccessMode = SkillAccessMode(rawValue: rawMode) ?? .noSkills
+        } else {
+            skillAccessMode = skillNames.isEmpty ? .all : .selected
+        }
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         updatedAt = try c.decode(Date.self, forKey: .updatedAt)
     }
 
-    /// 人设提示词片段：性格 + 说话风格 + 招呼语规则。
+    public func permitsSkill(named name: String) -> Bool {
+        switch skillAccessMode {
+        case .all: return true
+        case .selected: return skillNames.contains(name)
+        case .noSkills: return false
+        }
+    }
+
+    /// 人设只影响自然语言表达，不能干扰任务格式、语言或工具协议。
     /// 未设置任何性格/风格时返回空串（不注入，行为与旧版一致）。
-    /// 招呼语要求：每次回答以一句含名字、表达"来帮您"之意的问候开场，
-    /// 措辞每次不同且贴合性格（由模型即兴变化，而非固定模板）
     public var personaPromptFragment: String {
         guard !personality.isEmpty || !speakingStyle.isEmpty else { return "" }
-        var lines = ["\n\n## Persona"]
+        var lines = ["\n\n## Persona", "Your display name: \(displayName)."]
         if !personality.isEmpty {
             lines.append("Your personality: \(personality). Let it shape your tone, word choice and warmth.")
         }
@@ -109,23 +131,16 @@ public struct Agent: Codable, Identifiable, Equatable, Sendable {
         }
         lines.append(
             """
-            SIGNATURE GREETING (mandatory on EVERY response): begin with ONE short Chinese greeting line \
-            that includes your name "\(displayName)" and conveys "来帮您" (here to help you). \
-            Vary the wording every time — never repeat an earlier greeting verbatim — \
-            and phrase it to match your personality, e.g. 严谨 → "我是\(displayName)，来帮您处理。"; \
-            可爱 → "\(displayName)来帮您啦～"; 幽默 → "\(displayName)这就来帮您搞定！". \
-            After the greeting, answer the task directly.
+            Apply this persona only to natural-language phrasing. Follow the task's requested \
+            language and output format. Return delegated results directly without a greeting \
+            or self-introduction. Never add persona text to JSON, code, or tool arguments.
             """
         )
         return lines.joined(separator: "\n")
     }
 
-    /// 作为调度 Agent 工具时的工具名（ASCII 安全）
+    /// 工具身份绑定持久 UUID：同名、中文名、长名称及改名均不会影响路由。
     public var toolName: String {
-        let slug = name
-            .lowercased()
-            .map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "_" }
-            .reduce(into: "") { $0.append($1) }
-        return "agent_\(String(slug.prefix(40)))"
+        "agent_" + id.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
 }

@@ -54,19 +54,14 @@ struct RepositorySymbolsTool: DispatcherTool {
         }
         if !native(argumentsJSON) { return try await fallback(symbol: symbol, path: path, action: action, reason: "text_requested") }
         guard url.pathExtension == "swift" else { return try await fallback(symbol: symbol, path: path, action: action, reason: "unsupported_language") }
-        // Internal run storage is fixed by space, separate from the model's scoped readers.
-        let storage = FileAreaService(baseDirectory: reader.service.baseDirectory)
-        let requestedTemporary = storage.defaultChatRoot(for: space).appendingPathComponent(".agroom-lsp/\(UUID().uuidString)")
-        let temporary = try storage.resolveManaged(requestedTemporary.path)
-        guard temporary.path == requestedTemporary.standardizedFileURL.path else { throw FileAreaService.AreaError.unsafePath }
-        for directory in [temporary.appendingPathComponent("home"), temporary.appendingPathComponent("tmp")] {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            throw FileAreaService.AreaError.unsafePath
         }
-        defer { try? FileManager.default.removeItem(at: temporary) }
+        let caches = support.appendingPathComponent("AgRoom").appendingPathComponent(space.rawValue).appendingPathComponent("caches")
         let method = action == "read_symbol" ? "textDocument/documentSymbol" : action == "definitions" ? "textDocument/definition" : "textDocument/references"
         let raw: Data
         do { raw = try await query(.init(root: reader.root, file: url, text: text, method: method,
-            line: line - 1, character: column - 1, temporary: temporary)) }
+            line: line - 1, character: column - 1, space: space, cacheRoot: caches)) }
         catch is CancellationError { throw CancellationError() }
         catch { return try await fallback(symbol: symbol, path: path, action: action, reason: "language_service_unavailable") }
         try Task.checkCancellation()

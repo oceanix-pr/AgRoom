@@ -15,39 +15,44 @@ public enum NativeAppLifecycle {
 final class NativeAppWindowCoordinator: NSObject, NSWindowDelegate {
     static let shared = NativeAppWindowCoordinator()
     private struct Key: Hashable { let space: AppSpace; let appID: String }
-    private final class Entry {
+    @MainActor private final class Entry {
         let window: NSWindow
         let model: NativeAppRuntime
+        let toolbar: NativeAppToolbar
         var closing = false
         var deciding = false
         var activationID = UUID()
         var activationTask: Task<Void, Never>?
-        init(window: NSWindow, model: NativeAppRuntime) { self.window = window; self.model = model }
+        init(window: NSWindow, model: NativeAppRuntime) {
+            self.window = window; self.model = model
+            toolbar = NativeAppToolbar(model: model)
+            toolbar.install(in: window)
+        }
     }
     private var entries: [Key: Entry] = [:]
     override init() { super.init() }
 
-    func open(snapshot: NativeAppSnapshot, space: AppSpace, hub: Hub) throws {
-        guard hub.spaceStore.current == space else { throw NativeAppError(.unavailable) }
-        guard let store = hub.makeNativeAppStore(for: space), let resources = hub.makeNativeAppResources(for: space) else {
+    func open(snapshot: NativeAppSnapshot, space: AppSpace, spaceScope: SpaceScope) throws {
+        guard spaceScope.isCurrent && spaceScope.space == space else { throw NativeAppError(.unavailable) }
+        guard let store = spaceScope.makeNativeAppStore(), let resources = spaceScope.makeNativeAppResources() else {
             throw NativeAppError(.unavailable)
         }
         _ = try open(snapshot: snapshot, space: space, store: store, resources: resources,
             scriptReviewer: { request in
-                guard let provider = try await hub.makeActiveProvider(for: space, source: "app-code-review") else { return .unavailable }
+                guard let provider = try await spaceScope.makeActiveProvider(source: "app-code-review") else { return .unavailable }
                 return try await NativeAppScriptModelReviewer(provider: provider).review(request)
             },
-            capabilityBridge: NativeAppCapabilityBridge(space: space, resources: resources, mysql: hub.makeMySQLConnectorService(for: space), platform: { name, inputs in
+            capabilityBridge: NativeAppCapabilityBridge(space: space, resources: resources, mysql: spaceScope.makeMySQLConnectorService(), platform: { name, inputs in
                 guard name == "clipboard.writeText", let text = inputs["text"]?.string else { throw NativeAppError(.invalidDefinition) }
                 return try await MainActor.run {
                     try Task.checkCancellation()
-                    guard hub.spaceStore.current == space else { throw NativeAppError(.spaceMismatch) }
+                    guard spaceScope.isCurrent && spaceScope.space == space else { throw NativeAppError(.spaceMismatch) }
                     NSPasteboard.general.clearContents()
                     guard NSPasteboard.general.setString(text, forType: .string) else { throw NativeAppError(.unavailable) }
                     return HostCapabilityResult()
                 }
             }),
-            currentSpace: { hub.spaceStore.current })
+            currentSpace: { spaceScope.selectedSpace })
     }
 
     @discardableResult

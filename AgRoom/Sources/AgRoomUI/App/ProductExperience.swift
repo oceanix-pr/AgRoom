@@ -198,11 +198,16 @@ struct RequestToolsView: View {
 struct KnowledgeSourceView: View {
     let item: KnowledgeItem?
     let citation: KnowledgeCitation
+    var history: KnowledgeHistoryService? = nil
+    var isCurrentSpace: @MainActor () -> Bool = { true }
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack { Text(citation.title).font(.title2); Spacer(); Button(L.string("common.close")) { dismiss() } }
             Text(L.format("product.knowledge.passage", citation.passage)).font(.caption).foregroundStyle(.secondary)
+            if let history, citation.evidence?.isValid == true {
+                KnowledgeEvidenceView(citation: citation, service: history, isCurrentSpace: isCurrentSpace)
+            }
             if let excerpt = citation.excerpt {
                 Text(L.string("product.knowledge.snapshot")).font(.caption).foregroundStyle(.secondary)
                 ScrollView { Text(excerpt).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }

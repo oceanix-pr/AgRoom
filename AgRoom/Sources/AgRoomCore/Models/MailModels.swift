@@ -509,6 +509,7 @@ public struct MailDraft: Identifiable, Codable, Sendable, Equatable {
     /// 用户正在书写的正文（回复场景下**不含**原文引用）。
     public var bodyText: String
     public var bodyStyles: [MailStyleSpan]
+    public var signature: MailDraftSignature?
     /// 原文引用（引用块）；空串表示没有引用部分。
     ///
     /// 与 `bodyText` 分开保存：AI 候选只作用于回复正文，引用原文继续保留，发送时再组装。
@@ -542,6 +543,7 @@ public struct MailDraft: Identifiable, Codable, Sendable, Equatable {
         subject: String = "",
         bodyText: String = "",
         bodyStyles: [MailStyleSpan] = [],
+        signature: MailDraftSignature? = nil,
         quotedText: String = "",
         composeKind: MailComposeKind = .new,
         sourceMessageId: UUID? = nil,
@@ -563,6 +565,7 @@ public struct MailDraft: Identifiable, Codable, Sendable, Equatable {
         self.subject = subject
         self.bodyText = bodyText
         self.bodyStyles = bodyStyles
+        self.signature = signature
         self.quotedText = quotedText
         self.composeKind = composeKind
         self.sourceMessageId = sourceMessageId
@@ -578,14 +581,15 @@ public struct MailDraft: Identifiable, Codable, Sendable, Equatable {
 
     /// 发送时的完整正文：回复正文 + 原文引用。
     public var assembledBody: String {
-        guard !quotedText.isEmpty else { return bodyText }
-        guard !bodyText.isEmpty else { return quotedText }
-        return bodyText + "\n\n" + quotedText
+        let plain = MailRichText(text: bodyText, styles: bodyStyles).plainText(attachments: attachments, includeLinkTargets: true)
+        guard !quotedText.isEmpty else { return plain }
+        guard !plain.isEmpty else { return quotedText }
+        return plain + "\n\n" + quotedText
     }
 
     // 旧数据缺少新字段：解码缺省为兼容值，保证升级后旧草稿仍可读、仍可发送
     private enum CodingKeys: String, CodingKey {
-        case id, accountId, to, cc, bcc, subject, bodyText, bodyStyles
+        case id, accountId, to, cc, bcc, subject, bodyText, bodyStyles, signature
         case quotedText, composeKind, sourceMessageId
         case inReplyTo, references, updatedAt, deliveredAt, deliveredMessageId
         case deliveryState, pendingMessageId
@@ -603,9 +607,12 @@ public struct MailDraft: Identifiable, Codable, Sendable, Equatable {
         bodyText = try c.decodeIfPresent(String.self, forKey: .bodyText) ?? ""
         bodyStyles = try c.decodeIfPresent([MailStyleSpan].self, forKey: .bodyStyles) ?? []
         try MailStyleSpan.validate(bodyStyles, text: bodyText)
+        signature = try c.decodeIfPresent(MailDraftSignature.self, forKey: .signature)
+        try signature?.validate(body: bodyText)
         attachments = try c.decodeIfPresent([MailDraftAttachment].self, forKey: .attachments) ?? []
         forwardAttachmentsState = try c.decodeIfPresent(MailForwardAttachmentsState.self, forKey: .forwardAttachmentsState) ?? .pending
         try MailDraftAttachment.validate(attachments)
+        try MailRichText(text: bodyText, styles: bodyStyles).validateImages(attachments)
         quotedText = try c.decodeIfPresent(String.self, forKey: .quotedText) ?? ""
         composeKind = try c.decodeIfPresent(MailComposeKind.self, forKey: .composeKind) ?? .new
         sourceMessageId = try c.decodeIfPresent(UUID.self, forKey: .sourceMessageId)

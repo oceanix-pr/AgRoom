@@ -469,8 +469,8 @@ public struct TaskDirectoryIdentity: Codable, Sendable, Equatable {
 /// 命中后任务能力会被硬性降级，审核模型不能把它翻回来。
 public enum TaskConstraintExtractor {
     private static let readOnlyPhrases = [
-        "只分析", "仅分析", "只做分析", "仅做分析", "只查看", "仅查看", "只读", "仅只读",
-        "only analyze", "analysis only", "only analyse", "read-only", "read only",
+        "只分析", "仅分析", "只做分析", "仅做分析", "只查看", "仅查看",
+        "only analyze", "analysis only", "only analyse",
     ]
     private static let noWritePhrases = [
         "不要修改", "别修改", "不要改动", "别改动", "不要改代码", "别改代码",
@@ -484,20 +484,26 @@ public enum TaskConstraintExtractor {
     ]
 
     public static func detect(in request: String) -> Set<TaskExecutionScope.Constraint> {
-        let text = request.lowercased()
+        let text = TaskInstructions.text(in: request).lowercased()
         guard !text.isEmpty else { return [] }
         var result: Set<TaskExecutionScope.Constraint> = []
         if ToolRoutingHints.prohibitsMailDelivery(text) { result.insert(.noMailSend) }
-        if readOnlyPhrases.contains(where: text.contains) {
-            result.insert(.noWrites)
-            result.insert(.noCodeExecution)
+        // Interpret imperative clauses, so a description such as "临时只读会话" or
+        // "the read-only replica" cannot change the real workspace permissions.
+        let directiveText = text.replacingOccurrences(of: #"(?i)\s+(?:and|but)\s+(?=(?:please\s+)?(?:do not|don['’]t|only|no (?:file|edit|code)))|(?:并且|並且|并|並|但|同时|同時)(?=不要|禁止|别|別|只读|只讀)"#, with: "\n", options: .regularExpression)
+        let directives = directiveText.components(separatedBy: CharacterSet(charactersIn: "，,。.!！?？;；\n:："))
+            .map { clause in
+                clause.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: #"(?i)^(?:[-*•]\s+|(?:请|請|麻烦|麻煩|本轮|本輪|这次|這次|本次|你|先|务必|務必|保持|以|按|采用|採用)\s*|(?:please|for this (?:task|turn)|you (?:must|should)|keep (?:it|this)|work in|use|and|but)\s+)+"#, with: "", options: .regularExpression)
+            }
+        if directives.contains(where: { clause in
+            readOnlyPhrases.contains(where: clause.hasPrefix) ||
+                clause.range(of: #"^(?:(?:仅|僅)?(?:只读|只讀|唯讀)(?:模式|方式|访问|訪問|操作)?$|(?:在)?(?:只读|只讀|唯讀)(?:(?:模式|方式)下?)?(?:分析|审查|審查|检查|檢查|查看|核对|核對)|read[ -]only(?: (?:mode|access))?$|read[ -]only (?:analysis|review)\b)"#, options: .regularExpression) != nil
+        }) {
+            result.formUnion([.noWrites, .noCodeExecution])
         }
-        if noWritePhrases.contains(where: text.contains) {
-            result.insert(.noWrites)
-        }
-        if noCodePhrases.contains(where: text.contains) {
-            result.insert(.noCodeExecution)
-        }
+        if directives.contains(where: { clause in noWritePhrases.contains(where: clause.hasPrefix) }) { result.insert(.noWrites) }
+        if directives.contains(where: { clause in noCodePhrases.contains(where: clause.hasPrefix) }) { result.insert(.noCodeExecution) }
         // Match explicit directives as whole clauses. Quoted discussions about a setting
         // should not silently change where a conversation runs.
         let clauses = Set(text.components(separatedBy: CharacterSet(charactersIn: "，,。.!！;；\n:："))

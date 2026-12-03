@@ -18,5 +18,5 @@
     "llama-embedding": "scripts/knowledge-embedding-main.cpp",
     "llama-intent": "scripts/intent-routing-main.cpp"
   },
-  "patch": "Embedding null-context guard; bounded stateless intent generation; both helpers stop when the parent exits."
+  "patch": "Offline framed stdio workers; public intent prefix checkpoint, fixed JSON envelope and closed-label decoding, per-input state clearing, bounded embeddings and parent-exit watchdog."
 }

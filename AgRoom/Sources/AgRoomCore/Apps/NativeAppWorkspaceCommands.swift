@@ -22,8 +22,7 @@ extension NativeAppWorkspace {
             }
     }
 
-    public func makeSaveFileCommand(space: AppSpace, name: String, data: Data, recordID: UUID? = nil) throws -> (DispatcherEngine, ToolCallRaw) {
-        let id = UUID()
+    public func makeSaveFileCommand(space: AppSpace, id: UUID = UUID(), name: String, data: Data, recordID: UUID? = nil) throws -> (DispatcherEngine, ToolCallRaw) {
         return try command(space: space, name: "nativeapp_file_create",
             arguments: ["id": id.uuidString, "name": name, "bytes": String(data.count), "sha256": NativeAppDisk.digest(data),
                 "recordID": recordID?.uuidString ?? ""]) {
@@ -40,7 +39,7 @@ extension NativeAppWorkspace {
             }
     }
 
-    private func command(space: AppSpace, name: String, arguments: [String: String],
+    func command(space: AppSpace, name: String, arguments: [String: String],
                          execute: @escaping @Sendable () async throws -> String) throws -> (DispatcherEngine, ToolCallRaw) {
         guard space == self.space else { throw NativeAppError(.spaceMismatch) }
         let data = try JSONEncoder().encode(arguments)

@@ -79,24 +79,24 @@ final class SpaceBackupBlobs: @unchecked Sendable {
             nextOffset += data.count
             return value
         }
-        let directory = try AppDirectory(url: root, create: true)
+        let directory = try SafeDirectoryHandle(url: root, create: true)
         let fd = openat(directory.fd, ref.fileName, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw NativeAppError(.storage) }
+        guard fd >= 0 else { throw SafeFileError.storage }
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
-              info.st_size >= 0, info.st_size <= Self.maximumBlobBytes else { throw NativeAppError(.unsafePath) }
+              info.st_size >= 0, info.st_size <= Self.maximumBlobBytes else { throw SafeFileError.unsafePath }
         try data.withUnsafeBytes { bytes in
             var written = 0
             while written < bytes.count {
                 try checkCancellation()
                 let amount = pwrite(fd, bytes.baseAddress!.advanced(by: written), min(64 * 1024, bytes.count - written), off_t(ref.offset + written))
                 if amount < 0, errno == EINTR { continue }
-                guard amount > 0 else { throw NativeAppError(.storage) }
+                guard amount > 0 else { throw SafeFileError.storage }
                 written += amount
             }
         }
-        guard fsync(fd) == 0, fsync(directory.fd) == 0 else { throw NativeAppError(.storage) }
+        guard fsync(fd) == 0, fsync(directory.fd) == 0 else { throw SafeFileError.storage }
         try checkCancellation()
         lock.withLock { if known[digest] == nil { known[digest] = ref } }
         return ref
@@ -124,7 +124,7 @@ final class SpaceBackupBlobs: @unchecked Sendable {
 
     func validateInventory(_ references: Set<SpaceBackupBlobReference>) throws {
         try checkCancellation()
-        let directory = try AppDirectory(url: root, create: false)
+        let directory = try SafeDirectoryHandle(url: root, create: false)
         let groups = Dictionary(grouping: references, by: \.fileName)
         guard Set(try directory.names(limit: BackupService.maxExtractedFileCount)) == Set(groups.keys) else {
             throw BackupError.preflightFailed("Database content inventory does not match its references")
@@ -150,13 +150,13 @@ final class SpaceBackupBlobs: @unchecked Sendable {
 
     private func stream(_ ref: SpaceBackupBlobReference, consume: (Data) throws -> Void) throws {
         try checkCancellation(); try ref.validate()
-        let directory = try AppDirectory(url: root, create: false)
+        let directory = try SafeDirectoryHandle(url: root, create: false)
         let fd = openat(directory.fd, ref.fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw BackupError.preflightFailed("Referenced database content is missing") }
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
-              info.st_size >= ref.offset + ref.byteCount, info.st_size <= Self.maximumBlobBytes else { throw NativeAppError(.unsafePath) }
+              info.st_size >= ref.offset + ref.byteCount, info.st_size <= Self.maximumBlobBytes else { throw SafeFileError.unsafePath }
         var hasher = SHA256(), offset = 0, buffer = Data(count: 64 * 1024)
         while offset < ref.byteCount {
             try checkCancellation()
@@ -185,7 +185,7 @@ extension SpaceDatabaseBackup {
         var result = Set<SpaceBackupBlobReference>()
         for table in tables {
             for row in table.rows {
-                for value in row { if case .blobFile(let ref) = value { result.insert(ref) } }
+                for value in row { if let ref = value.contentFile { result.insert(ref) } }
             }
         }
         return result
@@ -196,8 +196,9 @@ extension SpaceDatabaseBackup {
         for table in copy.tables.indices {
             for row in copy.tables[table].rows.indices {
                 copy.tables[table].rows[row] = try copy.tables[table].rows[row].map { value in
-                    guard case .blobFile(let ref) = value else { return value }
+                    guard let ref = value.contentFile else { return value }
                     guard let replacement = mapping[ref] else { throw BackupError.preflightFailed("Missing frozen database content") }
+                    if case .textFile = value { return .textFile(replacement) }
                     return .blobFile(replacement)
                 }
             }

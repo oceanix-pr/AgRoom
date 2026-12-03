@@ -7,7 +7,7 @@ import AgRoomCore
 /// 邮箱页：三栏布局（邮箱/文件夹 · 邮件列表 · 邮件详情），栏宽可拖拽并记忆。
 /// 视图模型由 RootView 按空间持有，切换页签/空间不丢状态。
 struct MailView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     @State private var viewModel: MailViewModel
 
     /// 栏宽记忆：显示宽度在拖动期间只改这里，拖动结束才写偏好。
@@ -60,7 +60,11 @@ struct MailView: View {
     @Environment(\.setGlobalSearch) private var setSearchText
 
     init(hub: Hub, viewModel: MailViewModel) {
-        self.hub = hub
+        self.init(spaceScope: hub.scope(for: viewModel.sourceSpace), viewModel: viewModel)
+    }
+
+    init(spaceScope: SpaceScope, viewModel: MailViewModel) {
+        self.spaceScope = spaceScope
         self._viewModel = State(initialValue: viewModel)
         let filter = viewModel.listFilter
         self._searchScope = State(initialValue: viewModel.searchScope)
@@ -122,13 +126,13 @@ struct MailView: View {
             Button(L.string("common.cancel"), role: .cancel) { searchToDelete = nil }
         } message: { saved in Text(L.format("mail.search.saved.deleteConfirm", saved.name)) }
         .sheet(item: $transferRequest) { request in
-            MailTransferView(model: MailTransferModel(request: request, hub: hub, space: viewModel.sourceSpace))
+            MailTransferView(model: MailTransferModel(request: request, spaceScope: spaceScope, space: viewModel.sourceSpace))
         }
         .sheet(item: $importModel) { model in
             MailImportView(model: model)
         }
         .sheet(item: $sourceRequest) { request in
-            MailSourceView(model: MailSourceModel(request: request, hub: hub, space: viewModel.sourceSpace))
+            MailSourceView(model: MailSourceModel(request: request, spaceScope: spaceScope, space: viewModel.sourceSpace))
         }
         .sheet(item: $movePicker) { model in MailMovePicker(model: model) }
         .alert(L.string("mail.batch.undo.title"), isPresented: Binding(get: { viewModel.operationUndoReview != nil },
@@ -144,7 +148,7 @@ struct MailView: View {
         .alert(L.string("mail.reference.title"), isPresented: Binding(get: { referenceError != nil }, set: { if !$0 { referenceError = nil } })) {
             Button(L.string("common.close"), role: .cancel) { referenceError = nil }
         } message: { Text(referenceError ?? "") }
-        .onChange(of: hub.spaceStore.current) { _, space in
+        .onChange(of: spaceScope.selectedSpace) { _, space in
             if space != viewModel.sourceSpace {
                 finderDrag?.close(); finderDrag = nil
                 presetManager?.close(); presetManager = nil
@@ -298,7 +302,7 @@ struct MailView: View {
                                     }.padding(10)
                                     Divider()
                                     if conversationVisible {
-                                        MailConversationView(hub: hub, space: viewModel.sourceSpace, anchorID: anchor.id,
+                                        MailConversationView(spaceScope: spaceScope, space: viewModel.sourceSpace, anchorID: anchor.id,
                                             messages: viewModel.conversationMessages, isLoading: viewModel.isLoadingConversation,
                                             hasMore: viewModel.conversationHasMore, error: viewModel.conversationError,
                                             onMore: { viewModel.loadMoreConversation() }, onRefresh: { viewModel.refreshConversation() },
@@ -533,7 +537,7 @@ struct MailView: View {
                     Button(L.string("mail.account.edit")) {
                         accountSheet = AccountSheetTarget(
                             account: current,
-                            hasStoredPassword: hub.makeMailAccountService()?.hasPassword(for: current.id) ?? false
+                            hasStoredPassword: spaceScope.makeMailAccountService()?.hasPassword(for: current.id) ?? false
                         )
                     }
                     Divider()
@@ -824,7 +828,7 @@ struct MailView: View {
                         ForEach(MailListDensity.allCases, id: \.self) { Text(L.string("mail.list.density." + $0.rawValue)).tag($0) }
                     }
                     Divider()
-                    Button(L.string("mail.presets.manage")) { presetManager = .init(hub: hub, space: viewModel.sourceSpace) }
+                    Button(L.string("mail.presets.manage")) { presetManager = .init(spaceScope: spaceScope, space: viewModel.sourceSpace) }
                 } label: { Image(systemName: "list.bullet.rectangle").frame(width: 24, height: 28) }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .foregroundStyle(.secondary).accessibilityLabel(L.string("mail.list.presentation"))
@@ -984,7 +988,7 @@ struct MailView: View {
 
     private func messageMoreActions(_ message: MailMessage) -> some View {
         Menu(L.string("mail.action.more")) {
-            Button(L.string("mail.drag.title")) { finderDrag = .init(message: message, hub: hub, space: viewModel.sourceSpace) }
+            Button(L.string("mail.drag.title")) { finderDrag = .init(message: message, spaceScope: spaceScope, space: viewModel.sourceSpace) }
             Button(L.string("mail.action.aiReply")) { openCompose(viewModel.replyDraft(for: message), showAIPanel: true) }
             Divider()
             Menu(L.string("mail.action.copy")) {
@@ -996,11 +1000,11 @@ struct MailView: View {
                     Task {
                         do {
                             let reference = MailSourceReference(message: message, space: space)
-                            guard let mail = hub.makeMailService(for: space) else { throw MailSourceReferenceError.missing }
+                            guard let mail = spaceScope.makeMailService() else { throw MailSourceReferenceError.missing }
                             _ = try await mail.resolveSourceReference(reference, in: space)
-                            guard hub.spaceStore.current == space, !Task.isCancelled else { return }
+                            guard spaceScope.isCurrent, !Task.isCancelled else { return }
                             copy(reference.url.absoluteString)
-                        } catch { if hub.spaceStore.current == space { referenceError = MailErrorText.message(for: error) } }
+                        } catch { if spaceScope.isCurrent { referenceError = MailErrorText.message(for: error) } }
                     }
                 }
             }
@@ -1120,21 +1124,21 @@ struct MailView: View {
     ///
     /// 同一草稿再次打开只会激活已有窗口（去重由协调器按 `(space, draftID)` 完成）。
     private func openImport(_ urls: [URL] = []) {
-        let model = MailImportModel(hub: hub, space: viewModel.sourceSpace,
+        let model = MailImportModel(spaceScope: spaceScope, space: viewModel.sourceSpace,
             archiveID: viewModel.currentAccount?.isLocalArchive == true ? viewModel.selectedAccountId : nil)
         model.onImported = { [weak model] id in
             await viewModel.reloadAccounts()
             if let batch = model?.batch {
-                await viewModel.openImportBatch(archiveID: id, batchID: batch.id, isCurrent: { hub.spaceStore.current == viewModel.sourceSpace })
+                await viewModel.openImportBatch(archiveID: id, batchID: batch.id, isCurrent: { spaceScope.selectedSpace == viewModel.sourceSpace })
             }
         }
         model.onRevealMessage = { id in
-            guard await viewModel.openSearchSource(id, isCurrent: { hub.spaceStore.current == viewModel.sourceSpace }) else { return false }
+            guard await viewModel.openSearchSource(id, isCurrent: { spaceScope.selectedSpace == viewModel.sourceSpace }) else { return false }
             importModel = nil; return true
         }
         model.onRevealBatch = { context in
             guard await viewModel.openImportBatch(archiveID: context.accountID, batchID: context.id,
-                isCurrent: { hub.spaceStore.current == viewModel.sourceSpace }) else { return false }
+                isCurrent: { spaceScope.selectedSpace == viewModel.sourceSpace }) else { return false }
             importModel = nil; return true
         }
         if !urls.isEmpty { model.readFiles(urls) }
@@ -1160,17 +1164,17 @@ struct MailView: View {
 
     private func openMovePicker(_ ids: Set<UUID>, preferredID: UUID? = nil) {
         guard viewModel.moveBlockReason(ids) == nil else { return }
-        movePicker = MailMovePickerModel(hub: hub, space: viewModel.sourceSpace, messageIDs: ids, preferredID: preferredID) { review, destination in
-            guard hub.spaceStore.current == viewModel.sourceSpace, !viewModel.isPerformingBatch else { return false }
+        movePicker = MailMovePickerModel(spaceScope: spaceScope, space: viewModel.sourceSpace, messageIDs: ids, preferredID: preferredID) { review, destination in
+            guard spaceScope.selectedSpace == viewModel.sourceSpace, !viewModel.isPerformingBatch else { return false }
             return viewModel.performBatch(ids: Set(review.messages.map(\.id)), action: .move(destination), moveReview: review)
         }
     }
 
     private func openFolderManager(_ folder: MailFolder? = nil, action: MailFolderManagerAction = .manage) {
-        guard hub.spaceStore.current == viewModel.sourceSpace,
+        guard spaceScope.selectedSpace == viewModel.sourceSpace,
               let accountID = folder?.accountId ?? viewModel.selectedAccountId,
               let account = viewModel.accounts.first(where: { $0.id == accountID }) else { return }
-        folderManager = MailFolderManagerModel(hub: hub, space: viewModel.sourceSpace, accountID: accountID,
+        folderManager = MailFolderManagerModel(spaceScope: spaceScope, space: viewModel.sourceSpace, accountID: accountID,
             folderID: folder?.id ?? viewModel.selectedFolderId, initialAction: action,
             externalBusy: { viewModel.isPerformingBatch || (viewModel.isSyncing && !account.isLocalArchive) },
             onChanged: { await viewModel.reloadFolders() })
@@ -1183,7 +1187,7 @@ struct MailView: View {
         MailComposeWindowCoordinator.shared.open(
             draft: draft,
             space: viewModel.sourceSpace,
-            hub: hub,
+            spaceScope: spaceScope,
             fromDescription: viewModel.senderDescription(accountID: draft.accountId),
             showAIPanel: showAIPanel
         )

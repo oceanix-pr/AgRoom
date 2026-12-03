@@ -17,6 +17,7 @@ final class BrowserTabModel: NSObject, ObservableObject, Identifiable, WKNavigat
 
     @Published var urlText = ""
     @Published var title = ""
+    @Published var blockedDialog = false
     @Published var isLoading = false
     @Published var canGoBack = false
     @Published var canGoForward = false
@@ -32,9 +33,25 @@ final class BrowserTabModel: NSObject, ObservableObject, Identifiable, WKNavigat
         lastActiveAt = Date()
     }
 
+    private var closed = false
     private var observations: [NSKeyValueObservation] = []
     /// 弹窗/对话框桥接（WKUIDelegate）
     private var uiDelegate: TabUIDelegate?
+    func dismissDialog() { uiDelegate?.dismiss() }
+
+    func close() {
+        guard !closed else { return }
+        closed = true
+        dismissDialog()
+        observations.forEach { $0.invalidate() }
+        observations.removeAll()
+        invalidateSnapshot(revokeTaskAuthorization: true)
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        uiDelegate = nil
+        contentController.removeAllUserScripts()
+    }
 
     /// 与 webView 共享的脚本控制器（初始化后追加脚本对后续页面加载生效）
     private let contentController: WKUserContentController
@@ -100,6 +117,7 @@ final class BrowserTabModel: NSObject, ObservableObject, Identifiable, WKNavigat
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         updateAuthorizationOrigin(webView.url)
+        blockedDialog = false
         navigationPending = true
         navigationFailure = nil
         invalidateSnapshot()
@@ -124,6 +142,12 @@ final class BrowserTabModel: NSObject, ObservableObject, Identifiable, WKNavigat
         self.space = space
         let configuration = supplied ?? WKWebViewConfiguration()
         configuration.websiteDataStore = dataStore
+        // Popup configurations may share the opener's controller. Each tab owns its scripts.
+        if supplied != nil {
+            let inherited = configuration.userContentController.userScripts
+            configuration.userContentController = WKUserContentController()
+            inherited.forEach { configuration.userContentController.addUserScript($0) }
+        }
         contentController = configuration.userContentController
         if !contentController.userScripts.contains(where: { $0.source == Self.elementTaggingScript.source }) {
             contentController.addUserScript(Self.elementTaggingScript)
@@ -133,7 +157,7 @@ final class BrowserTabModel: NSObject, ObservableObject, Identifiable, WKNavigat
         webView.navigationDelegate = self
         // 默认现代 UA（不伪装）；兼容模式按域名记忆恢复（记忆按空间隔离）
 
-        uiDelegate = TabUIDelegate(space: space)
+        uiDelegate = TabUIDelegate(space: space, onBlocked: { [weak self] in self?.blockedDialog = true })
         webView.uiDelegate = uiDelegate
 
         observations = [
@@ -160,7 +184,7 @@ final class BrowserTabModel: NSObject, ObservableObject, Identifiable, WKNavigat
             },
             webView.observe(\.url, options: [.new]) { [weak self] view, _ in
                 MainActor.assumeIsolated {
-                    guard let self, let url = view.url else { return }
+                    guard let self, !self.closed, let url = view.url else { return }
                     self.markActive()
                     self.updateAuthorizationOrigin(url)
                     self.invalidateSnapshot()
@@ -366,8 +390,37 @@ final class TabUIDelegate: NSObject, WKUIDelegate {
     /// 桥接弹窗标签时归属的空间（复用来源页所在空间的标签池）
     private let space: AppSpace
 
-    init(space: AppSpace) {
+    private let onBlocked: () -> Void
+    private var recentDialogs: [(host: String, time: TimeInterval)] = []
+    private weak var dialogSheet: NSWindow?
+
+    init(space: AppSpace, onBlocked: @escaping () -> Void) {
         self.space = space
+        self.onBlocked = onBlocked
+    }
+
+    func dismiss() {
+        if let sheet = dialogSheet { sheet.sheetParent?.endSheet(sheet, returnCode: .cancel) }
+    }
+
+    private func present(_ alert: NSAlert, for view: WKWebView, host: String,
+                         completion: @escaping (Bool) -> Void) {
+        let now = ProcessInfo.processInfo.systemUptime
+        recentDialogs.removeAll { now - $0.time > 10 }
+        guard BrowserService.isForeground(space), BrowserService.forSpace(space).activeTab?.webView === view,
+              !view.isHiddenOrHasHiddenAncestor, let window = view.window, window.isKeyWindow,
+              window.isVisible, window.attachedSheet == nil, recentDialogs.count < 12,
+              recentDialogs.filter({ $0.host == host }).count < 3 else {
+            onBlocked()
+            completion(false)
+            return
+        }
+        recentDialogs.append((host, now))
+        dialogSheet = alert.window
+        alert.beginSheetModal(for: window) { [weak self] result in
+            self?.dialogSheet = nil
+            completion(result == .alertFirstButtonReturn)
+        }
     }
 
     /// 同一弹窗特征（host+近似宽度）短时间重复请求只开一个标签（部分老系统连开多个）
@@ -408,8 +461,7 @@ final class TabUIDelegate: NSObject, WKUIDelegate {
         alert.informativeText = L.format("browser.dialog.origin", frame.securityOrigin.host)
         alert.messageText = message
         alert.addButton(withTitle: L.string("browser.dialog.ok"))
-        alert.runModal()
-        completionHandler()
+        present(alert, for: webView, host: frame.securityOrigin.host) { _ in completionHandler() }
     }
 
     func webView(
@@ -423,7 +475,7 @@ final class TabUIDelegate: NSObject, WKUIDelegate {
         alert.messageText = message
         alert.addButton(withTitle: L.string("browser.dialog.ok"))
         alert.addButton(withTitle: L.string("browser.dialog.cancel"))
-        completionHandler(alert.runModal() == .alertFirstButtonReturn)
+        present(alert, for: webView, host: frame.securityOrigin.host, completion: completionHandler)
     }
 
     func webView(
@@ -441,10 +493,8 @@ final class TabUIDelegate: NSObject, WKUIDelegate {
         alert.accessoryView = input
         alert.addButton(withTitle: L.string("browser.dialog.ok"))
         alert.addButton(withTitle: L.string("browser.dialog.cancel"))
-        if alert.runModal() == .alertFirstButtonReturn {
-            completionHandler(input.stringValue)
-        } else {
-            completionHandler(nil)
+        present(alert, for: webView, host: frame.securityOrigin.host) { accepted in
+            completionHandler(accepted ? input.stringValue : nil)
         }
     }
 }
@@ -462,6 +512,42 @@ final class BrowserService: ObservableObject {
     /// 按空间隔离的服务实例：标签池与登录态都不跨空间，实例在进程内常驻复用
     private static var services: [AppSpace: BrowserService] = [:]
 
+    private static weak var foregroundStore: SpaceStore?
+    static func isForeground(_ space: AppSpace) -> Bool { foregroundStore?.current == space }
+
+    private static var idleCheck: Task<Void, Never>?
+    private static var pressure: DispatchSourceMemoryPressure?
+
+    static func observeSpace(_ store: SpaceStore) {
+        foregroundStore = store
+        idleCheck?.cancel()
+        idleCheck = Task { [weak store] in
+            while store != nil, !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(900)) } catch { return }
+                await sleepInactiveTabs()
+            }
+        }
+        if pressure == nil {
+            let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+            source.setEventHandler { Task { @MainActor in await sleepInactiveTabs() } }
+            source.resume()
+            pressure = source
+        }
+        if let current = services[store.current], let selected = current.sleepingSelection {
+            current.sleepingSelection = nil
+            _ = current.wake(selected)
+        }
+        for (space, service) in services where space != store.current {
+            service.tabs.forEach { $0.dismissDialog() }
+        }
+    }
+
+    static func sleepInactiveTabs() async {
+        for (space, service) in Array(services) where !isForeground(space) {
+            await service.sleepEligibleTabs(idleBefore: Date().addingTimeInterval(-900))
+        }
+    }
+
     static func forSpace(_ space: AppSpace) -> BrowserService {
         if let existing = services[space] { return existing }
         let service = BrowserService(space: space)
@@ -475,7 +561,13 @@ final class BrowserService: ObservableObject {
     /// 标签页列表（UI 渲染与工具枚举共用，仅本空间）
     @Published public private(set) var tabs: [BrowserTabModel] = []
     @Published var followsAgent = true
-    @Published var activeTabId: UUID?
+    @Published var activeTabId: UUID? {
+        didSet {
+            guard oldValue != activeTabId else { return }
+            if let oldValue { lookupTab(id: oldValue)?.dismissDialog() }
+            activeTab?.markActive()
+        }
+    }
     /// 最近一次 Agent 工具操作的标签（聊天页浏览器面板据此自动弹出并跟随）。
     /// TabUIDelegate 桥接弹窗时也直接写入（弹窗即 Agent 可操作的新标签）。
     /// 按空间独立广播：另一空间的聊天模型不会因此弹出浏览器面板
@@ -543,12 +635,35 @@ final class BrowserService: ObservableObject {
             guard tabs.count > Self.maxRetainedTabs else { break }
             closeTab(tab)
         }
+        if tabs.count > Self.maxRetainedTabs {
+            Task { await sleepEligibleTabs(keeping: [newTabId, previouslyActive].compactMap { $0 }) }
+        }
+    }
+
+    private func sleepEligibleTabs(keeping protected: [UUID] = [], idleBefore: Date? = nil) async {
+        for tab in tabs.sorted(by: { $0.lastActiveAt < $1.lastActiveAt }) {
+            if let idleBefore {
+                guard !Self.isForeground(space) else { return }
+                guard tab.lastActiveAt < idleBefore else { continue }
+            } else if tabs.count <= Self.maxRetainedTabs { return }
+            guard !protected.contains(tab.id), tab.id != agentActiveTabId,
+                  let request = sleepRequest(for: tab, inactive: idleBefore != nil) else { continue }
+            // A GET can still host an editor or embedded application. Keep these pages resident.
+            let script = "document.readyState === 'complete' && !document.querySelector('form,input,textarea,select,[contenteditable],iframe,video,audio,canvas,object,embed') && document.designMode !== 'on'"
+            let safe = try? await tab.webView.evaluateJavaScript(script, in: nil, contentWorld: .defaultClient)
+            guard !Task.isCancelled, safe as? Bool == true, tab.id != agentActiveTabId else { continue }
+            if let idleBefore {
+                guard !Self.isForeground(space), tab.lastActiveAt < idleBefore else { continue }
+            } else if tabs.count <= Self.maxRetainedTabs { return }
+            sleep(request)
+        }
     }
 
     struct SleepRequest: Identifiable {
         let id: UUID
         let version: UUID
         let url: URL
+        var inactive = false
     }
 
     struct SleepingTab: Identifiable {
@@ -559,18 +674,21 @@ final class BrowserService: ObservableObject {
     }
     @Published private(set) var sleepingTabs: [SleepingTab] = []
 
-    func sleepRequest(for tab: BrowserTabModel) -> SleepRequest? {
-        guard tab.space == space, tab.id != activeTabId, lookupTab(id: tab.id) === tab,
+    private var sleepingSelection: UUID?
+
+    func sleepRequest(for tab: BrowserTabModel, inactive: Bool = false) -> SleepRequest? {
+        guard tab.space == space, tab.id != activeTabId || (inactive && Self.foregroundStore != nil && !Self.isForeground(space)), lookupTab(id: tab.id) === tab,
               tab.operationCount == 0, tab.activeFillPlan == nil, !tab.isLoading, !tab.navigationPending,
               tab.navigationFailure == nil, tab.canReloadFromAddress, let url = tab.webView.url,
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil,
               url.user == nil, url.password == nil, !BrowserNavigationPolicy.requiresActionApproval(url) else { return nil }
-        return SleepRequest(id: tab.id, version: tab.documentVersion, url: url)
+        return SleepRequest(id: tab.id, version: tab.documentVersion, url: url, inactive: inactive)
     }
 
     func sleep(_ request: SleepRequest) {
-        guard let tab = lookupTab(id: request.id), let current = sleepRequest(for: tab),
+        guard let tab = lookupTab(id: request.id), let current = sleepRequest(for: tab, inactive: request.inactive),
               current.version == request.version, current.url == request.url else { return }
+        if activeTabId == tab.id, sleepingSelection == nil { sleepingSelection = tab.id }
         sleepingTabs.append(SleepingTab(id: tab.id, title: tab.title, url: current.url,
                                         dataStore: tab.webView.configuration.websiteDataStore))
         closeTab(tab)
@@ -593,9 +711,8 @@ final class BrowserService: ObservableObject {
     func closeSleepingTab(_ id: UUID) { sleepingTabs.removeAll { $0.id == id } }
 
     func closeTab(_ tab: BrowserTabModel) {
-        tab.invalidateSnapshot(revokeTaskAuthorization: true)
         if agentActiveTabId == tab.id { agentActiveTabId = nil }
-        tab.webView.stopLoading()
+        tab.close()
         tabs.removeAll { $0.id == tab.id }
         if activeTabId == tab.id {
             activeTabId = tabs.last?.id
@@ -1390,18 +1507,13 @@ final class BrowserService: ObservableObject {
                 }
             }
         }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("agroom-browser-\(space.rawValue)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let path = directory
-            .appendingPathComponent("browser_shot_\(UUID().uuidString.prefix(8)).png")
         guard let tiff = image.tiffRepresentation,
               let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:]) else {
             throw BrowserToolError.scriptError("png encode failed")
         }
         try Task.checkCancellation()
-        try png.write(to: path, options: [.atomic])
-        return path.path
+        return try SpaceTemporaryImages().write(png, kind: .browser, space: space).path
     }
 
     // MARK: - Domain Host

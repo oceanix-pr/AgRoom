@@ -25,7 +25,7 @@
 "agents.form.nickname" = "الاسم المستعار";
 "agents.form.nickname.help" = "اسم العرض؛ يعود إلى الاسم عند فراغه.";
 "agents.form.nickname.placeholder" = "اختياري، يُستخدم كاسم عرض";
-"agents.form.persona.help" = "عند تعيينه، تفتح كل استجابة بترحيب \"XX来帮您\" يتطابق مع الشخصية ويختلف في الصياغة في كل مرة.";
+"agents.form.persona.help" = "تؤثر الشخصية والأسلوب على الصياغة. تعطى الأولوية للغة المهمة وتنسيقها؛ ولا تتضمن النتائج المفوضة تحيات.";
 "agents.form.personality" = "الشخصية";
 "agents.form.personality.none" = "غير مُعيّن";
 "agents.form.prompt" = "موجه النظام";
@@ -38,9 +38,9 @@
 "agents.model.unavailable.help" = "تم تعطيل مزوّد هذا الوكيل أو إزالته أو تعذّر تحميله. فعّله في الإعدادات أو اختر مزوّدًا آخر هنا. لن يبدل الوكيل المزوّد بصمت.";
 "agents.required" = "مطلوب";
 "agents.role.help" = "الوكلاء هم متخصصون يتم تفويضهم من الموزّع، بما في ذلك أعضاء الفريق. يمكن تكوين مزوّدهم ونموذجهم بشكل مستقل؛ تأتي الأذونات وميزانيات المهام من المهمة الأصلية.";
-"agents.skills.all_available" = "لا توجد مهارات مُثبتة — الكل متاح";
+"agents.skills.all_available" = "جميع المهارات المفعلة متاحة";
 "agents.skills.empty" = "مكتبة المهارات فارغة. أنشئ مهارات من صفحة المهارات أولاً.";
-"agents.skills.hint" = "بدون مهارات مُثبتة، يمكن للوكيل استخدام جميع المهارات المفعّلة؛ بمجرد تثبيتها، تكون فقط المهارات المحددة متاحة له.";
+"agents.skills.hint" = "اختر جميع المهارات المفعلة أو مهارات محددة أو دون مهارات. التحديد الفارغ لا يتيح أي مهارات.";
 "agents.skills.mounted_count" = "%d مهارة(ة) مُثبتة";
 "agents.tab.skills" = "المهارات";
 "app.exit.active.message" = "محادثة لا تزال قيد التشغيل أو الحفظ ولا يمكنها الاستمرار في الخلفية بعد. احتفظ بـ AgRoom مفتوحًا حتى ينتهي، أو أوقفها في المحادثة وانتظر اكتمال الإيقاف قبل الخروج.";
@@ -241,6 +241,26 @@
 "apps.script.run" = "تشغيل دالة Python";
 "apps.script.saveArtifact" = "حفظ في ملفات التطبيق";
 "apps.script.selectFile" = "حدد ملف تطبيق مستورداً";
+"apps.image.choose" = "اختيار صورة…";
+"apps.control.choose" = "اختيار…";
+"apps.control.font" = "اختيار خط…";
+"apps.control.fontFile" = "استيراد ملف الخط";
+"apps.control.fontUnavailable" = "ملف الخط غير متاح. اختر خطًا آخر أو استورد ملفًا.";
+"apps.control.folder" = "اختيار مجلد…";
+"apps.control.required" = "هذا الحقل مطلوب.";
+"apps.control.length" = "أدخل من %d إلى %d أحرف أو عناصر.";
+"apps.control.invalid" = "تحقق من الحقل «%@» ثم أعد المحاولة.";
+"apps.control.number" = "أدخل عددًا محدودًا صالحًا.";
+"apps.control.invalidTree" = "تحتوي الشجرة على دورة أو أصل مفقود. صحح البيانات.";
+"apps.control.previewUnavailable" = "اختر ملفًا من التطبيق أو أنشئ نتيجة للمعاينة.";
+"apps.control.exportDetails" = "تصدير هذا الملف (%@) إلى الموقع المحدد.";
+"apps.control.exported" = "تم تصدير الملف";
+"apps.template.controls" = "عناصر التحكم الأصلية";
+"apps.image.replace" = "استبدال الصورة…";
+"apps.image.clear" = "مسح التحديد";
+"apps.image.unavailable" = "هذه الصورة غير متاحة. اختر صورة أخرى أو امسح التحديد.";
+"apps.image.unreadable" = "تعذّر فتح الصورة. اختر صورة قابلة للقراءة بحجم لا يتجاوز 16 ميبيبايت وبدقة لا تتجاوز 100 ميغابكسل.";
+"apps.image.previewCapacity" = "ذاكرة المعاينة ممتلئة. أزل صورة أخرى ثم أعد المحاولة.";
 "apps.script.source" = "مصدر Python";
 "apps.script.stop" = "إيقاف";
 "apps.script.stopped" = "تم إيقاف العملية";
@@ -334,7 +354,7 @@
 "chat.ask.submit" = "إرسال";
 "chat.ask.title" = "نحتاج إلى إدخالك";
 "chat.ask.unselected" = "غير محدد";
-"chat.attach.add" = "إرفاق ملف (صورة/صوت لاستخراج النص أو النطق)";
+"chat.attach.add" = "إرفاق ملف أو صورة أو فيديو أو تسجيل صوتي";
 "chat.attach.paste_failed" = "فشل لصق الصورة. انسخها مرة أخرى أو اختر الملف باستخدام زر الإرفاق.";
 "chat.autoReview.a11y" = "مراجعة تلقائية: %@";
 "chat.autoReview.hint" = "ينطبق فوراً على الإجراءات المعلقة والمستقبلية في هذه المحادثة. تتطلب التأكيدات الصريحة دائماً موافقة يدوية.";
@@ -1026,7 +1046,7 @@
 "help.faq.skills.desc" = "اشرح ما يجب أن يفعله في الدردشة، ويقوم الوكيل بصياغة ملف SKILL.md لمراجعته؛ يمكنك أيضًا استيراد حزمة موجودة.";
 "help.faq.skills.title" = "كيف أنشئ مهارة؟";
 "help.faq.todos.desc" = "تحتفظ البنود الموجودة المطابقة بتعديلاتك وحالة إكمالها وارتباطها بالتذكيرات. تُحسب المواعيد النسبية استنادًا إلى تاريخ الحدث المسجّل. وعندما يكون التاريخ مجهولًا، تُحفظ العبارة الأصلية لتراجعها.";
-"help.faq.todos.title" = "ماذا يحدث عندما أستخرج بنود العمل مرة أخرى؟";
+"help.faq.todos.title" = "ماذا يحدث إذا قسمت الملخص إلى مهام مرة أخرى؟";
 "help.firstUse" = "دليل الاستخدام الأول";
 "help.firstUse.1.desc" = "اختر مساحة في أعلى الشريط الجانبي. يتم حفظ محادثاتك ومعارفك وملاحظاتك ومهاراتك في تلك المساحة.";
 "help.firstUse.1.title" = "اختر الحياة الشخصية أو العمل";
@@ -1077,7 +1097,7 @@
 "help.tour.knowledge" = "مكتبات ومجلدات ومستندات مع بحث كامل النص، واستيراد الملفات، ومعرفة مولّدة بالذكاء الاصطناعي.";
 "help.tour.mail" = "عميل بريد ثلاثي الأعمدة: صناديق البريد والمجلدات، قائمة الرسائل، تفاصيل الرسالة. كتابة و الرد في نافذة منفصلة.";
 "help.tour.memory" = "ذاكرة طويلة الأمد؛ يتم حقن الإدخالات المفعلة في سياق الموزع ويمكن استرجاعها بواسطة الأدوات.";
-"help.tour.notes" = "تسجيل، نسخ وتلخيص الملاحظات، استخراج عناصر العمل، ومراجعة أدلة المصدر والمواعيد النهائية.";
+"help.tour.notes" = "فرّغ التسجيل ولخّصه وقسّمه إلى مهام، ثم راجع مصدر كل مهمة وموعدها.";
 "help.tour.scheduled" = "تعيين مهام مجدولة للقراءة فقط أثناء تشغيل AgRoom. مراجعة المشغلات، التشغيلات القادمة، الحالات الفائتة أو المتروكة، النتائج وإجراءات المتابعة.";
 "help.tour.settings" = "إدارة التفضيلات العامة، المزودين، سلوك المساعد، المعرفة والذاكرة، الأتمتة، الأذونات، والنسخ الاحتياطي، مع عرض النطاق لكل إعداد.";
 "help.tour.team" = "مراجعة الخطط، المهام الفرعية، التحقق وتغييرات الملفات. إعادة المحاولة للمهام المقروءة فقط في مساحة العمل المسجلة الأصلية.";
@@ -1189,7 +1209,7 @@
 "knowledge.import.encoding.automatic" = "تلقائي (UTF-8 / UTF-16 مع BOM)";
 "knowledge.import.error.archiveInvalid" = "تعذر قراءة الأرشيف. تحقق من صحته وأعد المحاولة.";
 "knowledge.import.error.changed" = "تغير الملف أو خيارات الاستخراج بعد المعاينة. قم بالاستخراج والمراجعة مرة أخرى.";
-"knowledge.import.error.conflict" = "تغير المعرفة أو مصدرها بعد المعاينة. أعد الاستخراج ومراجعة التعارض.";
+"knowledge.import.error.conflict" = "تغير المحتوى منذ فتحه. احتفظ بالمسودة وأعد فتح العنصر أو استخراج المصدر، ثم راجع التغييرات وادمجها.";
 "knowledge.import.error.converterMissing" = "المحول المطلوب غير متاح. تحقق من التكوين وأعد المحاولة.";
 "knowledge.import.error.corrupt" = "تنسيق الملف تالف أو نطاق الصفحات غير صالح. تحقق من الملف ونطاق صفحات PDF.";
 "knowledge.import.error.empty" = "لم يتم استخراج أي نص. فعّل التعرف الضوئي على الحروف (OCR) للمسح الضوئي، أو استبدل ملفًا فارغًا أو تالفًا.";
@@ -1219,7 +1239,7 @@
 "knowledge.import.job.retry" = "إعادة استخراج المعرفة";
 "knowledge.import.job.saveResult" = "تم حفظ %d ملف؛ تم تخطي %d؛ فشل %d.";
 "knowledge.import.lastPage" = "آخر صفحة PDF";
-"knowledge.import.limits" = "تبدأ الصفحات من 1؛ اتركه فارغاً لجميع الصفحات. حتى 50 ملفاً لكل دفعة، و32 ميجابايت و200 صفحة لكل ملف؛ النص المستخرج محدود بـ 4 ميجابايت لكل ملف و16 ميجابايت لكل دفعة. أعد الاستخراج بعد تغيير الخيارات.";
+"knowledge.import.limits" = "تبدأ الصفحات من 1؛ اتركها فارغة للكل. حتى 50 ملفًا و16 ميجابايت نص و64 ميجابايت صور لكل دفعة؛ و32 ميجابايت و200 صفحة و4 ميجابايت نص لكل ملف. حد الصورة 10 ميجابايت. أعد الاستخراج بعد تغيير الخيارات.";
 "knowledge.import.ocr" = "التعرف الضوئي على الحروف (OCR)";
 "knowledge.import.ocr.automatic" = "كشف الصفحات الممسوحة ضوئياً";
 "knowledge.import.ocr.force" = "تطبيق OCR على كل صفحة";
@@ -1230,7 +1250,7 @@
 "knowledge.import.preview.title" = "مراجعة المصادر قبل الاستيراد";
 "knowledge.import.reextract" = "استخراج الكل مرة أخرى";
 "knowledge.import.reselect" = "حدد الملفات وراجع مرة أخرى";
-"knowledge.import.retention" = "يتم حفظ الإصدارات المستخرجة ومسارات الملفات المصدرية. أنت تدير الملفات الأصلية؛ تظل المعرفة المحفوظة والإصدارات مقروءة بعد إزالة الملفات الأصلية. حدد ملفًا مرة أخرى لاستخراجه مجددًا.";
+"knowledge.import.retention" = "تُحفظ الصور الأصلية مع العنصر. تحتفظ التنسيقات الأخرى بالإصدارات المستخرجة ومسارات المصادر. لا يؤدي فقدان المصدر إلى حذف المحتوى المحفوظ. أعد اختيار المصدر لتحديثه.";
 "knowledge.import.row.extracting" = "جارٍ الاستخراج";
 "knowledge.import.row.failed" = "فشل؛ إعادة المحاولة متاحة";
 "knowledge.import.row.ready" = "جاهز للمراجعة";
@@ -1273,11 +1293,11 @@
 "knowledge.source.state.failed" = "فشل فحص المصدر. أعد المحاولة أو حدد الملف مرة أخرى.";
 "knowledge.source.state.missing" = "الملف الأصلي مفقود. تظل المعرفة المحفوظة والإصدارات متاحة؛ حدد المصدر مرة أخرى.";
 "knowledge.source.state.needsSelection" = "لا يمكن قراءة المصدر. أعد تحديد الملف لمنح الإذن.";
-"knowledge.source.title" = "المصدر والإصدارات المستخرجة";
+"knowledge.source.title" = "المصادر والإصدارات";
 "knowledge.source.update" = "تحديد المصدر وتحديثه";
 "knowledge.source.version.help" = "هذا هو النص المحفوظ في ذلك الوقت. حدد النص لنسخه؛ لن يتم قراءة الملف الأصلي مرة أخرى.";
 "knowledge.source.version.latest" = "أحدث نسخة محفوظة";
-"knowledge.source.versions" = "النسخ المستخرجة والمعدلة الأخيرة";
+"knowledge.source.versions" = "إصدارات المحتوى";
 "knowledge.unfiled" = "غير مصنف";
 "knowledge.view" = "عرض";
 "mail.account.add" = "إضافة حساب";
@@ -1918,7 +1938,7 @@
 "mail.presets.newReply" = "قالب رد جديد";
 "mail.presets.newSignature" = "توقيع جديد";
 "mail.presets.none" = "لا يوجد توقيع افتراضي";
-"mail.presets.previewHint" = "يضيف الإدراج هذا النص. يستبدل التغيير الجسم أو التوقيع غير المتغير المعروض في هذه المسودة. يتم الحفاظ على المستلمين والنص المُقتبس والمرفقات.";
+"mail.presets.previewHint" = "يضيف الإدراج المحتوى مع تنسيقه وصوره. يغيّر الاستبدال النص أو التوقيع غير المعدل. يبقى المستلمون والنص المقتبس كما هما، وتُحذف الصور الخاصة بالتوقيع المستبدل فقط.";
 "mail.presets.replaceBody" = "استبدال الجسم";
 "mail.presets.replaceSignature" = "استبدال التوقيع";
 "mail.presets.text" = "محتوى نص عادي";
@@ -2015,7 +2035,7 @@
 "mail.signature.noFolder" = "لم يتم العثور على صندوق بريد 'المرسل' أو 'المسودات' في هذا الحساب.";
 "mail.signature.noMessages" = "لا يحتوي هذا صندوق البريد على رسائل حديثة. اختر صندوق بريد آخر أو احفظ مسودة في الويب ميل وقم بالتحديث.";
 "mail.signature.noText" = "لا يحتوي هذا الرسالة على نص توقيع للاختيار. اختر رسالة أخرى أو أدخل التوقيع يدوياً.";
-"mail.signature.selectText" = "حدد الأسطر التي تريد استخدامها كتوقيع. يمكنك تحرير النص قبل الحفظ.";
+"mail.signature.selectText" = "حدد النص والعناصر النائبة للصور لاستخدامها كتوقيع. يتم الاحتفاظ بالتنسيق المدعوم والروابط والصور المضمنة.";
 "mail.signature.useDefault" = "استخدام افتراضياً لـ %@";
 "mail.signature.useSelection" = "استخدام النص المحدد";
 "mail.signature.webmailHint" = "اختر رسالة مرسلة تحتوي على توقيعك. لاستيراد توقيع الويب الحالي، احفظ مسودة جديدة تحتوي على التوقيع فقط في الويب، ثم اختره هنا.";
@@ -2177,8 +2197,8 @@
 "menu.toggle_sidebar" = "طي أو توسيع الشريط الجانبي";
 "model.parameters.add_provider" = "أضف مزود نموذج أولاً.";
 "model.parameters.auto" = "تلقائي";
-"model.parameters.auto_context" = "استخدام ميزانية السياق الافتراضية";
-"model.parameters.auto_output" = "تعيين حد الرد تلقائياً";
+"model.parameters.auto_context" = "استخدام الحد الأقصى لميزانية سياق النموذج";
+"model.parameters.auto_output" = "استخدام الحد الأقصى لميزانية رد النموذج";
 "model.parameters.auto_reasoning_budget" = "استخدام ميزانية الاستدلال الافتراضية";
 "model.parameters.auto_temperature" = "استخدام درجة الحرارة الافتراضية";
 "model.parameters.capabilities" = "قدرات النموذج";
@@ -2186,12 +2206,12 @@
 "model.parameters.coding" = "برمجة";
 "model.parameters.context" = "نافذة السياق (رموز)";
 "model.parameters.context_budget" = "حد إدخال السياق (رموز)";
-"model.parameters.context_help" = "الافتراضي: 256,000 رمز؛ النطاق اليدوي: 4,096–1,048,576. يشمل تعليمات النظام والسجل والصور ومحتوى الأدوات. يتم تقليله ليتناسب مع سعة النموذج المعروفة؛ لا تزال حدود النماذج غير المجهولة يتم التحقق منها من قبل المزود.";
+"model.parameters.context_help" = "يستخدم الوضع التلقائي سعة النموذج المعروفة مع حجز مساحة للرد والبروتوكول. تُستخدم ميزانية متوافقة عند جهل الحدود. النطاق اليدوي: 4,096–1,048,576 رمزاً، بما يشمل تعليمات النظام والسجل والصور ومحتوى الأدوات.";
 "model.parameters.context_section" = "ميزانية السياق المحلية";
 "model.parameters.effective_context" = "ميزانية الإدخال الفعّالة: %d رمز؛ يتم حجز مساحة للرد وفائق بروتوكول التشغيل.";
 "model.parameters.effective_output" = "حتى %d رمز لكل رد. يأخذ كل طلب في الاعتبار أيضاً مدخلاته وميزانية المهمة.";
 "model.parameters.execution" = "سياسة تنفيذ التطبيق";
-"model.parameters.execution_help" = "حدود التطبيق: خطوات الأدوات من 2 إلى 200، خطوات الوكيل الفرعي من 2 إلى 100، والسجل من 2 إلى 500 رسالة. يحترم السجل أيضاً ميزانية رموز السياق.";
+"model.parameters.execution_help" = "تستخدم القيم الافتراضية الحدود القصوى للتطبيق: 200 خطوة للأدوات و100 للوكيل و500 رسالة في السجل. تظل حدود السياق وميزانيات المهام المحددة سارية. يمكن خفض القيم يدوياً.";
 "model.parameters.footer" = "يستخدم الوضع التلقائي حد الإخراج المعروف للنموذج أو الافتراضي في سير العمل عندما يكون الحد غير معروف. يجب أن يتناسب كل رد مع سياق المهمة المتبقي وميزانيته.";
 "model.parameters.image_hint" = "تولد نماذج الصور أو تعدّلها في وضع المحادثة. لا تنطبق رموز الرد ودرجة الحرارة وإعدادات الاستدلال على هذا النموذج.";
 "model.parameters.inputs" = "أنواع الإدخال";
@@ -2216,7 +2236,7 @@
 "model.parameters.refresh_failed" = "تعذر تحديث القدرات. يتم الاحتفاظ بالحدود المخزنة مؤقتًا؛ يمكن تعيين القيم المجهولة يدوياً.";
 "model.parameters.request_context_budget" = "ميزانية إدخال السياق لهذه المهمة: %d رمز";
 "model.parameters.request_generation" = "حد الإخراج %d رمز · الاستدلال %@";
-"model.parameters.reset" = "إعادة تعيين هذا النموذج إلى الإعدادات التلقائية";
+"model.parameters.reset" = "استعادة القيم الافتراضية القصوى لهذا النموذج";
 "model.parameters.routing" = "يستخدم التوجيه التلقائي حداً محافظاً عبر نقاط النهاية المتاحة.";
 "model.parameters.save_failed" = "تعذر حفظ المعلمات. عدّل القيمة وحاول مرة أخرى.";
 "model.parameters.scope" = "تنطبق الإعدادات على هذا المزود والنموذج بدءاً من المهمة التالية. يحفظ تحديث قدرات النموذج الإعدادات اليدوية.";
@@ -2305,7 +2325,7 @@
 "nav.tools" = "الأدوات";
 "nav.usage" = "الاستخدام";
 "nav.wechat" = "WeChat";
-"notes.actions" = "إجراءات الملاحظات";
+"notes.actions" = "المزيد";
 "notes.addTodo" = "إضافة إجراء";
 "notes.archive" = "أرشفة";
 "notes.archived" = "مؤرشف";
@@ -2344,7 +2364,7 @@
 "notes.dictionary.name" = "اسم القاموس";
 "notes.dictionary.new" = "قاموس جديد";
 "notes.due" = "تاريخ الاستحقاق";
-"notes.empty" = "أنشئ ملاحظة، ثم استورد النصوص أو الصور أو الصوت أو الفيديو.";
+"notes.empty" = "ابدأ التسجيل أو اسحب ملفات الصوت أو الفيديو إلى هنا. يُنشئ كل ملف ملاحظة اجتماع مستقلة.";
 "notes.engine" = "يستخدم خدمة التعرف على الكلام الموجودة في نظام macOS.";
 "notes.engine.cloud" = "النسخ السحابي";
 "notes.engine.system" = "نظام التعرف على الكلام";
@@ -2356,7 +2376,7 @@
 "notes.error.title" = "فشلت عملية الملاحظة";
 "notes.exit.failed" = "تعذر حفظ الملاحظات أو التسجيلات بشكل آمن. يظل التطبيق مفتوحاً. تحقق من أخطاء الملاحظة أو مواد الاسترداد قبل الخروج مرة أخرى.";
 "notes.export" = "تصدير";
-"notes.extract" = "استخراج الإجراءات";
+"notes.extract" = "تقسيم الملخص إلى مهام";
 "notes.image.arrow" = "سهم";
 "notes.image.bold" = "عريض";
 "notes.image.color" = "لون";
@@ -2390,9 +2410,9 @@
 "notes.knowledge" = "نشر إلى قاعدة معرفة هذه المساحة";
 "notes.language" = "لغة النسخ";
 "notes.language.auto" = "كشف اللغة";
-"notes.legacy.collection" = "معاينة مجموعة Memonta…";
-"notes.legacy.hint" = "اختر سجلًا أو مجلد مكتبة. راجع السجلات واستورد الوسائط على دفعات. أعد اختيار المجلد لمتابعة الاستيراد بعد الإلغاء؛ لا تُكرّر السجلات المستوردة التي لم تتغيّر. قد يتطلب النص المشفّر مفتاح Memonta الأصلي المحفوظ في سلسلة المفاتيح، ويُقرأ المفتاح دون تعديله.";
-"notes.legacy.import" = "استيراد مجلد مدخلات Memonta";
+"notes.legacy.collection" = "معاينة مجموعة Memozia / Memonta…";
+"notes.legacy.hint" = "اختر سجلًا أو مجلد مكتبة. راجع السجلات واستورد الوسائط على دفعات. أعد اختيار المجلد لمتابعة الاستيراد بعد الإلغاء؛ لا تُكرّر السجلات المستوردة التي لم تتغيّر. قد يتطلب النص المشفّر مفتاح Memozia / Memonta الأصلي المحفوظ في سلسلة المفاتيح، ويُقرأ المفتاح دون تعديله.";
+"notes.legacy.import" = "استيراد مجلد مدخلات Memozia / Memonta";
 "notes.local.models" = "النماذج والأصوات المحلية";
 "notes.mcp" = "MCP للقراءة فقط";
 "notes.mcp.copy" = "نسخ تكوين العميل";
@@ -2456,7 +2476,7 @@
 "notes.protected.confirm" = "كرر كلمة المرور";
 "notes.protected.continue" = "اختر موقع الأرشيف…";
 "notes.protected.export" = "تصدير أرشيف محمي بكلمة مرور…";
-"notes.protected.hint" = "أرشيف مشفر متوافق مع Memonta. استخدم 12 حرفًا على الأقل. لا يتم حفظ كلمة المرور أبدًا؛ احتفظ بها لاستعادة هذا الأرشيف. يتم مراجعة كل ملاحظة مستوردة وت得到 هوية جديدة.";
+"notes.protected.hint" = "يمكن استيراد النسخ الاحتياطية المحمية بكلمة مرور من Memozia وMemonta. يستخدم التصدير صيغة ‎.memontabackup. احتفظ بكلمة المرور المكوّنة من 12 حرفًا على الأقل لاستعادة النسخة.";
 "notes.protected.import" = "استيراد أرشيف محمي بكلمة مرور…";
 "notes.protected.password" = "كلمة المرور";
 "notes.record" = "تسجيل";
@@ -2530,7 +2550,7 @@
 "notes.settings.startMuted" = "كتم الميكروفون عند بدء التسجيل";
 "notes.settings.storage" = "%d ملاحظة · %d مرفق · %@ من المحتوى (لا يستبعد فهارس قاعدة البيانات وقطع الاسترداد)";
 "notes.settings.title" = "الملاحظات والتسجيل";
-"notes.settings.todo.prompt" = "مطالبة استخراج المهمة (يستخدم الافتراضي إذا كان فارغاً)";
+"notes.settings.todo.prompt" = "تعليمات تقسيم المهام (اتركها فارغة لاستخدام الإعداد الافتراضي)";
 "notes.settings.transcription" = "الكتابة الصوتية";
 "notes.settings.voiceprint.consent" = "السماح بإنشاء بصمة الصوت ومطابقتها في هذا المساحة (بيانات شخصية حساسة)";
 "notes.source" = "المحتوى المصدر";
@@ -2560,10 +2580,10 @@
 "notes.speech.voice" = "الصوت";
 "notes.status.raw" = "مذكرة أصلية";
 "notes.status.summary" = "مُلخَّص";
-"notes.status.todos" = "تم استخراج المهام";
+"notes.status.todos" = "المهام جاهزة";
 "notes.step.summary" = "إنشاء ملخص";
 "notes.step.title" = "إنشاء عنوان";
-"notes.step.todos" = "استخراج المهام";
+"notes.step.todos" = "تقسيم الملخص إلى مهام";
 "notes.step.transcription" = "تحويل الكلام إلى نص وتشغيل تحليل المتحدثين المفعّل";
 "notes.step.visual" = "تحليل الصور أو إطارات الفيديو الرئيسية";
 "notes.stop" = "إيقاف وحفظ";
@@ -2604,7 +2624,7 @@
 "notes.todo.priority.9" = "منخفضة";
 "notes.todo.source" = "الانتقال إلى مقطع المصدر";
 "notes.todos" = "الإجراءات";
-"notes.todos.empty" = "استخرج مهاماً من هذه المذكرة أو أضف واحدة يدوياً.";
+"notes.todos.empty" = "اختر «تقسيم الملخص إلى مهام» أو أضف مهمة يدويًا.";
 "notes.tools" = "المعالجة والاستعادة";
 "notes.transcribe" = "تحويل الكلام إلى نص";
 "notes.transcript" = "النص المحوَّل";
@@ -2979,8 +2999,8 @@
 "product.context.attachment.warning" = "تعذر أرشفة المرفق؛ يتم الرجوع إلى موقعه الأصلي: %@. أعد إرفاقه إذا تم نقله أو انتهت صلاحية الوصول.";
 "product.context.counts" = "السجل: %d مُدرج، %d مُستبعد، %d مُختصر";
 "product.context.estimate.help" = "مقدّر من الطلب، بما في ذلك التعليمات، والإدخال، والأدوات، والصور، والسجل؛ هذا ليس استخدامًا محاسبًا. يحتفظ السجل المختصر ببدايته، وليس ملخصًا دلاليًا.";
-"product.context.files.help" = "يتم الإشارة إلى المرفقات غير الصور عن طريق المسار؛ تظهر خطوات الأدوات ما إذا كانت قد قُرئت. تظهر مصادر المعرفة أسفل الاستجابة.";
-"product.context.image.omitted" = "تم حذف الصورة: %@ (غير مقروءة، كبيرة جدًا، أو غير مدعومة)";
+"product.context.files.help" = "يشمل عدد الصور لقطات الفيديو المختارة. تُمرَّر مسارات الملفات الأخرى، وتبيّن خطوات الأدوات الملفات التي قُرئت. تظهر المصادر أسفل الإجابة.";
+"product.context.image.omitted" = "لم تُرسل بعض الصور أو لقطات الفيديو (%@). قد يتعذر قراءة الملف أو قد يتجاوز الحد المسموح به أو لا يدعمه النموذج.";
 "product.context.memory" = "مرجع الذاكرة: %@";
 "product.context.quote" = "اقتباس المحتوى الكامل";
 "product.context.quote.prefix" = "يرجى الرجوع إلى هذا المحتوى الأصلي مرة أخرى:";
@@ -3236,6 +3256,7 @@
 "project.knowledge.all" = "استخدم كل المعرفة في هذا المساحة";
 "project.knowledge.all.short" = "كل المعرفة";
 "project.knowledge.count" = "%d قواعد معرفة";
+"project.knowledge.none" = "لم تُحدَّد أي قاعدة معرفة";
 "project.knowledge.empty" = "لا توجد قواعد معرفة في هذا المساحة.";
 "project.knowledge.limit" = "%d / 128 قاعدة معرفة";
 "project.knowledge.missing" = "قاعدة المعرفة المحددة غير متاحة: %@";
@@ -3575,8 +3596,8 @@
 "settings.dispatcher.schedules" = "تمكين المهام المجدولة (للقراءة فقط)";
 "settings.dispatcher.schedules.desc" = "تشغيل المهام المقيدة بالقراءة حسب الجدول الزمني أثناء تشغيل AgRoom. إغلاق النافذة أمر مقبول؛ إيقاف التطبيق بـ ⁦⌘Q⁩ أو تسجيل الخروج يوقف الجدولة. لا تقوم عمليات التشغيل غير المراقبة بالموافقة تلقائياً على التأكيدات أو كتابة الملفات.";
 "settings.dispatcher.subagentSteps" = "ميزان خطوات الوكيل الفردي (خطوات الوكيل الفردي)";
-"settings.dispatcher.team" = "تمكين مهام الفريق (إصدار تجريبي للقراءة فقط)";
-"settings.dispatcher.team.desc" = "دع المُوجِّه ينفذ مهام بحث فرعية مستقلة على 2–4 وكلاء فرعيين في وضع القراءة فقط بالتوازي. لا يمكن للعمال كتابة الملفات، أو تشغيل الأوامر، أو إرسال البريد الإلكتروني، أو استشارة المستخدم. يزيد من تكلفة الرموز المميزة (Tokens)؛ ويُفعَّل في الدور التالي.";
+"settings.dispatcher.team" = "تمكين مهام الفريق";
+"settings.dispatcher.team.desc" = "يدعم العمل المتوازي والتسليم المتسلسل والمسودة والمراجعة. للقراءة فقط افتراضيًا؛ تتطلب كتابة الملفات تفعيلًا منفصلًا وموافقة لكل عملية. يزيد استخدام النموذج ويُفعّل في الدور التالي.";
 "settings.dispatcher.teamWrites" = "السماح بكتابة الملفات من قِبل الفريق (بموافقة على كل كتابة)";
 "settings.dispatcher.teamWrites.desc" = "يمكن للعمال كتابة ملفات نصية بتنسيق UTF-8 داخل مساحة عمل المحادثة الحالية. تظهر كل عملية كتابة في صندوق موافقة التعاون وتنتظر قرارك. لا توجد أوامر تشغيل، أو حذف، أو بريد إلكتروني، أو كتابات خارج مساحة العمل. يُفعَّل في الدور التالي.";
 "settings.dispatcher.temperature" = "درجة الحرارة";
@@ -3861,10 +3882,10 @@
 "skills.import.preview.overwrite" = "⚠️ يوجد مهارة بنفس الاسم بالفعل. سيؤدي الاستيراد إلى استبدالها (يتم نسخ النسخة السابقة احتياطيًا إلى مجلد versions/ ويمكن التراجع عنها من سجل الإصدارات)";
 "skills.import.preview.title" = "استيراد حزمة المهارة";
 "skills.reveal" = "إظهار في المستكشف";
-"skills.rewrite.action" = "بدء إعادة الكتابة";
+"skills.rewrite.action" = "إنشاء معاينة";
 "skills.rewrite.action.short" = "إعادة كتابة بالذكاء الاصطناعي";
 "skills.rewrite.dirty_hint" = "احفظ تغييراتك قبل استخدام إعادة الكتابة بالذكاء الاصطناعي";
-"skills.rewrite.hint" = "يتم إعادة التوليد من محتوى المهارة الحالي وملاحظات التحسين الخاصة بك؛ يتم استبدال SKILL.md والنصوص البرمجية في مكانها، مع الاحتفاظ بملفات الموارد الأخرى";
+"skills.rewrite.hint" = "صف التحسينات ثم راجع التغييرات الناتجة قبل تطبيقها.";
 "skills.rewrite.log.applied" = "اكتملت إعادة كتابة المهارة";
 "skills.rewrite.suggest" = "اقتراح تحسينات (الذكاء الاصطناعي)";
 "skills.rewrite.title" = "إعادة كتابة المهارة بالذكاء الاصطناعي";
@@ -3918,10 +3939,10 @@
 "team.artifacts" = "المرفقات";
 "team.artifacts.empty" = "لم يتم تخزين أي مرفقات.";
 "team.budget.reservation_failed" = "لا يمكن للميزانية المتبقية للفريق تغطية طلب النموذج التالي (الإدخال المقدر زائد الحد الأقصى للإخراج)؛ وقد يحدث هذا قبل استخدام أي رموز. قم بخفض حد الإخراج، أو تقليل التزامن، أو تقسيم المهمة، ثم أعد المحاولة.";
-"team.delete_confirm.message" = "حذف “%@”؟ سيتم إزالة تقرير المهمة المخزن، والمرفقات، ولقطات كتابة الملفات من هذا المساحة.";
+"team.delete_confirm.message" = "هل تريد حذف تقرير ومخرجات «%@»؟ تُحتفظ بلقطات كتابة الملفات للاستعادة.";
 "team.delete_confirm.title" = "حذف مهمة الفريق؟";
 "team.empty" = "لا توجد مهام فريق";
-"team.empty.desc" = "فعّل مهام الفريق في الإعدادات → الأدوات والأتمتة، ثم اطرح سؤالاً يحتوي على خيوط بحث مستقلة.";
+"team.empty.desc" = "اختر بدء التعاون، ثم العمل المتوازي أو التسليم المتسلسل أو المسودة والمراجعة أو سير عمل مخصص.";
 "team.error.budget" = "نفدت ميزانية مهمة الفريق. راجع النتيجة الجزئية قبل بدء مهمة جديدة بميزانية أكبر.";
 "team.error.no_agent" = "لا يوجد وكيل مفعّل يمكنه تشغيل هذه المهمة. فعّل وكیلاً في الوكلاء، ثم أعد المحاولة.";
 "team.error.plan" = "خطة الفريق غير صالحة. راجع المهمة وقدم خطة مصححة.";
@@ -4240,3 +4261,279 @@
 "workspace.reveal" = "إظهار في فايندر";
 "workspace.reveal.missing" = "لم يعد مجلد مساحة العمل موجودًا. ربما تم نقله أو حذفه.";
 "workspace.switch.blocked" = "أنهِ أو أوقف المهمة الحالية قبل التبديل إلى مساحة العمل الخاصة بها.";
+"notes.meeting.online" = "تسجيل اجتماع عبر الإنترنت";
+"notes.meeting.inPerson" = "تسجيل اجتماع حضوري";
+"notes.meeting.import" = "استيراد صوت أو فيديو لاجتماع";
+"notes.meeting.write" = "كتابة ملاحظة";
+"notes.entry.languages" = "لغات الملاحظة";
+"notes.entry.inherit" = "استخدام إعدادات المساحة";
+"notes.entry.output" = "لغة إجابة الذكاء الاصطناعي";
+"notes.entry.output.default" = "اتباع التعليمات";
+"notes.search.empty" = "لا توجد ملاحظات مطابقة";
+"notes.source.choose" = "اختر التسجيل الخاص بهذا النص";
+"notes.source.unavailable" = "التسجيل الأصلي لهذا النص غير متاح.";
+"notes.playback.pause" = "إيقاف مؤقت";
+"notes.entry.output.source" = "استخدام لغة المصدر";
+"notes.meeting.import.short" = "استيراد اجتماع";
+"notes.capture.imageTitle" = "ملاحظة مصورة %@";
+"notes.capture.pasteImage" = "لصق صورة";
+"notes.capture.insertImage" = "إدراج صورة…";
+"notes.capture.imageUnavailable" = "اختر صورة قابلة للقراءة أو انسخها ثم أعد المحاولة.";
+"notes.status.transcribed" = "تم النسخ";
+"notes.status.untranscribed" = "لم يُنسخ بعد";
+"notes.mode" = "وضع الملاحظات";
+"notes.mode.standard" = "عادي";
+"notes.mode.pro" = "احترافي";
+"notes.retranscribe" = "إعادة النسخ";
+"notes.transcript.empty" = "لا يوجد نص منسوخ بعد.";
+"notes.kind.text" = "ملاحظة نصية";
+"notes.kind.image" = "ملاحظة مصوّرة";
+"notes.kind.audio" = "تسجيل صوتي";
+"notes.kind.video" = "تسجيل فيديو";
+"notes.tab.visual" = "المرئيات";
+"notes.todos.needsSummary" = "أنشئ ملخصًا لتقسيمه إلى مهام، أو أضف مهمة يدويًا.";
+"notes.summary.needsTranscript" = "يلزم نص مفرّغ لإنشاء ملخص.";
+"notes.summary.needsText" = "أضف نصًا أو استورد ملفًا نصيًا أو استخرج النص من صورة لإنشاء ملخص.";
+"model.parameters.unknown_limits" = "بعض حدود النموذج غير معروفة. تستخدم القيم التلقائية ميزانيات متوافقة. حدّث قدرات النموذج أو اضبط الحدود يدوياً.";
+"model.parameters.reasoning_help" = "يُستخدم افتراضياً أعلى مستوى استدلال مؤكد الدعم. اختر الافتراضي لاستخدام إعداد المزود.";
+
+"apps.control.lower" = "الأدنى";
+"apps.control.upper" = "الأعلى";
+"apps.control.start" = "البداية";
+"apps.control.end" = "النهاية";
+"apps.control.newRow" = "صف جديد";
+"apps.control.addRow" = "إضافة صف";
+"apps.control.deleteRows" = "حذف الصفوف المحددة";
+"apps.control.columns" = "الأعمدة";
+"apps.control.constraint" = "تحقق من هذه القيمة وحاول مجددًا.";
+"apps.dialog.previous" = "السابق";
+"apps.dialog.next" = "التالي";
+"apps.dialog.commit" = "تأكيد";
+"apps.editor.find" = "بحث";
+"apps.navigation.select" = "اختر عنصرًا";
+"apps.font.size" = "الحجم: %d";
+"apps.font.bold" = "عريض";
+"apps.font.italic" = "مائل";
+"apps.font.underline" = "تسطير";
+"apps.font.strike" = "يتوسطه خط";
+"apps.font.alignment" = "المحاذاة";
+"apps.font.lineSpacing" = "تباعد الأسطر";
+"apps.font.color" = "اللون";
+"apps.font.leading" = "يسار";
+"apps.font.center" = "وسط";
+"apps.font.trailing" = "يمين";
+"apps.font.justified" = "ضبط";
+"apps.font.sample" = "نص عربي لتجربة الخط · 0123456789";
+"apps.canvas.tool" = "الأداة";
+"apps.canvas.select" = "تحديد";
+"apps.canvas.rectangle" = "مستطيل";
+"apps.canvas.ellipse" = "شكل بيضاوي";
+"apps.canvas.line" = "خط";
+"apps.canvas.freehand" = "رسم حر";
+"apps.canvas.text" = "نص";
+"apps.canvas.image" = "صورة";
+"apps.canvas.erase" = "محو";
+"apps.template.workbench" = "ورشة أصلية";
+
+"apps.editor.format" = "تنسيق";
+
+"agents.skills.scope" = "الوصول إلى المهارات";
+
+"agents.skills.scope.none" = "دون مهارات";
+
+"agents.skills.scope.selected" = "مهارات محددة";
+
+"agents.skills.scope.all" = "جميع المهارات المفعلة";
+
+"knowledge.image.add" = "إدراج صور";
+
+"knowledge.image.help" = "اختر الصور أو اسحبها أو الصقها. الحد الأقصى 10 ميجابايت للصورة و32 ميجابايت لكل عنصر بما في ذلك الإصدارات المحفوظة. تُحفظ الصور الأصلية مع العنصر؛ لا يحتفظ الإلغاء بصور جديدة.";
+
+"knowledge.image.pending" = "%d صور بانتظار الحفظ";
+
+"knowledge.image.limit" = "أضف حتى 16 صورة في المرة الواحدة. قسّم التحديدات الأكبر.";
+
+"knowledge.import.warning.imageWithoutText" = "لم يُتعرف على نص. يمكنك حفظ الصورة الأصلية وإضافة وصف لاحقًا.";
+
+"mail.compose.format.strikethrough" = "يتوسطه خط";
+
+"mail.compose.format.link" = "إضافة رابط أو إزالته";
+
+"mail.compose.insertImages" = "إدراج صور ضمن النص";
+
+"knowledge.import.error.imageLimit" = "تجاوز حد تخزين الصور: 10 ميجابايت للصورة و32 ميجابايت لكل عنصر بما في ذلك الإصدارات المحفوظة. اضغط الصور أو قلل عددها. أنشئ عنصرًا جديدًا إذا استهلكت الصور القديمة الحد.";
+
+// Team workflows
+"team.create" = "بدء التعاون";
+"team.create.workspace" = "مساحة العمل";
+"team.create.goal" = "هدف المهمة";
+"team.create.limit" = "%d / %d حرفًا";
+"team.create.no_agents" = "لا يوجد وكلاء مفعّلون في هذه المساحة. فعّل وكيلًا واحدًا على الأقل في صفحة الوكلاء.";
+"team.create.handoff" = "يُعدّ مسودة في محادثة جديدة ضمن مساحة العمل المحددة. يبدأ التنفيذ عند الإرسال، وتخضع كتابة الملفات لقواعد الموافقة في المحادثة.";
+"team.create.prepare" = "إعداد مسودة المحادثة";
+"team.create.workspace_changed" = "تغيّرت مساحة العمل المحددة. أغلق هذه النافذة وحددها مجددًا.";
+"team.create.prompt" = "استخدم نمط التعاون «%@» لإكمال الهدف التالي:\n%@";
+"team.workflow" = "نمط التعاون";
+"team.workflow.parallel" = "العمل المتوازي";
+"team.workflow.parallel.desc" = "يعالج الوكلاء أجزاء مستقلة من العمل، ثم يدمجون النتائج.";
+"team.workflow.pipeline" = "التسليم المتسلسل";
+"team.workflow.pipeline.desc" = "أكمل المراحل المتخصصة بالترتيب مع تمرير المخرجات إلى المراحل التالية.";
+"team.workflow.review" = "المسودة والمراجعة";
+"team.workflow.review.desc" = "أنشئ مسودة ثم راجعها بشكل مستقل، وقدّم نسخة منقحة كاملة تعالج الملاحظات.";
+"team.workflow.custom" = "سير عمل مخصص";
+"team.workflow.custom.desc" = "اجمع بين المراحل المتوازية والمتسلسلة وفقًا لاعتمادياتها. وضّح عمليات التسليم في الهدف.";
+"team.workflow.independent" = "يمكن البدء بشكل مستقل";
+"team.workflow.depends" = "يعتمد على: %@";
+"team.subtask.instructions" = "متطلبات المهمة";
+
+"skills.error.frontmatter.missing" = "يحتاج SKILL.md إلى ترويسة YAML بين سطرين يحتويان على ---.";
+
+"skills.error.frontmatter.invalid" = "تحقق من تنسيق %@ في SKILL.md. لا يمكن حفظ الحقول المكررة أو الصياغة غير المدعومة.";
+
+"skills.error.contract.schema" = "قاعدة الإدخال أو المخرج عند %@ غير صالحة أو غير مدعومة. صححها قبل الحفظ.";
+
+"skills.error.contract.input" = "تحقق من القيمة المطلوبة وتنسيق إدخال المهارة %@. لم يتم تشغيل البرنامج النصي.";
+
+"skills.error.package_changed" = "تغيرت المهارة بعد إنشاء المعاينة. أنشئ معاينة جديدة للاحتفاظ بآخر التعديلات.";
+
+"skills.rewrite.preview.title" = "مراجعة تعديلات المهارة";
+
+"skills.rewrite.preview.hint" = "راجع كل ملف قبل التطبيق. سيتم الاحتفاظ بالموارد الأخرى. تتطلب البرامج النصية تحققًا منفصلًا من التشغيل.";
+
+"skills.rewrite.preview.before" = "قبل";
+
+"skills.rewrite.preview.after" = "بعد";
+
+"skills.rewrite.preview.empty" = "لا توجد تغييرات في الملفات.";
+
+"skills.rewrite.preview.new" = "ملف جديد";
+
+"skills.rewrite.preview.apply" = "تطبيق التغييرات";
+
+"skills.rewrite.preview.disabled" = "سيتم تعطيل هذا الإصدار لأن أحد البرامج النصية لم يجتز الفحوصات.";
+
+"knowledge.history.title" = "مقارنة الإصدارات واستعادتها";
+
+"knowledge.history.restore.help" = "احفظ المحتوى كإصدار جديد مع الاحتفاظ بالعنوان والوسوم والمجلد. تُفحص التغييرات مجددًا قبل الاستعادة.";
+
+"knowledge.history.diff" = "المحتوى الحالي ← الإصدار المحدد";
+
+"knowledge.history.version" = "الإصدار المحدد";
+
+"knowledge.history.compareAgain" = "المقارنة مجددًا";
+
+"knowledge.history.restore" = "استعادة هذا المحتوى";
+
+"knowledge.history.restore.confirm" = "تأكيد وحفظ إصدار جديد";
+
+"knowledge.history.changed" = "تغير العنصر. قارنه مجددًا قبل الاستعادة.";
+
+"knowledge.history.more" = "تحميل إصدارات أخرى";
+
+"knowledge.source.origin.restore" = "إصدار مستعاد";
+
+"knowledge.source.origin.unknown" = "إصدار سابق";
+
+"knowledge.evidence.page" = "الصفحة %d";
+
+"knowledge.evidence.slide" = "الشريحة %d";
+
+"knowledge.evidence.region" = "منطقة نص الصورة";
+
+"knowledge.evidence.position" = "موضع الاقتباس";
+
+"knowledge.evidence.morePositions" = "يشمل هذا المقطع مواضع أخرى. وسّع المحتوى السابق الكامل لعرضها.";
+
+"knowledge.evidence.open" = "عرض موضع المصدر المحفوظ";
+
+"knowledge.evidence.choosePDF" = "اختيار PDF الأصلي لتحديد الموضع";
+
+"knowledge.evidence.choosePDF.help" = "اختر الأصل مجددًا للتحقق من محتواه وفتح الصفحة المقتبسة.";
+
+"knowledge.evidence.fullVersion" = "توسيع المحتوى السابق الكامل";
+
+"knowledge.history.media.help" = "يعرض السجل النص والصور المحفوظة. لا يعيد تلقائيًا تحميل مسارات الملفات القديمة أو الصور الخارجية.";
+
+// Collaboration execution and discussions
+"team.section.tasks" = "مهام التنفيذ";
+"team.section.discussions" = "المناقشات";
+"team.discussion.new" = "مناقشة جديدة";
+"team.discussion.members" = "المشاركون";
+"team.discussion.advisory" = "يناقش المشاركون المواد المقدمة دون أدوات. لخّص المناقشة لإعداد مسودة تنفيذ في مساحة العمل المحددة.";
+"team.discussion.speaking" = "%@ يرد الآن…";
+"team.discussion.target" = "المتحدث";
+"team.discussion.all" = "جميع المشاركين";
+"team.discussion.rounds" = "%d جولة";
+"team.discussion.input" = "رسالة للمناقشة";
+"team.discussion.stopping" = "جارٍ الإيقاف…";
+"team.discussion.stop" = "إيقاف";
+"team.discussion.continue" = "متابعة جولة";
+"team.discussion.summarize" = "تلخيص";
+"team.discussion.send" = "إرسال";
+"team.discussion.prepare" = "إعداد مسودة التنفيذ";
+"team.discussion.empty" = "اختر مناقشة أو أنشئ واحدة";
+"team.discussion.delete_confirm" = "هل تريد حذف هذه المناقشة ورسائلها المحفوظة؟";
+"team.discussion.you" = "أنت";
+"team.discussion.conclusion" = "الخلاصة";
+"team.discussion.estimated_usage" = "نحو %d رمز";
+"team.discussion.usage" = "%d رمز";
+"team.discussion.title" = "موضوع المناقشة";
+"team.discussion.member_hint" = "اختر حتى أربعة مشاركين مفعّلين. يحدد ترتيب الاختيار ترتيب الحديث.";
+"team.discussion.execution_prompt" = "أكمل المهمة باستخدام مواد المناقشة أدناه. حافظ على طلبات المستخدم الأصلية، وتحقق من التوصيات والأدلة، والتزم بمساحة العمل والميزانية وقواعد الموافقة في المحادثة الحالية.";
+"team.discussion.error" = "تعذرت متابعة المناقشة. تحقق من المشاركين وإعدادات النموذج ثم أعد المحاولة.";
+"team.discussion.from_task" = "مناقشة هذه المهمة";
+"team.discussion.error.invalidSelection" = "اختر من مشارك واحد إلى أربعة مشاركين مفعّلين ومتحدثًا صالحًا.";
+"team.discussion.error.limitReached" = "تجاوزت المناقشة أو عملية التسليم الحد المسموح. اختصر المواد أو ابدأ مناقشة جديدة.";
+"team.discussion.error.staleRevision" = "تغيّرت المناقشة في نافذة أخرى. أعد فتحها قبل المتابعة.";
+"team.discussion.error.unavailable" = "المناقشة أو المشاركون غير متاحين. تحقق من الاختيار وإعدادات النموذج.";
+"team.workflow.auto" = "اختيار تلقائي";
+"team.workflow.auto.desc" = "استخدم مساعدًا واحدًا للعمل البسيط، وفريقًا عندما يفيد البحث المستقل أو التسليم بين المتخصصين.";
+"team.workflow.auto.prompt" = "اختر أسلوب التنفيذ المناسب. أكمل العمل البسيط مباشرة أو بواسطة متخصص واحد، واستخدم فريقًا عندما يضيف تقسيم العمل قيمة مع توضيح السبب.";
+"team.auto.max_rounds" = "حد جولات التنقيح التلقائي: %d";
+"team.auto.readonly" = "يتطلب التنقيح التلقائي تعطيل كتابة ملفات الفريق.";
+"team.auto.request" = "نفّذ للقراءة فقط. إذا رفض التحقق المحتوى، اسمح بما يصل إلى %d جولات تنقيح تلقائي ضمن الميزانية والموعد نفسيهما.";
+"team.auto.round" = "جولة التنقيح التلقائي %d";
+"team.stats.title" = "استخدام التعاون مؤخرًا";
+"team.stats.row" = "%@: اكتمل %d/%d · الوسيط %d رمز · %d ث";
+"team.stats.note" = "استنادًا إلى مهام حديثة في هذه المساحة. تختلف النماذج وصعوبة المهام، لذا تُستخدم البيانات السابقة كمرجع.";
+"team.stats.unavailable" = "تعذر تحميل سجل الاستخدام. لا يزال بإمكانك إعداد مهمة.";
+"team.resume" = "متابعة المراحل غير المكتملة";
+"team.resume.confirm.title" = "هل تريد إعادة استخدام المراحل المكتملة؟";
+"team.resume.confirm.message" = "تابع «%@» باستخدام المخرجات المحفوظة القابلة للتحقق. تحتفظ الملاحظات بتواريخها ولا تُحدّث البيانات الخارجية. تفرض المدخلات المتغيرة أو غير القابلة للتحقق تنفيذًا جديدًا، دون إعادة كتابة الملفات.";
+"team.resume.invalidated" = "تعذر تأكيد مطابقة إصدارات المدخلات لنقطة الحفظ، فأُعيد تنفيذ المراحل.";
+"team.resume.observed" = "ملاحظة معاد استخدامها من %@";
+"team.resume.source" = "التنفيذ الأصلي";
+"team.assignment" = "%@ · %@ · %@";
+"team.assignment.explicitID" = "اختيار بالمعرّف";
+"team.assignment.exactName" = "المشارك المحدد";
+"team.assignment.role" = "تطابق الدور";
+"team.assignment.capabilityFit" = "تطابق القدرات";
+"team.checks.title" = "التحقق البرمجي";
+"team.check.jsonSchema" = "بنية JSON";
+"team.check.textContains" = "المحتوى المطلوب";
+"team.check.evidenceCount" = "عدد الأدلة";
+"team.check.artifactCount" = "عدد المخرجات";
+"team.check.projectCheck" = "سجل البناء أو الاختبار المتحقق";
+"team.checks.failed" = "لم تنجح فحوص القبول البرمجية.";
+"team.check.failed" = "لم ينجح الفحص %d (%@).";
+"team.outcome.skipped" = "تم التخطي";
+"team.branch.skipped" = "لم يتم اختيار هذا الفرع.";
+"team.branch.invalid" = "تعذر تقييم مخرجات قرار التفرع. تحقق من JSON ومراجع الحقول.";
+"team.branch.worker_skip" = "لا يمكن للعامل تخطي مرحلته بنفسه؛ تم تسجيل فشلها.";
+"team.auto.prepare_failed" = "تعذر إعداد التنقيح التلقائي. تحقق من المشاركين والميزانية المتبقية.";
+"team.auto.incomplete" = "لم يكتمل التنقيح التلقائي.";
+"team.auto.deadline" = "انتهت مهلة التنقيح التلقائي أو تم إلغاؤه.";
+"team.error.assignment.unavailable" = "الوكيل المحدد غير موجود أو معطل. اختر مشاركًا متاحًا.";
+"team.error.assignment.ambiguous" = "يوجد أكثر من وكيل مفعّل بهذا الاسم. اختر المشارك بمعرّفه الثابت.";
+"team.error.assignment.unsupportedTools" = "لا تتوفر لدى الوكلاء الأدوات المطلوبة ضمن صلاحيات المهمة. عدّل المتطلبات أو التعيين.";
+"team.error.assignment.modelMismatch" = "نموذج الوكيل لا يطابق النموذج المطلوب. عدّل النموذج أو متطلبات المهمة.";
+
+"team.verify.unavailable" = "المهمة غير متاحة لإعادة التحقق أو تغيّرت حالتها. استخدم مهمة التنفيذ الحالي واحصل أولًا على سجلات الفحص المطلوبة.";
+
+"team.discussion.reference" = "مواد مرجعية";
+
+"chat.pin.failed" = "تعذّر حفظ تغيير التثبيت. حاول مجددًا.";
+"browser.dialog.blocked" = "تم حظر مربع حوار من هذه الصفحة.";
+
+/* Release distribution */
+"settings.distribution.unnotarized" = "إصدار تجريبي غير موثّق لدى Apple. قد يمنع macOS فتح هذا التطبيق.";

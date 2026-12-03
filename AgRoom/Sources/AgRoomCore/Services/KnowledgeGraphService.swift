@@ -187,51 +187,69 @@ public final class KnowledgeGraphService: Sendable {
                                       progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws {
         struct VectorDocument: Sendable { let id: String; let hash: String; let vector: [Float]; let dirty: Bool }
         let documents: [VectorDocument] = try await service.databaseQueue.read { db in
-            let rows = try Row.fetchAll(db, sql: """
+            let rows = try Row.fetchCursor(db, sql: """
                 SELECT d.itemId, d.sourceHash, c.embedding, g.sourceHash AS graphHash, g.modelIdentity AS graphModel
                 FROM knowledge_embedding_documents d JOIN knowledge_passages c ON c.itemId = d.itemId
                 LEFT JOIN knowledge_graph_similarity_documents g ON g.itemId = d.itemId
                 WHERE d.modelIdentity = ? ORDER BY d.itemId, c.ordinal
                 """, arguments: [modelIdentity])
-            var grouped: [String: (String, [Float], Int, Bool)] = [:]
-            for row in rows {
-                let id: String = row["itemId"], hash: String = row["sourceHash"]
+            var documents: [VectorDocument] = []
+            var id: String?, hash = "", dirty = false
+            var sum = [Float](repeating: 0, count: KnowledgeVector.dimension)
+            func finishDocument() throws {
+                if let id { documents.append(.init(id: id, hash: hash, vector: try KnowledgeVector.normalized(sum), dirty: dirty)) }
+            }
+            while let row = try rows.next() {
+                try Task.checkCancellation()
+                let nextID: String = row["itemId"]
+                if id != nextID {
+                    try finishDocument()
+                    id = nextID
+                    hash = row["sourceHash"]
+                    dirty = (row["graphHash"] as String?) != hash || (row["graphModel"] as String?) != modelIdentity
+                    sum = [Float](repeating: 0, count: KnowledgeVector.dimension)
+                }
                 let vector = try KnowledgeVector.decode(row["embedding"])
-                var value = grouped[id] ?? (hash, [Float](repeating: 0, count: vector.count), 0,
-                    (row["graphHash"] as String?) != hash || (row["graphModel"] as String?) != modelIdentity)
-                for index in vector.indices { value.1[index] += vector[index] }
-                value.2 += 1; grouped[id] = value
+                guard SIMDVectorMath.accumulateWeighted(vector, into: &sum) else { throw KnowledgeEmbeddingError.invalidVector }
             }
-            return try grouped.keys.sorted().map { id in
-                let value = grouped[id]!
-                return VectorDocument(id: id, hash: value.0, vector: try KnowledgeVector.normalized(value.1), dirty: value.3)
-            }
+            try finishDocument()
+            return documents
         }
         let dirty = documents.filter(\.dirty)
-        for (index, document) in dirty.enumerated() {
-            try Task.checkCancellation()
-            var best: [(VectorDocument, Float)] = []
-            for candidate in documents where candidate.id != document.id {
-                try Task.checkCancellation()
-                let score = zip(document.vector, candidate.vector).reduce(Float(0)) { $0 + $1.0 * $1.1 }
-                if score >= threshold { best.append((candidate, score)) }
-                if best.count > 64 { best.sort { $0.1 > $1.1 }; best = Array(best.prefix(max(1, min(neighbors, 8)))) }
-            }
-            best.sort { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.id < $1.0.id }
-            let matches = Array(best.prefix(max(1, min(neighbors, 8))))
-            try await service.databaseQueue.write { db in
-                guard try String.fetchOne(db, sql: "SELECT sourceHash FROM knowledge_embedding_documents WHERE itemId = ? AND modelIdentity = ?",
-                                          arguments: [document.id, modelIdentity]) == document.hash else { return }
-                try db.execute(sql: "DELETE FROM knowledge_graph_similarity WHERE fromId = ?", arguments: [document.id])
-                for (candidate, score) in matches {
-                    guard try String.fetchOne(db, sql: "SELECT sourceHash FROM knowledge_embedding_documents WHERE itemId = ? AND modelIdentity = ?",
-                                              arguments: [candidate.id, modelIdentity]) == candidate.hash else { continue }
-                    try db.execute(sql: "INSERT OR REPLACE INTO knowledge_graph_similarity VALUES (?,?,?,?,?,?)",
-                                   arguments: [document.id, candidate.id, document.hash, candidate.hash, modelIdentity, score])
+        let limit = max(1, min(neighbors, 8))
+        for start in stride(from: 0, to: dirty.count, by: 64) {
+            let end = min(start + 64, dirty.count)
+            var batch: [(VectorDocument, [(VectorDocument, Float)])] = []
+            for document in dirty[start..<end] {
+                var best: [(VectorDocument, Float)] = []
+                for candidate in documents where candidate.id != document.id {
+                    try Task.checkCancellation()
+                    guard let score = SIMDVectorMath.dot(document.vector, candidate.vector), score >= threshold else { continue }
+                    let index = best.firstIndex { $0.1 < score || ($0.1 == score && candidate.id < $0.0.id) } ?? best.count
+                    if index < limit {
+                        best.insert((candidate, score), at: index)
+                        if best.count > limit { best.removeLast() }
+                    }
                 }
-                try db.execute(sql: "INSERT OR REPLACE INTO knowledge_graph_similarity_documents VALUES (?,?,?)", arguments: [document.id, document.hash, modelIdentity])
+                batch.append((document, best))
             }
-            progress(Double(index + 1) / Double(max(dirty.count, 1)))
+            try await service.databaseQueue.write { [batch] db in
+                for (document, matches) in batch {
+                    try Task.checkCancellation()
+                    guard try String.fetchOne(db, sql: "SELECT sourceHash FROM knowledge_embedding_documents WHERE itemId = ? AND modelIdentity = ?",
+                                              arguments: [document.id, modelIdentity]) == document.hash else { continue }
+                    try db.execute(sql: "DELETE FROM knowledge_graph_similarity WHERE fromId = ?", arguments: [document.id])
+                    for (candidate, score) in matches {
+                        guard try String.fetchOne(db, sql: "SELECT sourceHash FROM knowledge_embedding_documents WHERE itemId = ? AND modelIdentity = ?",
+                                                  arguments: [candidate.id, modelIdentity]) == candidate.hash else { continue }
+                        try db.execute(sql: "INSERT OR REPLACE INTO knowledge_graph_similarity VALUES (?,?,?,?,?,?)",
+                                       arguments: [document.id, candidate.id, document.hash, candidate.hash, modelIdentity, score])
+                    }
+                    try db.execute(sql: "INSERT OR REPLACE INTO knowledge_graph_similarity_documents VALUES (?,?,?)",
+                                   arguments: [document.id, document.hash, modelIdentity])
+                }
+            }
+            progress(Double(end) / Double(dirty.count))
         }
         progress(1)
         NotificationCenter.default.post(name: Self.didChange, object: nil)
@@ -249,7 +267,7 @@ public final class KnowledgeGraphService: Sendable {
                       includeTags: Bool = true, includeSimilarity: Bool = true, includeRelations: Bool = true,
                       includeExcluded: Bool = false) async throws -> KnowledgeGraph {
         let base = KnowledgeGraph.build(from: items, paths: paths)
-        let ids = Set(items.map(\.id))
+        let ids = String(decoding: try JSONEncoder().encode(items.map(\.id.uuidString)), as: UTF8.self)
         let derived: ([KnowledgeGraph.Node], [KnowledgeGraph.Edge]) = try await service.databaseQueue.read { db in
             var nodes: [KnowledgeGraph.Node] = [], edges: [KnowledgeGraph.Edge] = []
             var entityIDs = Set<String>()
@@ -257,10 +275,11 @@ public final class KnowledgeGraphService: Sendable {
                 let rows = try Row.fetchAll(db, sql: """
                     SELECT r.*, COALESCE(d.decision, 'proposed') AS decision FROM knowledge_graph_relations r
                     JOIN knowledge_graph_documents g ON g.itemId = r.itemId AND g.sourceHash = r.sourceHash AND g.status = 'succeeded'
-                    LEFT JOIN knowledge_graph_decisions d ON d.id = r.id ORDER BY r.id
-                    """)
+                    LEFT JOIN knowledge_graph_decisions d ON d.id = r.id
+                    WHERE r.itemId IN (SELECT value FROM json_each(?)) ORDER BY r.id
+                    """, arguments: [ids])
                 for row in rows {
-                    guard let itemID = UUID(uuidString: row["itemId"]), ids.contains(itemID) else { continue }
+                    guard let itemID = UUID(uuidString: row["itemId"]) else { continue }
                     let decision: String = row["decision"]
                     guard includeExcluded || decision != "excluded" else { continue }
                     let subject: String = row["subject"], object: String = row["object"]
@@ -284,11 +303,12 @@ public final class KnowledgeGraphService: Sendable {
                     SELECT s.* FROM knowledge_graph_similarity s
                     JOIN knowledge_embedding_documents a ON a.itemId=s.fromId AND a.sourceHash=s.fromHash AND a.modelIdentity=s.modelIdentity
                     JOIN knowledge_embedding_documents b ON b.itemId=s.toId AND b.sourceHash=s.toHash AND b.modelIdentity=s.modelIdentity
-                    WHERE s.modelIdentity = ? ORDER BY s.score DESC
-                    """, arguments: [modelIdentity])
+                    WHERE s.modelIdentity = ? AND s.fromId IN (SELECT value FROM json_each(?))
+                        AND s.toId IN (SELECT value FROM json_each(?)) ORDER BY s.score DESC
+                    """, arguments: [modelIdentity, ids, ids])
                 var seen = Set<String>()
                 for row in rows {
-                    guard let from = UUID(uuidString: row["fromId"]), let to = UUID(uuidString: row["toId"]), ids.contains(from), ids.contains(to) else { continue }
+                    guard let from = UUID(uuidString: row["fromId"]), let to = UUID(uuidString: row["toId"]) else { continue }
                     let pair = [from.uuidString, to.uuidString].sorted().joined(separator: ":")
                     guard seen.insert(pair).inserted else { continue }
                     edges.append(.init(id: "similar:" + pair, from: from.uuidString, to: to.uuidString, kind: .similarity))
@@ -332,10 +352,8 @@ public struct ModelKnowledgeGraphExtractor: Sendable {
                 """),
             .init(role: .user, text: "Title: \(passage.title)\nSource passage:\n\(passage.content)")
         ], tools: [], config: LLMConfig(maxTokens: 8192, temperature: 0))
-        let raw = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = raw.hasPrefix("```") ? raw.components(separatedBy: .newlines).dropFirst().dropLast().joined(separator: "\n") : raw
-        guard !reply.isTruncated, body.utf8.count <= 100_000, let data = body.data(using: .utf8),
-              let values = try? JSONDecoder().decode([KnowledgeExtractedRelation].self, from: data) else { throw KnowledgeGraphError.invalidExtraction }
+        guard !reply.isTruncated, reply.text.utf8.count <= 100_000,
+              let values = try? StructuredModelOutput.decode([KnowledgeExtractedRelation].self, from: reply.text) else { throw KnowledgeGraphError.invalidExtraction }
         return values
     }
 }

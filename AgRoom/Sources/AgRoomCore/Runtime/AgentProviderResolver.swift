@@ -33,7 +33,7 @@ public struct AgentProviderResolver: Sendable {
             throw AgentModelError.providerUnavailable
         }
         try EndpointSafety.validate(config.endpoint)
-        return makeProvider(config, provider.usageRecorder).withParameterMode(provider.parameterMode)
+        return makeProvider(config, provider.usageRecorder).withParameterMode(provider.parameterMode, inheriting: provider.transportSpace)
     }
 
     static func resolve(_ agent: Agent, inheriting provider: CloudProvider, using resolver: Self?) throws -> CloudProvider {

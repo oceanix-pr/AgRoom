@@ -8,7 +8,7 @@ import AgRoomCore
 /// P0a 只支持只读 Agent 任务；没有运行数据时展示真实空态。
 @MainActor
 public struct ScheduledTasksView: View {
-    let hub: Hub
+    let spaceScope: SpaceScope
     private let space: AppSpace
     private let source: ProductRoute?
     private let observeHostServices: Bool
@@ -39,12 +39,16 @@ public struct ScheduledTasksView: View {
     }
 
     public init(hub: Hub) {
-        self.init(hub: hub, source: nil)
+        self.init(spaceScope: hub.scope(for: hub.spaceStore.current))
     }
 
-    init(hub: Hub, source: ProductRoute?, observeHostServices: Bool = true, center: ScheduledTaskCenter = .shared) {
-        self.hub = hub; self.space = hub.spaceStore.current
-        self.source = source?.space == hub.spaceStore.current ? source : nil
+    public init(spaceScope: SpaceScope) {
+        self.init(spaceScope: spaceScope, source: nil)
+    }
+
+    init(spaceScope: SpaceScope, source: ProductRoute?, observeHostServices: Bool = true, center: ScheduledTaskCenter = .shared) {
+        self.spaceScope = spaceScope; self.space = spaceScope.space
+        self.source = source?.space == spaceScope.selectedSpace ? source : nil
         self.observeHostServices = observeHostServices
         self._center = State(initialValue: center)
     }
@@ -73,7 +77,7 @@ public struct ScheduledTasksView: View {
                     await loadRuns()
                 } else { selectedTaskID = nil; show(L.string("product.tasks.source_unavailable")) }
             }
-            if !Task.isCancelled, hub.spaceStore.current == space, let draft = source?.scheduledDraft, draft.space == space {
+            if !Task.isCancelled, spaceScope.isCurrent, let draft = source?.scheduledDraft, draft.space == space {
                 if tasks.contains(where: { $0.id == draft.task.id }) { selectedTaskID = draft.task.id; await loadRuns() }
                 else { editorRequest = EditorRequest(id: draft.task.id, task: draft.task, isNew: true) }
             }
@@ -93,7 +97,7 @@ public struct ScheduledTasksView: View {
             ScheduledTaskEditor(
                 original: request.task,
                 isNew: request.isNew, space: space, masterEnabled: scheduledEnabled, price: modelPrice,
-                isCurrent: { hub.spaceStore.current == space },
+                isCurrent: { spaceScope.isCurrent },
                 onSave: { task in try await save(task, isNew: request.isNew) }
             )
         }
@@ -452,9 +456,9 @@ public struct ScheduledTasksView: View {
                         .foregroundStyle(.tertiary)
                         .textSelection(.enabled)
                 }
-                ScheduledRunInfoView(hub: hub, space: space, run: run)
+                ScheduledRunInfoView(spaceScope: spaceScope, space: space, run: run)
                 if run.isTerminal, !(run.outputText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    ScheduledResultActionsView(hub: hub, space: space, run: run) {
+                    ScheduledResultActionsView(spaceScope: spaceScope, space: space, run: run) {
                         ProductRoute.open(space: space, page: "chat", draft: $0)
                     }.id(run.id)
                 }
@@ -502,7 +506,7 @@ public struct ScheduledTasksView: View {
     // MARK: - Data
 
     private func load() async {
-        guard let taskStore = hub.makeScheduledTaskStore(for: space) else {
+        guard let taskStore = spaceScope.makeScheduledTaskStore() else {
             show(L.string("scheduled.error.database_unavailable"))
             return
         }
@@ -512,11 +516,11 @@ public struct ScheduledTasksView: View {
             let loaded = try await taskStore.all()
             guard !Task.isCancelled else { return }
             tasks = loaded
-            let prices = try await hub.makeProductPreferencesService(for: space)?.load([ProductModelPrice].self, key: "model-prices") ?? []
-            let providers = try await hub.providerService?.getAll().filter(\.isEnabled) ?? []
+            let prices = try await spaceScope.makeProductPreferencesService()?.load([ProductModelPrice].self, key: "model-prices") ?? []
+            let providers = try await spaceScope.providerService?.getAll().filter(\.isEnabled) ?? []
             let preferred = UserDefaults.standard.string(forKey: "agroom.chat.providerId").flatMap(UUID.init(uuidString:))
             let provider = providers.first { $0.id == preferred } ?? providers.first
-            guard !Task.isCancelled, hub.spaceStore.current == space else { return }
+            guard !Task.isCancelled, spaceScope.isCurrent else { return }
             modelPrice = provider.flatMap { selected in prices.first { $0.model == selected.model && $0.applies(to: selected) } }
             if let selectedTaskID, loaded.contains(where: { $0.id == selectedTaskID }) {
                 // 保留当前选择
@@ -531,7 +535,7 @@ public struct ScheduledTasksView: View {
     }
 
     private func loadRuns() async {
-        guard let selectedTaskID, let runStore = hub.makeScheduledRunStore(for: space) else {
+        guard let selectedTaskID, let runStore = spaceScope.makeScheduledRunStore() else {
             runs = []
             return
         }
@@ -552,8 +556,8 @@ public struct ScheduledTasksView: View {
     }
 
     private func save(_ task: ScheduledTask, isNew: Bool) async throws {
-        guard hub.spaceStore.current == space, !Task.isCancelled else { throw ScheduledExperienceError.changed }
-        guard let store = hub.makeScheduledTaskStore(for: space) else {
+        guard spaceScope.isCurrent, !Task.isCancelled else { throw ScheduledExperienceError.changed }
+        guard let store = spaceScope.makeScheduledTaskStore() else {
             throw UIError.databaseUnavailable
         }
         if isNew {
@@ -571,7 +575,7 @@ public struct ScheduledTasksView: View {
 
     private func updateEnabled(_ task: ScheduledTask, enabled: Bool) {
         Task {
-            guard let store = hub.makeScheduledTaskStore(for: space) else {
+            guard let store = spaceScope.makeScheduledTaskStore() else {
                 show(L.string("scheduled.error.database_unavailable"))
                 return
             }
@@ -591,7 +595,7 @@ public struct ScheduledTasksView: View {
         center.cancel(taskID: task.id, space: space)
         Task {
             defer { isDeleting = false }
-            guard let store = hub.makeScheduledTaskStore(for: space) else {
+            guard let store = spaceScope.makeScheduledTaskStore() else {
                 show(L.string("scheduled.error.database_unavailable"))
                 return
             }

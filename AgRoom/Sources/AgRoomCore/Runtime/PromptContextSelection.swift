@@ -40,8 +40,8 @@ enum PromptContextSelection {
     static func agents(_ items: [Agent], query: String) -> [Agent] {
         let words = KnowledgeRanker.tokenize(String(query.prefix(8_000)))
         return items.filter(\.isEnabled).sorted {
-            let lhs = score($0.name + " " + $0.description, words: words)
-            let rhs = score($1.name + " " + $1.description, words: words)
+            let lhs = score($0.name + " " + $0.nickname + " " + $0.description, words: words)
+            let rhs = score($1.name + " " + $1.nickname + " " + $1.description, words: words)
             return lhs != rhs ? lhs > rhs : $0.toolName < $1.toolName
         }.prefix(6).map { agent in
             var bounded = agent

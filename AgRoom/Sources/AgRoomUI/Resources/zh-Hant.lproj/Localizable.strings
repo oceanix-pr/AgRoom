@@ -61,7 +61,7 @@
 "team.acceptance" = "驗收標準";
 "team.search" = "搜尋協作任務";
 "team.empty" = "暫無協作任務";
-"team.empty.desc" = "在設定 → 工具與自動化中啟用多智體協作，然後提出包含多個獨立研究方向的請求。";
+"team.empty.desc" = "按一下「發起協作」，選擇並行分工、循序接力、製作與評審或自訂流程。";
 "team.refresh" = "重新整理";
 "team.delete_confirm.title" = "刪除協作任務？";
 "team.retry" = "重試";
@@ -81,7 +81,7 @@
 "team.approval.chat.new_content" = "新內容";
 "team.retry.confirm.title" = "重試這個團隊任務？";
 "team.retry.confirm.message" = "將以新的執行 ID 重試「%@」。這是唯讀重跑，不會重放檔案寫入。";
-"team.delete_confirm.message" = "刪除「%@」？此空間儲存的任務報告、產物與檔案寫入快照會一併移除。";
+"team.delete_confirm.message" = "刪除「%@」的任務報告與產物？檔案寫入快照會保留，供後續復原。";
 "team.load_failed" = "無法載入協作任務。";
 "team.subtasks" = "子任務";
 "team.evidence" = "證據";
@@ -278,7 +278,7 @@
 "agents.form.personality" = "性格";
 "agents.form.speakingStyle" = "說話風格";
 "agents.form.personality.none" = "未設定";
-"agents.form.persona.help" = "設定後，智體每次回答都以一句貼合性格、含名字的「XX來幫您」開場，措辭每次不同。";
+"agents.form.persona.help" = "性格和風格只影響表達方式；優先遵循任務要求的語言與輸出格式，委派結果不加入問候。";
 "agents.form.ai.placeholder" = "一句話描述想要的智體，如「幫我審閱合約風險條款的助手」";
 "agents.form.ai.generate" = "AI 生成";
 "agents.form.ai.help" = "生成結果填充到下方表單，確認無誤後點「儲存」才會生效。";
@@ -292,9 +292,9 @@
 "db.nlsql.generate" = "轉 SQL";
 "agents.required" = "必填";
 "agents.tab.skills" = "技能";
-"agents.skills.hint" = "不勾選任何技能時，智體可使用全部已啟用技能；勾選後僅可使用所勾選的技能。";
+"agents.skills.hint" = "請選擇全部已啟用技能、指定技能或不使用技能。指定模式下未勾選任何技能時，不開放技能。";
 "agents.skills.empty" = "技能庫為空，可先到「技能」頁建立。";
-"agents.skills.all_available" = "未掛載技能，全部可用";
+"agents.skills.all_available" = "全部已啟用技能可用";
 "agents.skills.mounted_count" = "已掛載 %d 個技能";
 
 /* Knowledge */
@@ -394,8 +394,8 @@
 "skills.create.ai.log.thinking.done" = "思考完成，開始生成技能包";
 "skills.create.ai.log.generating" = "生成技能包…";
 "skills.rewrite.title" = "AI 重寫技能";
-"skills.rewrite.hint" = "基於現有技能內容與你的改進說明重新生成，就地覆蓋 SKILL.md 與腳本，其他資源檔案保持不變";
-"skills.rewrite.action" = "開始重寫";
+"skills.rewrite.hint" = "描述改進需求，產生後先審閱修改內容，再決定套用。";
+"skills.rewrite.action" = "產生修改預覽";
 "skills.rewrite.action.short" = "AI 重寫";
 "skills.rewrite.dirty_hint" = "請先儲存修改再使用 AI 重寫";
 "skills.rewrite.log.applied" = "技能已重寫完成";
@@ -725,7 +725,7 @@
 "error.database" = "本機資料暫時無法存取，請稍後重試。若持續出現，請完整結束並重新開啟應用程式，再檢查資料與備份。";
 "error.chat.records_incompatible" = "目前空間的對話資料無法讀取，資料庫結構或資料格式可能與應用程式版本不相容。請完整結束並重新開啟最新版應用程式；若仍失敗，請保留原資料庫並檢查備份。";
 "error.endpoint.insecure" = "端點必須使用 HTTPS，僅本機服務（localhost / 127.0.0.1 / ::1）允許 HTTP。";
-"chat.attach.add" = "加入附件（圖片/音訊，供 OCR 或轉寫）";
+"chat.attach.add" = "加入檔案、圖片、影片或音訊";
 "chat.attach.paste_failed" = "無法貼上圖片。請重新複製，或透過附件按鈕選取圖片檔案。";
 "search.sessions" = "搜尋對話";
 "search.mail" = "搜尋郵件";
@@ -832,8 +832,8 @@
 "settings.dispatcher.maxTokens" = "單次回覆上限（Token）";
 "settings.dispatcher.maxSteps" = "工具步數預算（max steps）";
 "settings.dispatcher.subagentSteps" = "智體步數預算（sub-agent steps）";
-"settings.dispatcher.team" = "啟用多智體協作（唯讀測試）";
-"settings.dispatcher.team.desc" = "允許調度 Agent 把獨立的研究子任務並行交給 2–4 個唯讀智體；智體不能寫檔案、執行 Shell、寄郵件或向使用者提問。會增加 token 消耗，下一輪對話生效。";
+"settings.dispatcher.team" = "啟用多智體協作";
+"settings.dispatcher.team.desc" = "支援並行分工、循序接力和製作與評審。預設唯讀；團隊檔案寫入需另外開啟並逐次審批。會增加模型用量，從下一輪生效。";
 "settings.dispatcher.teamWrites" = "允許團隊寫檔案（逐次審批）";
 "settings.dispatcher.teamWrites.desc" = "智體只能寫目前會話工作區內的 UTF-8 文字檔；每次寫入都會出現在「協作」審批收件箱，等待你逐次批准。不提供 Shell、刪除、郵件或工作區外寫入。下一輪對話生效。";
 "settings.dispatcher.history" = "歷史訊息視窗";
@@ -1358,9 +1358,9 @@
 "product.context.request" = "最近請求約 %d Token · %d 張圖片 · %d 個工具 · 共 %d 次請求";
 "product.context.estimate.help" = "按實際請求物件估算，包含系統提示、輸入、工具、圖片和歷史；不等於計費用量。歷史截斷僅保留開頭，並非語義摘要。";
 "product.context.attachment" = "附件參照：%@";
-"product.context.image.omitted" = "未傳送圖片：%@（載入失敗、超限或模型不支援）";
+"product.context.image.omitted" = "未傳送圖片或影片畫面（%@）。可能是檔案無法讀取、超出限制或模型不支援圖片。";
 "product.context.memory" = "參考記憶：%@";
-"product.context.files.help" = "非圖片附件只提供路徑，是否讀取請檢視工具步驟。知識來源顯示在回答下方。";
+"product.context.files.help" = "圖片數包含影片取樣畫面。其他附件透過路徑提供，可在工具步驟中查看讀取記錄。知識來源顯示在回答下方。";
 "product.context.quote" = "補入完整內容";
 "product.context.quote.prefix" = "以下是需要重新參考的原文：";
 "product.context.tools" = "可用工具詳情";
@@ -2325,6 +2325,26 @@
 "apps.script.artifact.details" = "大小：%ld 位元組\nSHA-256：%@";
 "apps.script.diagnostics" = "Python 輸出";
 "apps.script.selectFile" = "選擇已匯入的應用程式檔案";
+"apps.image.choose" = "選擇圖片…";
+"apps.control.choose" = "請選擇…";
+"apps.control.font" = "選擇字體…";
+"apps.control.fontFile" = "匯入字體檔案";
+"apps.control.fontUnavailable" = "無法讀取此字體檔案。請選擇其他字體或匯入字體檔案。";
+"apps.control.folder" = "選擇檔案夾…";
+"apps.control.required" = "此項為必填項。";
+"apps.control.length" = "請輸入 %d 至 %d 個字元或項目。";
+"apps.control.invalid" = "請檢查「%@」後再試一次。";
+"apps.control.number" = "請輸入有效的有限數值。";
+"apps.control.invalidTree" = "樹狀資料有循環或缺少父層，請修正資料來源。";
+"apps.control.previewUnavailable" = "請選擇應用檔案或產生結果後預覽。";
+"apps.control.exportDetails" = "將此檔案（%@）匯出至所選位置。";
+"apps.control.exported" = "檔案已匯出";
+"apps.template.controls" = "原生控制項";
+"apps.image.replace" = "更換圖片…";
+"apps.image.clear" = "清除選取";
+"apps.image.unavailable" = "無法預覽所選圖片。請更換圖片或清除選取。";
+"apps.image.unreadable" = "無法開啟圖片。請選擇可讀取的圖片，檔案最大 16 MiB，像素不超過 1 億。";
+"apps.image.previewCapacity" = "預覽空間已滿。請清除另一張圖片後再試一次。";
 "apps.script.fileUnavailable" = "所選檔案已無法使用";
 "apps.script.error.noRuntime" = "專用 Python 無法使用。請先前往「設定 → 工具與自動化 → 管理 Python 環境」下載並安裝，再執行此函式。";
 "apps.script.error.missingDependencies" = "缺少 Python 相依套件或版本不相容，函式未執行。請在此空間的 Python 環境中安裝下列套件，再次執行：";
@@ -3009,7 +3029,7 @@
 
 "knowledge.import.lastPage" = "PDF 結束頁";
 
-"knowledge.import.limits" = "頁碼從 1 開始，留空表示全部。每批最多 50 個檔案，每個檔案最多 32 MB、200 頁；擷取內容每個最多 4 MB、每批最多 16 MB。變更選項後請重新擷取。";
+"knowledge.import.limits" = "頁碼從 1 開始，留空表示全部。每批最多 50 個檔案、16 MB 正文及 64 MB 圖片；單個檔案最多 32 MB、200 頁及 4 MB 正文，圖片單張最多 10 MB。變更選項後請重新擷取。";
 
 "knowledge.import.extracted" = "已擷取 %d 個內容段，共 %d 個字元";
 
@@ -3033,7 +3053,7 @@
 
 "knowledge.import.history.clear" = "清除此批次紀錄";
 
-"knowledge.import.retention" = "儲存擷取後的版本與來源路徑。原檔案仍由你管理；原檔案刪除後，已儲存的知識與版本仍可閱讀。重新選擇檔案後才能重新擷取。";
+"knowledge.import.retention" = "圖片原件隨條目儲存；其他格式儲存擷取版本與來源路徑。來源遺失不影響已儲存內容。更新來源需重新選擇檔案。";
 
 "knowledge.import.commit" = "依所選操作儲存";
 
@@ -3081,7 +3101,7 @@
 
 "knowledge.import.reselect" = "重新選擇並預覽";
 
-"knowledge.source.title" = "來源與擷取版本";
+"knowledge.source.title" = "來源與版本";
 
 "knowledge.source.check" = "檢查來源是否變更";
 
@@ -3099,7 +3119,7 @@
 
 "knowledge.source.state.failed" = "來源檢查失敗，請重試或重新選擇檔案";
 
-"knowledge.source.versions" = "最近儲存的擷取與編輯版本";
+"knowledge.source.versions" = "正文版本";
 
 "knowledge.source.origin.manual" = "更新前保留的編輯正文";
 
@@ -3117,7 +3137,7 @@
 
 "knowledge.import.error.changed" = "檔案或擷取選項在預覽後發生變更，請重新擷取並檢查。";
 
-"knowledge.import.error.conflict" = "知識內容或來源在預覽後又被修改，請重新擷取並檢查衝突。";
+"knowledge.import.error.conflict" = "內容在開啟後已被修改。請保留目前草稿，關閉後重新開啟條目或重新擷取來源，再核對合併。";
 
 "knowledge.import.error.sourceMissing" = "來源檔案或紀錄已不存在，請重新定位檔案或選擇新的資料。";
 
@@ -3260,6 +3280,7 @@
 "project.knowledge.all" = "使用此空間全部知識";
 "project.knowledge.all.short" = "全部知識";
 "project.knowledge.count" = "%d 個知識庫";
+"project.knowledge.none" = "未選知識庫";
 "project.knowledge.empty" = "目前空間尚無知識庫。";
 "project.knowledge.selected.help" = "未選擇時不使用知識。範圍約束知識工具與委派，本輪應用資料庫及備份工具停用。";
 "project.knowledge.missing" = "所選知識庫已無法使用：%@";
@@ -3486,11 +3507,11 @@
 "model.parameters.capabilities" = "模型能力";
 "model.parameters.title" = "模型參數與執行預算";
 "model.parameters.context_section" = "本機上下文預算";
-"model.parameters.auto_context" = "使用預設上下文預算";
+"model.parameters.auto_context" = "使用模型最大上下文額度";
 "model.parameters.context_budget" = "上下文輸入上限（Token）";
 "model.parameters.request_context_budget" = "本輪上下文輸入預算：%d Token";
 "model.parameters.effective_context" = "實際輸入預算：%d Token；已為回覆與協定開銷預留空間。";
-"model.parameters.context_help" = "預設 256,000 Token；手動範圍 4,096–1,048,576。包含系統提示、歷史、圖片與工具內容。可用模型容量不足時自動收緊；未知的模型限制仍由服務商驗證。";
+"model.parameters.context_help" = "自動使用模型已知容量，並為回覆和協定開銷預留空間；上限未知時使用相容額度。手動範圍 4,096–1,048,576，包含系統提示、歷史、圖片與工具內容。";
 "model.parameters.refresh" = "重新整理能力";
 "model.parameters.context" = "上下文容量（Token）";
 "model.parameters.output_limit" = "模型輸出上限（Token）";
@@ -3498,7 +3519,7 @@
 "model.parameters.source.provider" = "來源：服務商";
 "model.parameters.source.openRouter" = "來源：OpenRouter";
 "model.parameters.source.modelsDev" = "來源：Models.dev（參考目錄）";
-"model.parameters.auto_output" = "自動設定單次回覆上限";
+"model.parameters.auto_output" = "使用模型最大單次回覆額度";
 "model.parameters.effective_output" = "單次回覆最多 %d 個 Token。傳送時還會檢查本次輸入和任務預算。";
 "model.parameters.auto_temperature" = "使用預設溫度";
 "model.parameters.temperature_unsupported" = "目前模型與思考模式使用服務商設定的溫度。";
@@ -3510,9 +3531,9 @@
 "model.parameters.auto_reasoning_budget" = "使用預設思考預算";
 "model.parameters.reasoning_budget" = "思考預算（Token）";
 "model.parameters.execution" = "應用程式執行策略";
-"model.parameters.execution_help" = "這些數值由應用程式管理：工具步數 2–200、子代理步數 2–100、歷史訊息 2–500 則。歷史仍受上下文 Token 預算限制。";
+"model.parameters.execution_help" = "預設使用應用程式上限：工具 200 步、智體 100 步、歷史 500 則訊息。仍受上下文與明確任務預算限制，可手動調低。";
 "model.parameters.scope" = "設定依服務商和模型儲存，下次執行時生效。重新整理模型能力會保留手動設定。";
-"model.parameters.reset" = "還原此模型的自動設定";
+"model.parameters.reset" = "還原為此模型的最大預設額度";
 "model.parameters.invalid" = "參數超出應用程式允許範圍。請檢查上下文預算、輸出、溫度、步數與歷史則數。";
 "model.parameters.save_failed" = "參數儲存失敗，請重新調整後重試。";
 "model.parameters.load_failed" = "參數載入失敗，請重新選擇模型後重試。";
@@ -4053,7 +4074,7 @@
 "mail.presets.delete" = "刪除此項目？";
 "mail.presets.deleteHint" = "刪除「%@」及其帳號預設設定？已插入草稿的文字會保留。";
 "mail.presets.bodyChanged" = "內文已變更，請重新預覽後插入。";
-"mail.presets.previewHint" = "插入會新增此文字。取代會改寫內文或目前草稿中未變更的簽名；收件者、原文引用與附件會保留。";
+"mail.presets.previewHint" = "插入會新增內容及其格式和圖片。取代會改寫內文或未變更的簽名；收件者和原文引用保留，僅屬於被取代簽名的圖片會移除。";
 "mail.presets.replaceBody" = "取代內文";
 "mail.presets.replaceSignature" = "取代簽名";
 "mail.presets.insert" = "插入";
@@ -4143,11 +4164,11 @@
 
 // Notes
 "nav.notes" = "筆記";
-"help.tour.notes" = "錄製、轉寫和摘要筆記，擷取待辦，並核對來源證據與截止日期。";
+"help.tour.notes" = "錄音轉寫後可以產生摘要、拆解待辦，並核對每項待辦的來源和截止日期。";
 "notes.new" = "新增";
 "notes.archived" = "封存";
 "notes.more" = "載入更多";
-"notes.empty" = "新增筆記，或匯入文字、圖片、影音檔案。";
+"notes.empty" = "可以直接開始錄音，也可以拖入錄音或影片。每個檔案會成為一則會議筆記。";
 "notes.untitled" = "未命名筆記";
 "notes.title" = "標題";
 "notes.tags" = "標籤";
@@ -4168,7 +4189,7 @@
 "notes.todos" = "待辦";
 "notes.media" = "附件";
 "notes.summarize" = "產生摘要";
-"notes.extract" = "擷取待辦";
+"notes.extract" = "拆解待辦";
 "notes.addTodo" = "新增待辦";
 "notes.newTodo" = "待辦內容";
 "notes.reminder" = "寫入提醒事項";
@@ -4210,8 +4231,8 @@
 "notes.portability" = "匯入與備份";
 "notes.package.export" = "匯出完整單筆筆記備份";
 "notes.package.import" = "匯入筆記備份";
-"notes.legacy.import" = "從 Memonta 項目目錄匯入";
-"notes.legacy.hint" = "選擇單條目錄或整批資料目錄。按條預覽、分塊導入，取消後重新選擇同一目錄可繼續，已導入的相同資料不會重復創建。加密文字可能請求原 Memonta Keychain 密鑰，只讀且不修改舊密鑰。";
+"notes.legacy.import" = "從 Memozia / Memonta 項目目錄匯入";
+"notes.legacy.hint" = "選擇單條目錄或整批資料目錄。按條預覽、分塊導入，取消後重新選擇同一目錄可繼續，已導入的相同資料不會重復創建。加密文字可能請求原 Memozia / Memonta Keychain 密鑰，只讀且不修改舊密鑰。";
 "notes.import.preview" = "匯入預覽";
 "notes.import.count" = "附件 %d 項，待辦 %d 項";
 "notes.import.confirm" = "作為新筆記匯入目前空間";
@@ -4283,7 +4304,7 @@
 "notes.mcp.stop" = "停止服務";
 "notes.protected.export" = "匯出口令加密備份…";
 "notes.protected.import" = "匯入口令加密備份…";
-"notes.protected.hint" = "相容 Memonta 的加密備份。口令至少 12 個字元；不會儲存口令，請自行保管以便還原。匯入時逐筆預覽並產生新身分。";
+"notes.protected.hint" = "支援匯入 Memozia 和 Memonta 的密碼備份。匯出使用 .memontabackup 格式。請妥善保管至少 12 個字元的密碼，還原時需要輸入。";
 "notes.protected.password" = "口令";
 "notes.protected.confirm" = "重複口令";
 "notes.protected.continue" = "選擇備份位置…";
@@ -4296,7 +4317,7 @@
 "notes.mirror.hint" = "將未加密、不可變的筆記備份寫入目前空間專用檔案夾。生活和工作空間不能共用同一鏡像檔案夾。透過匯入預覽還原修訂；舊修訂和已刪除筆記的副本會保留。";
 "notes.mirror.written" = "已寫入新修訂：%d";
 
-"notes.legacy.collection" = "預覽匯入 Memonta 資料目錄…";
+"notes.legacy.collection" = "預覽匯入 Memozia / Memonta 資料目錄…";
 
 "notes.todo.details" = "詳細資料";
 "notes.todo.owner" = "負責人";
@@ -4314,14 +4335,14 @@
 "notes.refresh" = "重新整理列表";
 "notes.search" = "搜尋錄音或筆記";
 "notes.search.clear" = "清除搜尋";
-"notes.status.todos" = "已拆待辦";
+"notes.status.todos" = "已拆解待辦";
 "notes.status.summary" = "已總結";
 "notes.status.raw" = "原始筆記";
 "notes.source" = "原始內容";
-"notes.actions" = "筆記操作";
+"notes.actions" = "更多";
 "notes.summary.history" = "編輯與歷史總結";
 "notes.summary.empty" = "點擊「生成總結」，提煉筆記中的要點與結論。";
-"notes.todos.empty" = "點擊「拆解待辦」，或手動新增待辦事項。";
+"notes.todos.empty" = "按下「拆解待辦」，或手動新增待辦。";
 "notes.todo.completed" = "完成待辦";
 "notes.image.preview.error" = "圖片預覽無法使用，請在附件中開啟原件。";
 "notes.summary.heading" = "總結";
@@ -4360,7 +4381,7 @@
 "notes.settings.language" = "辨識語言（如 zh-TW）";
 "notes.settings.dictionary.enabled" = "啟用糾詞規則";
 "notes.settings.recording.hint" = "預設來源用於下一次錄製；錄製中仍可操作麥克風靜音。回聲消除用於雙路音訊的離線合成。";
-"notes.settings.todo.prompt" = "待辦擷取提示詞（留空使用預設）";
+"notes.settings.todo.prompt" = "拆解待辦提示詞（留空使用預設值）";
 "notes.settings.prompts.hint" = "提示詞影響下一次生成。待辦輸出必須為標題字串 JSON 陣列；佇列在加入時儲存設定快照。";
 "notes.settings.prompts.reset" = "還原預設提示詞";
 "notes.settings.reminders.authorize" = "授權存取提醒事項";
@@ -4526,7 +4547,7 @@
 "notes.speech.source" = "朗讀內容";
 "notes.step.summary" = "生成總結";
 "notes.step.title" = "生成標題";
-"notes.step.todos" = "提取待辦";
+"notes.step.todos" = "拆解待辦";
 "notes.step.transcription" = "轉寫與已啓用的說話人分析";
 "notes.step.visual" = "分析圖片或視頻關鍵幀";
 "notes.systemSpeech.prepare" = "準備當前語言的系統模型";
@@ -4640,7 +4661,7 @@
 "mail.signature.folder" = "信件匣";
 "mail.signature.message" = "最近郵件";
 "mail.signature.chooseMessage" = "選擇郵件…";
-"mail.signature.selectText" = "選取要用作簽名的文字，儲存前仍可編輯。";
+"mail.signature.selectText" = "選取要用作簽名的文字和圖片預留位置。會保留支援的格式、連結與內嵌圖片。";
 "mail.signature.noFolder" = "此帳號找不到寄件備份或草稿信件匣。";
 "mail.signature.noMessages" = "這個信件匣沒有近期郵件。請選擇其他信件匣，或在網頁版儲存草稿後重新整理。";
 "mail.signature.useSelection" = "使用所選文字";
@@ -4700,7 +4721,7 @@
 "help.faq.citations.desc" = "展開回答下方的「知識來源」，開啟引用片段。新回答保留作答時的摘錄，「檢視目前文件」可對照最新正文。";
 "help.faq.retry.title" = "協作重試使用哪個專案？";
 "help.faq.retry.desc" = "重試確認中顯示原工作區，執行沿用記錄的資料夾和知識範圍。較早任務缺少專案記錄時，請回到原對話重新執行。";
-"help.faq.todos.title" = "再次擷取待辦會怎樣？";
+"help.faq.todos.title" = "再次拆解待辦會怎樣？";
 "help.faq.todos.desc" = "符合的既有事項保留編輯內容、完成狀態和提醒關聯。相對日期按已記錄的錄製日期計算；來源日期不明時保留原話供核對。";
 "help.faq.goal.title" = "如何驗收目標成果？";
 "help.faq.goal.desc" = "進入「待驗收」後，目標卡展開驗收清單。開啟本段成果，勾選已核對的標準，再儲存逐項驗收。「核對後繼續」會啟動下一段執行。";
@@ -4708,3 +4729,279 @@
 "help.faq.schedule.desc" = "「已錯過」表示已超過補跑時段，「已略過」表示上一輪仍在執行，「已取消」表示收到了停止請求，「失敗」表示執行出現錯誤。排程任務需要保持阿吉屋執行。";
 
 "product.setup.sources.remove" = "移除此資料";
+"notes.meeting.online" = "錄製線上會議";
+"notes.meeting.inPerson" = "錄製面對面會議";
+"notes.meeting.import" = "匯入會議錄音或影片";
+"notes.meeting.write" = "寫筆記";
+"notes.entry.languages" = "項目語言";
+"notes.entry.inherit" = "沿用空間設定";
+"notes.entry.output" = "AI 輸出語言";
+"notes.entry.output.default" = "依提示詞決定";
+"notes.search.empty" = "沒有相符的筆記";
+"notes.source.choose" = "選擇這份逐字稿對應的錄音";
+"notes.source.unavailable" = "這份逐字稿的原始錄音已無法播放。";
+"notes.playback.pause" = "暫停";
+"notes.entry.output.source" = "沿用原文語言";
+"notes.meeting.import.short" = "匯入會議";
+"notes.capture.imageTitle" = "圖片筆記 %@";
+"notes.capture.pasteImage" = "貼上圖片";
+"notes.capture.insertImage" = "插入圖片…";
+"notes.capture.imageUnavailable" = "無法讀取圖片，請選擇或複製一張圖片後重試。";
+"notes.status.transcribed" = "已轉寫";
+"notes.status.untranscribed" = "未轉寫";
+"notes.mode" = "筆記模式";
+"notes.mode.standard" = "普通模式";
+"notes.mode.pro" = "專業模式";
+"notes.retranscribe" = "重新轉寫";
+"notes.transcript.empty" = "尚無轉寫。";
+"notes.kind.text" = "文字筆記";
+"notes.kind.image" = "圖片筆記";
+"notes.kind.audio" = "錄音";
+"notes.kind.video" = "影片";
+"notes.tab.visual" = "畫面";
+"notes.todos.needsSummary" = "產生摘要後即可拆解待辦，也可以手動新增。";
+"notes.summary.needsTranscript" = "有轉寫文字後即可產生摘要。";
+"notes.summary.needsText" = "新增正文、匯入文字或辨識圖片文字後即可產生摘要。";
+"model.parameters.unknown_limits" = "部分模型上限未知，目前自動值為相容額度。可重新整理模型能力或手動設定。";
+"model.parameters.reasoning_help" = "預設選擇已確認支援的最高思考檔位；選擇「預設」則使用服務商設定。";
+
+"apps.control.lower" = "下限";
+"apps.control.upper" = "上限";
+"apps.control.start" = "開始";
+"apps.control.end" = "結束";
+"apps.control.newRow" = "新列";
+"apps.control.addRow" = "新增列";
+"apps.control.deleteRows" = "刪除選取列";
+"apps.control.columns" = "欄位";
+"apps.control.constraint" = "請檢查此值後重試。";
+"apps.dialog.previous" = "上一步";
+"apps.dialog.next" = "下一步";
+"apps.dialog.commit" = "提交";
+"apps.editor.find" = "尋找";
+"apps.navigation.select" = "請選擇一項";
+"apps.font.size" = "字級：%d";
+"apps.font.bold" = "粗體";
+"apps.font.italic" = "斜體";
+"apps.font.underline" = "底線";
+"apps.font.strike" = "刪除線";
+"apps.font.alignment" = "對齊";
+"apps.font.lineSpacing" = "行距";
+"apps.font.color" = "顏色";
+"apps.font.leading" = "靠左";
+"apps.font.center" = "置中";
+"apps.font.trailing" = "靠右";
+"apps.font.justified" = "左右對齊";
+"apps.font.sample" = "天地玄黃，宇宙洪荒 · 0123456789";
+"apps.canvas.tool" = "工具";
+"apps.canvas.select" = "選取";
+"apps.canvas.rectangle" = "矩形";
+"apps.canvas.ellipse" = "橢圓";
+"apps.canvas.line" = "直線";
+"apps.canvas.freehand" = "自由繪製";
+"apps.canvas.text" = "文字";
+"apps.canvas.image" = "圖片";
+"apps.canvas.erase" = "清除";
+"apps.template.workbench" = "原生工作臺";
+
+"apps.editor.format" = "格式";
+
+"agents.skills.scope" = "技能範圍";
+
+"agents.skills.scope.none" = "不使用技能";
+
+"agents.skills.scope.selected" = "指定技能";
+
+"agents.skills.scope.all" = "全部已啟用技能";
+
+"knowledge.image.add" = "插入圖片";
+
+"knowledge.image.help" = "可選擇、拖入或貼上圖片。單張最多 10 MB；含歷史版本的條目圖片合計最多 32 MB。原圖隨條目儲存，取消後不保留。";
+
+"knowledge.image.pending" = "%d 張待儲存圖片";
+
+"knowledge.image.limit" = "每次最多加入 16 張圖片，請分批加入。";
+
+"knowledge.import.warning.imageWithoutText" = "未辨識到文字，原圖仍可儲存；可稍後補充說明。";
+
+"mail.compose.format.strikethrough" = "刪除線";
+
+"mail.compose.format.link" = "新增或移除連結";
+
+"mail.compose.insertImages" = "插入內嵌圖片";
+
+"knowledge.import.error.imageLimit" = "圖片超出容量限制。單張最多 10 MB，每條目含歷史版本合計最多 32 MB。請壓縮圖片或減少數量；歷史圖片已佔滿時可新建條目。";
+
+// Team workflows
+"team.create" = "發起協作";
+"team.create.workspace" = "工作區";
+"team.create.goal" = "任務目標";
+"team.create.limit" = "%d / %d 個字元";
+"team.create.no_agents" = "目前空間沒有已啟用的智體，請先在智體頁啟用至少一個。";
+"team.create.handoff" = "將在所選工作區的新對話中準備草稿；傳送後開始執行，檔案寫入沿用對話審批規則。";
+"team.create.prepare" = "準備對話草稿";
+"team.create.workspace_changed" = "所選工作區已變更，請關閉後重新選擇。";
+"team.create.prompt" = "請用「%@」模式協作完成以下目標：\n%@";
+"team.workflow" = "協作模式";
+"team.workflow.parallel" = "並行分工";
+"team.workflow.parallel.desc" = "多個智體獨立處理可拆分的工作，再彙整結果。";
+"team.workflow.pipeline" = "循序接力";
+"team.workflow.pipeline.desc" = "依序完成專業階段，後續階段接收上游產物。";
+"team.workflow.review" = "製作與評審";
+"team.workflow.review.desc" = "先製作，再獨立評審，最後根據意見交付完整修訂稿。";
+"team.workflow.custom" = "自訂流程";
+"team.workflow.custom.desc" = "依任務相依關係組合並行與循序階段，請在目標中說明交接關係。";
+"team.workflow.independent" = "可獨立開始";
+"team.workflow.depends" = "相依：%@";
+"team.subtask.instructions" = "任務要求";
+
+"skills.error.frontmatter.missing" = "SKILL.md 需要以兩行 --- 包圍的 YAML 標頭。";
+
+"skills.error.frontmatter.invalid" = "請檢查 SKILL.md 中 %@ 的格式；重複欄位和不支援的語法無法儲存。";
+
+"skills.error.contract.schema" = "%@ 的輸入或產物規則無效或暫不支援，請修正後儲存。";
+
+"skills.error.contract.input" = "請檢查技能輸入 %@ 的必填值與格式；指令碼未執行。";
+
+"skills.error.package_changed" = "技能在預覽產生後已被修改，請重新產生預覽以保留最新變更。";
+
+"skills.rewrite.preview.title" = "審閱技能修改";
+
+"skills.rewrite.preview.hint" = "套用前請逐項檢查修改內容。其他資源會保留，指令碼仍需單獨執行驗證。";
+
+"skills.rewrite.preview.before" = "修改前";
+
+"skills.rewrite.preview.after" = "修改後";
+
+"skills.rewrite.preview.empty" = "沒有檔案變更。";
+
+"skills.rewrite.preview.new" = "新增檔案";
+
+"skills.rewrite.preview.apply" = "套用修改";
+
+"skills.rewrite.preview.disabled" = "有指令碼未通過檢查，套用此版本後技能將停用。";
+
+"knowledge.history.title" = "版本比較與還原";
+
+"knowledge.history.restore.help" = "將此版本正文另存為新版本，保留目前標題、標籤和目錄；還原前會再次檢查是否被修改。";
+
+"knowledge.history.diff" = "目前正文 → 所選版本";
+
+"knowledge.history.version" = "所選版本";
+
+"knowledge.history.compareAgain" = "重新比較";
+
+"knowledge.history.restore" = "還原此版本正文";
+
+"knowledge.history.restore.confirm" = "確認另存為新版本";
+
+"knowledge.history.changed" = "條目已發生變化，請重新比較後再還原。";
+
+"knowledge.history.more" = "載入更多版本";
+
+"knowledge.source.origin.restore" = "還原版本";
+
+"knowledge.source.origin.unknown" = "歷史版本";
+
+"knowledge.evidence.page" = "第 %d 頁";
+
+"knowledge.evidence.slide" = "投影片 %d";
+
+"knowledge.evidence.region" = "圖中文字區域";
+
+"knowledge.evidence.position" = "引用位置";
+
+"knowledge.evidence.morePositions" = "此片段涉及更多位置，可展開完整歷史正文查看。";
+
+"knowledge.evidence.open" = "檢視儲存時的來源位置";
+
+"knowledge.evidence.choosePDF" = "選擇原 PDF 定位";
+
+"knowledge.evidence.choosePDF.help" = "重新選擇原件後核對內容，再開啟對應頁。";
+
+"knowledge.evidence.fullVersion" = "展開完整歷史正文";
+
+"knowledge.history.media.help" = "歷史閱覽僅顯示已儲存的正文和託管圖片，不會自動回讀舊檔案路徑或外部圖片。";
+
+// Collaboration execution and discussions
+"team.section.tasks" = "執行任務";
+"team.section.discussions" = "討論";
+"team.discussion.new" = "新增討論";
+"team.discussion.members" = "討論成員";
+"team.discussion.advisory" = "成員僅討論提供的資料，不呼叫工具。整理結論後，可在所選工作區準備執行草稿。";
+"team.discussion.speaking" = "%@ 正在發言…";
+"team.discussion.target" = "發言成員";
+"team.discussion.all" = "所有成員";
+"team.discussion.rounds" = "%d 輪";
+"team.discussion.input" = "輸入討論內容";
+"team.discussion.stopping" = "正在停止…";
+"team.discussion.stop" = "停止討論";
+"team.discussion.continue" = "繼續討論";
+"team.discussion.summarize" = "整理結論";
+"team.discussion.send" = "傳送";
+"team.discussion.prepare" = "準備執行草稿";
+"team.discussion.empty" = "選擇或新增討論";
+"team.discussion.delete_confirm" = "刪除此討論及其已儲存的訊息？";
+"team.discussion.you" = "你";
+"team.discussion.conclusion" = "討論結論";
+"team.discussion.estimated_usage" = "約 %d tokens";
+"team.discussion.usage" = "%d tokens";
+"team.discussion.title" = "討論主題";
+"team.discussion.member_hint" = "最多選擇四個已啟用成員，依選擇順序發言。";
+"team.discussion.execution_prompt" = "請依據以下討論資料完成任務。保留原始使用者要求，核實討論建議與證據，並遵守目前對話的工作區、預算和審批規則。";
+"team.discussion.error" = "討論無法繼續。請核對成員與模型設定後重試。";
+"team.discussion.from_task" = "討論此任務";
+"team.discussion.error.invalidSelection" = "請選擇一至四個已啟用成員，並核對指定發言人。";
+"team.discussion.error.limitReached" = "討論內容或執行交接超出上限。請縮短資料，或新增討論。";
+"team.discussion.error.staleRevision" = "討論已被其他視窗更新，請重新開啟後繼續。";
+"team.discussion.error.unavailable" = "討論或成員目前無法使用，請核對所選記錄、成員與模型設定。";
+"team.workflow.auto" = "自動選擇";
+"team.workflow.auto.desc" = "簡單任務由單一助手完成；獨立研究或專業交接有明確效益時再組隊。";
+"team.workflow.auto.prompt" = "請為以下目標選擇合適的執行方式。簡單工作直接完成或交給一個智體；分工有明確效益時再啟用協作，並說明分工依據。";
+"team.auto.max_rounds" = "最多自動修訂 %d 輪";
+"team.auto.readonly" = "自動修訂僅適用唯讀協作，請先關閉團隊寫入檔案。";
+"team.auto.request" = "請以唯讀方式執行。交付內容未通過核驗時，可在相同預算與截止時間內最多自動修訂 %d 輪。";
+"team.auto.round" = "自動修訂第 %d 輪";
+"team.stats.title" = "近期協作開銷";
+"team.stats.row" = "%@：%d/%d 完成 · 中位用量 %d tokens · %d 秒";
+"team.stats.note" = "統計目前空間近期任務。模型和任務難度各異，歷史用量與耗時僅供選擇時參考。";
+"team.stats.unavailable" = "暫時無法讀取歷史統計，仍可準備任務。";
+"team.resume" = "繼續未完成節點";
+"team.resume.confirm.title" = "重用已完成節點？";
+"team.resume.confirm.message" = "繼續「%@」，重用可核驗的已完成產物。重用結果保留原始觀測時間，外部資料不會自動更新。工作區輸入變更或版本無法核實時會重新執行，不重放檔案寫入。";
+"team.resume.invalidated" = "輸入版本與檢查點無法確認一致，已重新執行原節點。";
+"team.resume.observed" = "重用原始觀測：%@";
+"team.resume.source" = "查看原執行";
+"team.assignment" = "%@ · %@ · %@";
+"team.assignment.explicitID" = "依指定 ID";
+"team.assignment.exactName" = "依指定成員";
+"team.assignment.role" = "職責相符";
+"team.assignment.capabilityFit" = "能力相符";
+"team.checks.title" = "程式驗收";
+"team.check.jsonSchema" = "JSON 結構";
+"team.check.textContains" = "指定內容";
+"team.check.evidenceCount" = "證據數量";
+"team.check.artifactCount" = "產物數量";
+"team.check.projectCheck" = "建置或測試憑證";
+"team.checks.failed" = "程式驗收未通過。";
+"team.check.failed" = "第 %d 項檢查（%@）未通過。";
+"team.outcome.skipped" = "已略過";
+"team.branch.skipped" = "未選擇此流程分支，已略過。";
+"team.branch.invalid" = "無法解析分支判斷產物，請核對 JSON 和欄位參照。";
+"team.branch.worker_skip" = "子任務不能自行略過，已依執行失敗處理。";
+"team.auto.prepare_failed" = "無法準備自動修訂，請核對成員與剩餘預算。";
+"team.auto.incomplete" = "自動修訂未完成。";
+"team.auto.deadline" = "自動修訂已逾時或取消。";
+"team.error.assignment.unavailable" = "指定智體不存在或已停用，請重新選擇可用成員。";
+"team.error.assignment.ambiguous" = "有多個已啟用智體使用此名稱，請依穩定 ID 指定成員。";
+"team.error.assignment.unsupportedTools" = "目前權限下，候選智體無法滿足所需工具。請調整任務要求或成員分配。";
+"team.error.assignment.modelMismatch" = "所選智體的模型與任務要求不一致，請調整智體模型或任務要求。";
+
+"team.verify.unavailable" = "目前任務無法重新核驗，或儲存狀態已變更。請使用本次執行的任務，並先取得所需檢查憑證。";
+
+"team.discussion.reference" = "參考資料";
+
+"chat.pin.failed" = "無法儲存置頂狀態，請再試一次。";
+"browser.dialog.blocked" = "已封鎖此網頁的彈出視窗。";
+
+/* Release distribution */
+"settings.distribution.unnotarized" = "未公證測試版。macOS 可能會阻止開啟此應用程式。";
