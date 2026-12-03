@@ -5,6 +5,15 @@ import Synchronization
 import AgRoomCore
 import Darwin
 
+/// Observation and the detached sweep share a reference with explicit lock ownership.
+/// Capturing a local noncopyable Mutex across both closures is rejected by Swift 6.3.
+private final class AttachmentSweepStability: Sendable {
+    private let stable = Mutex(true)
+
+    var isStable: Bool { stable.withLock { $0 } }
+    func invalidate() { stable.withLock { $0 = false } }
+}
+
 // MARK: - Daemon Controller（守护进程拉起）
 
 /// 定位并拉起守护进程可执行文件。
@@ -503,12 +512,12 @@ public final class ChatRunRegistry {
             scheduleAttachmentSweep(for: loaded)
             return
         }
-        let revoked = Mutex(false)
+        let stability = AttachmentSweepStability()
         let held = withObservationTracking {
             let models = liveModels.filter { $0.space == space }
             return (scope.isCurrent && models.allSatisfy { $0.uncertainHandoffs.isEmpty },
                     Set(models.flatMap { $0.activeTaskRunIDs }))
-        } onChange: { revoked.withLock { $0 = true } }
+        } onChange: { stability.invalidate() }
         guard held.0 else { return }
         let roots = WorkspaceRegistry.shared.workspaces(for: space).map(\.url)
         attachmentSweeps.insert(space)
@@ -516,7 +525,7 @@ public final class ChatRunRegistry {
             await Task.detached(priority: .utility) {
                 do {
                     try await ConversationAttachmentStore(space: space).prune(in: scope, handoffs: .standard,
-                        workspaces: roots, activeRuns: held.1, archiveIdle: false, whileStable: { !revoked.withLock { $0 } })
+                        workspaces: roots, activeRuns: held.1, archiveIdle: false, whileStable: { stability.isStable })
                 } catch { HubLogger.shared.warning("Staged attachment sweep deferred") }
             }.value
             attachmentSweeps.remove(space)
@@ -528,14 +537,14 @@ public final class ChatRunRegistry {
     func scheduleAttachmentSweep(for model: ChatViewModel) {
         let space = model.space
         guard model.observesHostServices, model.spaceScope.isCurrent, !attachmentSweeps.contains(space) else { return }
-        let revoked = Mutex(false)
+        let stability = AttachmentSweepStability()
         // Opening a draft, starting a run, switching spaces or losing a save races safely
         // with a sweep already enumerating disk on its utility task.
         let state = withObservationTracking {
             let models = liveModels.filter { $0.space == space }
             let stable = model.spaceScope.isCurrent && models.allSatisfy { $0.isLoaded && $0.uncertainHandoffs.isEmpty }
             return (stable, Set(models.flatMap { $0.activeTaskRunIDs }), models.allSatisfy { $0.allowsAttachmentSweep })
-        } onChange: { revoked.withLock { $0 = true } }
+        } onChange: { stability.invalidate() }
         guard state.0 else { return }
         attachmentSweeps.insert(space)
         let store = model.attachmentStore, handoffs = model.handoffStore, scope = model.spaceScope
@@ -545,7 +554,7 @@ public final class ChatRunRegistry {
             await Task.detached(priority: .utility) {
                 do {
                     try await store.prune(in: scope, handoffs: handoffs, workspaces: roots, activeRuns: state.1,
-                                          archiveIdle: state.2, whileStable: { !revoked.withLock { $0 } })
+                                          archiveIdle: state.2, whileStable: { stability.isStable })
                 } catch { HubLogger.shared.warning("Conversation attachment sweep deferred") }
             }.value
         }
