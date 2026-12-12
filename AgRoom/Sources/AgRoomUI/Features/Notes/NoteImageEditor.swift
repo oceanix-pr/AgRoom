@@ -47,7 +47,7 @@ struct NoteImageEditor: View {
             ScrollView(.horizontal,showsIndicators: false) {
                 HStack {
                     ForEach(Tool.allCases,id: \.self) { item in
-                        Button { tool = item; current = [] } label: { Image(systemName: icon(item)).frame(width: 28,height: 24) }
+                        Button { tool = item; current = [] } label: { Image(systemName: icon(item)).meetIcon(.control).frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize) }
                             .buttonStyle(.bordered).tint(tool == item ? .accentColor : .secondary).help(L.string("notes.image." + item.rawValue))
                     }
                     ColorPicker(L.string("notes.image.color"),selection: $color).labelsHidden()
@@ -106,7 +106,7 @@ struct NoteImageEditor: View {
                 Button(L.string("notes.image.save")) { if let data = render() { save(data); dismiss() } else { failure = true } }.buttonStyle(.borderedProminent)
             }
             if failure { Text(L.string("notes.error")).foregroundStyle(.red) }
-        }.padding(20).frame(minWidth: 820,idealWidth: 1000,minHeight: 560,idealHeight: 720)
+        }.padding(20).resizableSheet(minWidth: 720, idealWidth: 1000, minHeight: 520, idealHeight: 720)
             .task { if let source = selection.image.cgImage(forProposedRect: nil,context: nil,hints: nil), let pixel = pixelated(source) { mosaicImage = NSImage(cgImage: pixel,size: size) } }
     }
     private func checkpoint() { undo.append(edit); redo = [] }
@@ -193,6 +193,7 @@ final class NoteImagePins {
         guard windows.count < 8, let image = NSImage(data: data) else { throw NoteStoreError.tooLarge }
         let view = NSImageView(); view.image = image; view.imageScaling = .scaleProportionallyUpOrDown
         let window = NSWindow(contentRect: NSRect(x: 0,y: 0,width: 480,height: 320),styleMask: [.titled,.closable,.resizable],backing: .buffered,defer: false)
+        window.minSize = NSSize(width: 240, height: 180)
         window.title = L.string("notes.image.pin"); window.level = .floating; window.contentView = view; window.center(); window.isReleasedWhenClosed = false
         let controller = NSWindowController(window: window); windows.append(controller); controller.showWindow(nil)
     }

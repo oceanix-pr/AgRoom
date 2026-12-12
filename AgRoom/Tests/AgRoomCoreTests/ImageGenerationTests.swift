@@ -7,7 +7,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Image model requests and conversation results")
+@Suite("Image model requests and conversation results", .appKitHost)
 struct ImageGenerationTests {
     private func png() throws -> Data { try bitmap(type: "public.png", size: 2) }
 

@@ -285,7 +285,7 @@ struct DetailedUsageTests {
     }
 }
 
-@Suite("Question form readability")
+@Suite("Question form readability", .appKitHost)
 struct QuestionReadabilityTests {
     @Test("Long choices fit narrow and wide native cards", .enabled(if: ProcessInfo.processInfo.environment["AGROOM_PRODUCT_SNAPSHOT_DIR"] != nil))
     @MainActor func nativeCards() async throws {

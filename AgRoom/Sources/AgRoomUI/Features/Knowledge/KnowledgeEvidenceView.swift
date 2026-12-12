@@ -120,7 +120,7 @@ struct KnowledgeEvidenceSheet: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
             if let error = errorText { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
-        }.padding(20).frame(minWidth: 720, idealWidth: 840, minHeight: 600, idealHeight: 720)
+        }.padding(20).resizableSheet(minWidth: 640, idealWidth: 840, minHeight: 480, idealHeight: 700)
         .onAppear { visible = true; selectedID = preferredAnchor?.blockID }
         .task(id: citation.evidence?.imageAssetID) { await loadImage() }
         .onDisappear { visible = false; operation?.cancel(); operation = nil; panel?.cancel(nil); panel = nil }

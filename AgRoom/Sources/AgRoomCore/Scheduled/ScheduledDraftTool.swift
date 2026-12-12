@@ -25,8 +25,8 @@ public struct ScheduledDraftTool: DispatcherTool {
     public var requiresConfirmation: Bool { false }
     public var sideEffectClass: ToolSideEffectClass { .readOnly }
     public var definition: ToolDefinition {
-        .init(name: "schedule_draft", description: "Prepare a read-only scheduled Agent task for the user to review. This tool only returns an inert draft receipt; it does NOT save, enable or run a schedule. The user must open the draft's preview in the conversation and explicitly save it. Do not claim it is scheduled before that. Runs require the App to be running and the master scheduling switch enabled. No shell, code, writes, mail sending, browser or questions are allowed. Use get_current_time before resolving relative dates. Specify an IANA time_zone and rule; once uses an ISO8601 at, daily/weekly use hour and minute, weekly uses ISO weekdays 1...7, interval uses interval_minutes (5...1440). For change-only monitoring supply comparison_instructions describing a stable value to compare; the first success establishes a quiet baseline, later changed observations notify, failures still notify. Budget caps: max_tokens 1000...500000, max_tool_calls 1...128, max_seconds 1...180. All instructions and settings remain editable in the preview.",
-            parametersSchemaJSON: #"{"type":"object","properties":{"name":{"type":"string"},"prompt":{"type":"string"},"rule":{"type":"string","enum":["once","daily","weekly","interval"]},"time_zone":{"type":"string"},"at":{"type":"string"},"hour":{"type":"integer"},"minute":{"type":"integer"},"weekdays":{"type":"array","items":{"type":"integer"}},"interval_minutes":{"type":"integer"},"max_tokens":{"type":"integer"},"max_tool_calls":{"type":"integer"},"max_seconds":{"type":"integer"},"comparison_instructions":{"type":"string"}},"required":["name","prompt","rule","time_zone"],"additionalProperties":false}"#)
+        .init(name: "schedule_draft", description: "Prepare a read-only scheduled Agent task for the user to review. This tool only returns an inert draft receipt; it does NOT save, enable or run a schedule. The user must open the draft's preview in the conversation and explicitly save it. Do not claim it is scheduled before that. Runs require the App to be running and the master scheduling switch enabled. No shell, code, writes, mail sending, browser or questions are allowed. Use get_current_time before resolving relative dates. Specify an IANA time_zone and rule; once uses an ISO8601 at, daily/weekly use hour and minute, weekly uses ISO weekdays 1...7, interval uses interval_minutes (5...1440). For red/yellow actionable-item alerts set notification_condition=attention; the host sends notifications after saving structured findings, including the first run. Never instruct the model to invoke notify_user. Do not combine attention with comparison_instructions. For change-only monitoring supply comparison_instructions describing a stable value to compare; the first success establishes a quiet baseline, later changed observations notify, failures still notify. Budget caps: max_tokens 1000...500000, max_output_tokens 256...65536, max_steps 2...100, max_tool_calls 1...128, max_seconds 1...1800. All instructions and settings remain editable in the preview.",
+            parametersSchemaJSON: #"{"type":"object","properties":{"name":{"type":"string"},"prompt":{"type":"string"},"rule":{"type":"string","enum":["once","daily","weekly","interval"]},"time_zone":{"type":"string"},"at":{"type":"string"},"hour":{"type":"integer"},"minute":{"type":"integer"},"weekdays":{"type":"array","items":{"type":"integer"}},"interval_minutes":{"type":"integer"},"max_tokens":{"type":"integer"},"max_output_tokens":{"type":"integer"},"max_steps":{"type":"integer"},"max_tool_calls":{"type":"integer"},"max_seconds":{"type":"integer"},"comparison_instructions":{"type":"string"},"notification_condition":{"type":"string","enum":["always","attention"]}},"required":["name","prompt","rule","time_zone"],"additionalProperties":false}"#)
     }
 
     public func execute(argumentsJSON: String) async throws -> String {
@@ -35,9 +35,9 @@ public struct ScheduledDraftTool: DispatcherTool {
               let args = try JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any] else {
             throw ToolExecutionFailure(message: "Provide a schedule draft object within 96 KiB.")
         }
-        let allowed: Set<String> = ["name","prompt","rule","time_zone","at","hour","minute","weekdays","interval_minutes","max_tokens","max_tool_calls","max_seconds","comparison_instructions"]
+        let allowed: Set<String> = ["name","prompt","rule","time_zone","at","hour","minute","weekdays","interval_minutes","max_tokens","max_output_tokens","max_steps","max_tool_calls","max_seconds","comparison_instructions","notification_condition"]
         guard Set(args.keys).isSubset(of: allowed) else { throw ToolExecutionFailure(message: "Unsupported schedule draft fields.") }
-        for key in ["name","prompt","rule","time_zone","at","comparison_instructions"] where args[key] != nil {
+        for key in ["name","prompt","rule","time_zone","at","comparison_instructions","notification_condition"] where args[key] != nil {
             guard args[key] is String else { throw ToolExecutionFailure(message: "\(key) must be a string.") }
         }
         func string(_ key: String) -> String { args[key] as? String ?? "" }
@@ -72,11 +72,23 @@ public struct ScheduledDraftTool: DispatcherTool {
         case "interval": rule = .interval(minutes: try integer("interval_minutes"), anchor: Date())
         default: throw ToolExecutionFailure(message: "Choose rule=once, daily, weekly or interval.")
         }
-        let budget = ScheduledTaskBudget(maxTokens: try integer("max_tokens", default: 100_000),
-            maxToolCalls: try integer("max_tool_calls", default: 64), seconds: try integer("max_seconds", default: 180))
+        let budget = ScheduledTaskBudget(
+            maxTokens: try integer("max_tokens", default: 100_000),
+            maxToolCalls: try integer("max_tool_calls", default: 64),
+            seconds: try integer("max_seconds", default: ScheduledCapabilityProfile.defaultWallClockSeconds),
+            maxOutputTokens: try integer("max_output_tokens", default: ScheduledCapabilityProfile.defaultMaxOutputTokens),
+            maxSteps: try integer("max_steps", default: ScheduledCapabilityProfile.defaultMaxSteps)
+        )
         let comparison = string("comparison_instructions").trimmingCharacters(in: .whitespacesAndNewlines)
+        let condition: ScheduledSuccessCondition?
+        if args["notification_condition"] != nil {
+            guard let value = ScheduledSuccessCondition(rawValue: string("notification_condition")) else {
+                throw ToolExecutionFailure(message: "notification_condition must be always or attention.")
+            }
+            condition = value
+        } else { condition = nil }
         let options = ScheduledTaskOptions(budget: budget, notifyOnlyOnChange: !comparison.isEmpty, comparisonInstructions: comparison)
-        let task = ScheduledTask(name: string("name"), prompt: string("prompt"), schedule: .init(rule: rule, timeZoneIdentifier: zone), options: options)
+        let task = ScheduledTask(name: string("name"), prompt: string("prompt"), schedule: .init(rule: rule, timeZoneIdentifier: zone), notificationPolicy: .init(successCondition: condition), options: options)
         guard task.validate() == nil, task.name.count <= 240, task.prompt.count <= 20_000 else {
             throw ToolExecutionFailure(message: "Invalid schedule draft. Check name, instructions, future time, interval, comparison and budget ranges.")
         }

@@ -1,10 +1,10 @@
 import SwiftUI
 
 public enum MeetingSection: CaseIterable, Sendable {
-    case transcript, visual, summary
+    case transcript, visual, summary, todos
 
     public static func availableTabs(professional: Bool, hasVideoAttachment: Bool) -> [Self] {
-        professional && hasVideoAttachment ? [.transcript, .visual, .summary] : [.transcript, .summary]
+        professional && hasVideoAttachment ? [.transcript, .visual, .summary, .todos] : [.transcript, .summary, .todos]
     }
 }
 

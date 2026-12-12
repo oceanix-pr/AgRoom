@@ -66,6 +66,7 @@ struct FirstResultReviewCard: View {
     let preferences: ProductPreferencesService?
     let isCurrent: @MainActor (FirstResultReview.Inspection) -> Bool
     let onResume: () -> Void
+    var onRequestFileDraft: (() -> Void)? = nil
     let onVerified: (FirstResultProgress) -> Void
     let onError: (String) -> Void
     @State private var inspection: FirstResultReview.Inspection?
@@ -74,14 +75,35 @@ struct FirstResultReviewCard: View {
     @State private var generation = UUID()
     @State private var metadataRevision = UUID()
 
+    private var hasCompletedAssistantWithoutArtifact: Bool {
+        guard !isRunning, inspection == nil, let session, session.id == progress.sessionID else { return false }
+        return session.messages.contains { $0.role == .assistant && $0.runStatus == .succeeded && !$0.content.isEmpty }
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             Label(L.string("product.setup.check.title"), systemImage: "checklist")
+            if session?.id == progress.sessionID && inspection == nil {
+                if isRunning {
+                    Text(L.string("product.setup.check.waiting"))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if hasCompletedAssistantWithoutArtifact {
+                    Text(L.string("product.setup.check.no_file_steps"))
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                }
+            }
             Spacer()
             if session?.id != progress.sessionID {
                 Button(L.string("product.setup.resume"), action: onResume)
             } else {
+                if hasCompletedAssistantWithoutArtifact, let onRequestFileDraft {
+                    Button(L.string("product.setup.check.ask_file"), action: onRequestFileDraft)
+                        .buttonStyle(.bordered)
+                }
                 Button(L.string("product.setup.check.confirm")) { confirm() }
+                    .buttonStyle(.borderedProminent)
                     .disabled(isRunning || checking || inspection == nil)
                     .help(L.string("product.setup.check.help"))
             }

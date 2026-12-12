@@ -1076,7 +1076,7 @@ public protocol AutoReviewReviewer: Sendable {
 public struct AutoReviewService: Sendable {
 
     /// 规则版本：写进审核记录，规则变更后可追溯。
-    public static let ruleVersion = "auto-review/v11"
+    public static let ruleVersion = "auto-review/v12"
 
     /// 模型审核兜底超时（默认 20 秒；到期转人工）。
     public static let defaultTimeout: Duration = .seconds(20)
@@ -1184,10 +1184,20 @@ public struct AutoReviewService: Sendable {
         case .manualOnly:
             return .manual(reason: request.requirement.autoReviewReason ?? manualReason(for: request.toolName))
         case .deterministic:
+            if ["computer_launch", "computer_act"].contains(request.toolName) {
+                return desktopControlDecision(request, environment: environment)
+            }
             if scopedWriteTools.contains(request.toolName) {
                 return scopedWriteDecision(request, environment: environment)
             }
             if request.toolName == "shell_run" {
+                if !request.writeTargets.isEmpty {
+                    guard let plan = verifiedShellPlan(request, environment: environment),
+                          plan.profile == .mkdir || plan.profile == .create else {
+                        return .manual(reason: "unverified_shell")
+                    }
+                    return scopedWriteDecision(request, environment: environment)
+                }
                 return map(shellReadDecision(request, environment: environment))
             }
             return .manual(reason: "not_eligible")
@@ -1239,6 +1249,15 @@ public struct AutoReviewService: Sendable {
             return .manual(reason: "task_code_prohibited")
         }
         switch request.toolName {
+        case "shell_run":
+            guard let plan = verifiedShellPlan(request, environment: environment), plan.profile == .python,
+                  let code = plan.code, request.evidence["code"] == code,
+                  request.evidence["interpreter_digest"] == plan.interpreterDigest,
+                  request.evidence["flags"] == "-I -B -S", request.evidence["evidence_truncated"] == "false",
+                  request.evidence["executor_verified"] == "true" else {
+                return .manual(reason: "unverified_executor")
+            }
+            return .needsModelReview(reason: "shell_python")
         case "python_execute":
             guard request.evidence["execution_profile"] == "offline_artifacts",
                   request.evidence["network"] == "false",
@@ -1281,13 +1300,7 @@ public struct AutoReviewService: Sendable {
     public static func manualReason(for request: AutoReviewRequest) -> String {
         if let reason = request.requirement.autoReviewReason { return reason }
         if request.requirement.kind == .hard {
-            switch request.requirement.hardReason {
-            case .hostExecution: return "host_execution"
-            case .directoryWrite: return "directory_write"
-            case .highRiskCommand: return "high_risk_command"
-            case .irreversible: return "irreversible"
-            default: return "hard_confirmation"
-            }
+            return request.requirement.hardReason?.manualReviewCode ?? "hard_confirmation"
         }
         if ["files_edit", "files_apply_changes"].contains(request.toolName), request.evidence["recovery_store"] == "false" {
             return "recovery_unavailable"
@@ -1314,6 +1327,32 @@ public struct AutoReviewService: Sendable {
         case "files_delete", "files_rename", "files_move", "files_copy": return "file_mutation"
         default: return "not_eligible"
         }
+    }
+
+    /// Reconstruct the constrained operation from raw arguments and the current
+    /// task roots. An execution profile or tool name alone is never a grant.
+    private static func verifiedShellPlan(_ request: AutoReviewRequest,
+                                          environment: AutoReviewEnvironment) -> ShellRunTool.LimitedPlan? {
+        guard let scope = request.taskScope, scope.workspaceIdentity != nil,
+              scope.space == environment.space, scope.approvalPolicyVersion == ruleVersion,
+              scope.workspaceIdentity?.matches(URL(fileURLWithPath: environment.workspacePath)) == true,
+              scope.isActive(), scope.allowsTool(named: request.toolName),
+              scope.containsReadTargets(request.readTargets), scope.containsWriteTargets(request.writeTargets),
+              request.sideEffectClass == .nonIdempotentWrite,
+              request.evidence["space"] == scope.space.rawValue,
+              request.evidence["network"] == "false", request.evidence["child_processes"] == "false",
+              request.evidence["workspace_writable"] == "false" else { return nil }
+        let service = FileAreaService(scopedRoots: scope.readRoots.map { URL(fileURLWithPath: $0) })
+        let tool = ShellRunTool(defaultWorkingDirectory: scope.workspacePath, workspaceRoot: scope.workspacePath,
+            space: scope.space, fileAreaService: service)
+        guard let plan = tool.limitedPlan(ToolArguments.parse(request.argumentsJSON)),
+              !plan.requiresManualReview,
+              request.evidence["execution_profile"] == plan.profile.rawValue,
+              request.evidence["working_directory"] == plan.directory.canonicalPath,
+              request.evidence["executable"] == plan.executable,
+              request.evidence["execution_identity"] == plan.identity(request.argumentsJSON, space: scope.space),
+              request.readTargets == plan.reads, request.writeTargets == plan.writes else { return nil }
+        return plan
     }
 
     private static func shellReadDecision(_ request: AutoReviewRequest, environment: AutoReviewEnvironment) -> AutoReviewDecision {
@@ -1364,6 +1403,28 @@ public struct AutoReviewService: Sendable {
             return .approve(reason: "task_scope_edit")
         }
         return .approve(reason: "inside_workspace")
+    }
+
+    /// Non-high-risk desktop app control (launch / ordinary act) can be auto-approved
+    /// when the user explicitly enabled Extended Access + Auto-Review on an active task.
+    /// High-risk / irreversible actions and protected apps never reach this deterministic path.
+    private static func desktopControlDecision(
+        _ request: AutoReviewRequest, environment: AutoReviewEnvironment
+    ) -> AutoReviewRuleResult {
+        guard let scope = request.taskScope,
+              scope.space == environment.space else { return .manual(reason: "unverified_scope") }
+        guard scope.autoReviewEnabled else { return .manual(reason: "auto_review_disabled") }
+        guard scope.isActive() else { return .manual(reason: "task_scope_inactive") }
+        guard scope.permissionMode == .dangerFullAccess,
+              scope.allowsTool(named: request.toolName) else { return .manual(reason: "not_eligible") }
+        guard request.evidence["execution_profile"] == "desktop_control",
+              request.evidence["space"] == scope.space.rawValue,
+              request.evidence["high_risk"] == "false",
+              let bundle = request.evidence["bundle_id"],
+              ComputerFence.allows(bundle: bundle) else {
+            return .manual(reason: "desktop_unverified")
+        }
+        return .approve(reason: "desktop_control_auto")
     }
 
     /// 模型复核超时保护：到期返回转人工（不阻塞工具循环）

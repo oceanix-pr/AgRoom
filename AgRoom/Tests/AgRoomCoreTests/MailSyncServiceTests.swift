@@ -2479,7 +2479,7 @@ struct MailEncryptionConstraintTests {
         #expect(await channel.stopped)
     }
 
-    @Test("Silent SMTP greetings and EHLO are actively interrupted on deadline", arguments: [false, true])
+    @Test("Silent SMTP greetings and EHLO are actively interrupted on deadline", .responsiveExecutor, arguments: [false, true])
     func smtpInFlightTimeout(ehlo: Bool) async throws {
         let channel = MockImplicitTLSChannel(mode: ehlo ? .noEHLO : .noGreeting)
         let adapter = MailSmtpAdapter(host: "test.invalid", port: 465, security: .tls, implicitTLSChannel: channel)

@@ -245,9 +245,9 @@ struct FirstTaskFlowTests {
             defer { try? FileManager.default.removeItem(at: root) }
             let db = try queue(), hub = Hub(spaceStore: SpaceStore(space: .work, databaseQueue: db))
             let registry = WorkspaceRegistry(fileURL: root.appendingPathComponent("workspaces.json"), fileAreaService: FileAreaService(baseDirectory: root.appendingPathComponent("files")))
-            var didBuild = false, didSelect = false
+            var didBuild = false
             let model = ChatViewModel(hub: hub, workspaceRegistry: registry, observeHostServices: false, draftDefaults: nil,
-                makeEngine: { _ in didBuild = true; throw TaskArtifactError.unavailable }, selectProvider: { _ in didSelect = true })
+                makeEngine: { _ in didBuild = true; throw TaskArtifactError.unavailable })
             await model.load()
             model.inputText = "Preserve existing work"
             let missing = root.appendingPathComponent("removed-source.txt")
@@ -259,9 +259,9 @@ struct FirstTaskFlowTests {
             #expect(!didBuild && !model.isAnyRunning && model.errorMessage != nil)
             let targetID = try #require(model.activeSessionId)
             #expect(model.session(id: targetID)?.messages.isEmpty == true && model.inputText == request.prompt && model.pendingAttachments == request.files)
-            #expect(try await SessionService(databaseQueue: db).fetch(id: targetID) != nil)
+            #expect(try await SessionService(databaseQueue: db).fetch(id: targetID)?.providerID == request.providerID)
             let progress = try await ProductPreferencesService(databaseQueue: db).load(FirstResultProgress.self, key: "first-result.progress")
-            if failure == "progress" { #expect(progress == nil && !didSelect) }
+            if failure == "progress" { #expect(progress == nil) }
             else { #expect(progress?.sessionID == targetID) }
             let previous = try #require(model.sessions.first { $0.id != targetID })
             model.activeSessionId = previous.id
@@ -440,6 +440,90 @@ struct FirstTaskGuidanceTests {
         message.runStatus = .succeeded; message.taskRun = ProductTaskIdentity(); session.messages = [message]
         await #expect(throws: (any Error).self) { try await SessionService(databaseQueue: db).save(session) }
         #expect(try await preferences.firstTaskGuidance().shouldOfferNewTask)
+    }
+}
+
+@MainActor
+@Suite("Attachment import failure feedback", .serialized)
+struct AttachmentImportFeedbackTests {
+    private final class Probe { var engineRequests = 0 }
+    private struct Fixture {
+        let root: URL
+        let model: ChatViewModel
+        let probe: Probe
+    }
+
+    private func fixture(failure: @escaping @Sendable (URL) -> AttachmentService.ImportError? = { _ in nil }) async throws -> Fixture {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("attachment-feedback-" + UUID().uuidString)
+        let database = try DatabaseQueue(); try DatabaseBootstrap.prepareSpace(database)
+        let hub = Hub(spaceStore: SpaceStore(space: .work, databaseQueue: database), skillDirectoryRoot: root.appendingPathComponent("skills"))
+        let registry = WorkspaceRegistry(fileURL: root.appendingPathComponent("registry.json"),
+            fileAreaService: FileAreaService(baseDirectory: root.appendingPathComponent("files")))
+        let probe = Probe()
+        let model = ChatViewModel(hub: hub, workspaceRegistry: registry, observeHostServices: false,
+            handoffStore: DaemonHandoffStore(baseDirectory: root.appendingPathComponent("handoffs")), draftDefaults: nil,
+            makeEngine: { _ in probe.engineRequests += 1; throw TaskArtifactError.unavailable },
+            importAttachment: { url, _ in
+                if let reason = failure(url) { throw reason }
+                return try AttachmentService.importFile(at: url, destinationDirectory: root.appendingPathComponent("archive"))
+            })
+        await model.load(); model.newSession()
+        return Fixture(root: root, model: model, probe: probe)
+    }
+
+    @Test("All failed uploads retain drafts and display the file name and actionable cause", arguments: ["png", "txt", "m4a"])
+    func failedSendKeepsDraft(ext: String) async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let missing = f.root.appendingPathComponent("missing-source." + ext)
+        f.model.inputText = "Keep this draft"; f.model.pendingAttachments = [missing]
+        f.model.excludesMemoryForNextTurn = true
+        let sessionID = try #require(f.model.activeSessionId)
+        f.model.send()
+        let preparation = try #require(f.model.attachmentPreparations[sessionID])
+        #expect(await preparation.value == false)
+        #expect(f.model.inputText == "Keep this draft" && f.model.pendingAttachments == [missing])
+        #expect(f.model.excludesMemoryForNextTurn)
+        #expect(f.probe.engineRequests == 0 && !f.model.isAnyRunning)
+        #expect(f.model.session(id: sessionID)?.messages.isEmpty == true)
+        let message = try #require(f.model.errorMessage)
+        #expect(message.contains(missing.lastPathComponent))
+        #expect(message.contains(L.errorDescription(AttachmentService.ImportError.fileNotFound)))
+    }
+
+    @Test("Partial batches report each failure without sending successful files alone")
+    func partialBatch() async throws {
+        let f = try await fixture { $0.lastPathComponent == "denied.txt" ? .permissionDenied : nil }
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try FileManager.default.createDirectory(at: f.root, withIntermediateDirectories: true)
+        let good = f.root.appendingPathComponent("good.txt"), missing = f.root.appendingPathComponent("missing.txt"), denied = f.root.appendingPathComponent("denied.txt")
+        try Data("source".utf8).write(to: good)
+        f.model.inputText = "Use all three"; f.model.pendingAttachments = [good, missing, denied]
+        let sessionID = try #require(f.model.activeSessionId)
+        f.model.send(requireCompleteSources: true)
+        let preparation = try #require(f.model.attachmentPreparations[sessionID])
+        #expect(await preparation.value == false)
+        let message = try #require(f.model.errorMessage)
+        #expect(message.contains("missing.txt") && message.contains("denied.txt"))
+        #expect(message.contains(L.errorDescription(AttachmentService.ImportError.fileNotFound)))
+        #expect(message.contains(L.errorDescription(AttachmentService.ImportError.permissionDenied)))
+        #expect(f.probe.engineRequests == 0 && f.model.pendingAttachments == [good, missing, denied])
+        #expect(f.model.session(id: sessionID)?.messages.isEmpty == true)
+    }
+
+    @Test("Unknown failures cannot expose raw descriptions and displayed file lists are bounded")
+    func safeFailureDetails() async throws {
+        let error = NSError(domain: "Synthetic", code: 42, userInfo: [NSLocalizedDescriptionKey: "private-path-and-secret"])
+        let reason = AttachmentService.importFailureReason(error)
+        #expect(reason == .copyFailed)
+        let failures = (0..<8).map { ChatViewModel.AttachmentImportFailure(name: "source-\($0)\n.txt", reason: reason) }
+        let message = ChatViewModel.attachmentImportError(failures)
+        #expect(message.contains("source-0 .txt") && message.contains("source-4 .txt"))
+        #expect(!message.contains("source-5") && !message.contains("private-path-and-secret"))
+        #expect(message.contains(L.format("chat.attach.failure.more", 3)))
+        for value in AttachmentService.ImportError.allCases {
+            #expect(!L.errorDescription(value).hasPrefix("chat.attach.error."))
+        }
     }
 }
 

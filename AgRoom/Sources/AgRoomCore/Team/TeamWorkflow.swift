@@ -5,7 +5,14 @@ public enum TeamWorkflow: String, Codable, CaseIterable, Sendable {
     case parallel
     case pipeline
     case review
+    case discussion
     case custom
+
+    /// Named review workflows own these two roles; the composer and planner use the same rule.
+    public func fixedRole(at index: Int) -> TeamRole? {
+        guard self == .review else { return nil }
+        switch index { case 1: return .reviewer; case 2: return .synthesizer; default: return nil }
+    }
 }
 
 public extension TeamPlan {
@@ -19,9 +26,9 @@ public extension TeamPlan {
     func preparingWorkflow() throws -> TeamPlan {
         var prepared = self
         switch workflow {
-        case .parallel:
+        case .parallel, .discussion:
             guard subtasks.allSatisfy({ $0.dependsOn.isEmpty }) else {
-                throw TeamError.invalidArguments("parallel workflow cannot contain dependencies; use custom or pipeline")
+                throw TeamError.invalidArguments("\(workflow?.rawValue ?? "parallel") workflow cannot contain dependencies; use custom or pipeline")
             }
         case .pipeline, .review:
             if workflow == .review {
@@ -42,11 +49,8 @@ public extension TeamPlan {
                         prepared.subtasks[index].dependsOn.append(previousID)
                     }
                 }
+                if let role = workflow?.fixedRole(at: index) { prepared.subtasks[index].role = role }
                 predecessors.insert(subtasks[index].id)
-            }
-            if workflow == .review {
-                prepared.subtasks[1].role = .reviewer
-                prepared.subtasks[2].role = .synthesizer
             }
         case .custom, nil:
             break
@@ -73,11 +77,25 @@ public extension TeamPlan {
         return Set(subtasks.map(\.id)).subtracting(upstream)
     }
 
+    /// Discussion and reviewer stages stay strictly read-only; execution stages may edit/write
+    /// inside the workspace when permitted by the session and approved by the user.
     func allowsFileWrites(for subtask: TeamSubtask) -> Bool {
-        workflow != .review || subtasks.last?.id == subtask.id
+        if workflow == .discussion { return false }
+        if subtask.role == .reviewer { return false }
+        if workflow == .review { return subtasks.last?.id == subtask.id }
+        return true
     }
 
     func workflowInstruction(for subtask: TeamSubtask) -> String {
+        if workflow == .discussion {
+            return """
+            Participate in an independent multi-perspective advisory discussion in your assigned role.
+            You may inspect workspace files or knowledge with read-only tools for grounded evidence,
+            but never modify files or claim actions you did not perform.
+            Clearly distinguish observed facts, assumptions, risks, trade-offs, and open questions for the user.
+            Challenge weak premises rather than repeating generic agreement.
+            """
+        }
         guard workflow == .review, let index = subtasks.firstIndex(where: { $0.id == subtask.id }) else { return "" }
         switch index {
         case 0:

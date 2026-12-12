@@ -43,6 +43,174 @@ struct AgentSkillOptimizationTests {
         #expect(registry.contains(specialist.nickname))
     }
 
+    @Test("Assembly preserves a deferred specialist roster and guidance before schema discovery")
+    func deferredAgentAssembly() throws {
+        let specialist = Agent(name: "Reviewer", description: "Swift source code investigation and independent review")
+        let tools = DispatcherToolFactory.buildTools(provider: provider(), agents: [specialist], memoryService: nil)
+        let available = Set(tools.map { $0.definition.name })
+        let query = "Investigate the Swift source code and propose a fix"
+        let routing = EngineAssembly.delegationRouting(agents: [specialist], availableToolNames: available,
+            query: query, domains: [.coding])
+        #expect(routing.recommendedToolNames == [specialist.toolName])
+        // Exhaust the extra schema budget: the metadata and pre-discovery rules must survive.
+        let additions = EngineAssembly.codingAgentDisclosures(definitions: tools.map(\.definition), query: query,
+            recommendedToolNames: routing.recommendedToolNames, schemaBudget: 0)
+        #expect(additions.isEmpty)
+        let direct = ToolCatalog.codingCore.intersection(available)
+        let registry = DispatcherToolFactory.buildResourceRegistry(agents: routing.agents, skills: [], memories: [],
+            availableToolNames: direct, registeredAgentToolNames: available, includeToolGuidance: false)
+        #expect(registry.contains(specialist.toolName))
+        #expect(registry.contains(specialist.description))
+        #expect(!registry.contains("[Delegation Guide]")) // Rules belong in trusted host context.
+        let modules = DispatcherToolFactory.buildToolPromptModules(agents: [specialist], availableToolNames: available)
+        let engine = DispatcherEngine(tools: tools, systemPrompt: "rules", toolDisclosure: .coding,
+            disclosedToolNames: additions, contextPrompts: [DispatcherToolFactory.delegationDiscoveryGuidance],
+            turnReferences: [registry], toolPromptModules: modules)
+        #expect(!engine.effectiveTools().contains { $0.name == specialist.toolName })
+        #expect(engine.contextPrompts.joined().contains("[Delegation Guide]"))
+        #expect(engine.contextPrompts.joined().contains("tools_search"))
+        #expect(engine.contextPrompts.joined().contains("read-only analysis"))
+        #expect(engine.turnReferences.joined().contains(specialist.toolName))
+        let catalog = try #require(engine.toolCatalog)
+        let result = try catalog.search(argumentsJSON: "{\"query\":\"\(specialist.toolName)\",\"limit\":1}")
+        #expect(result.contains(specialist.toolName))
+        #expect(result.contains("parameters"))
+        #expect(result.contains("Delegation Guide"))
+    }
+
+    @Test("Ordinary domains co-select specialists without requiring the agents domain")
+    func crossDomainDelegation() {
+        let cases: [(LocalIntentDomain, String, String)] = [
+            (.coding, "Investigate the Swift repository", "Swift source code review"),
+            (.web, "Research battery industry news", "battery industry research"),
+            (.files, "分析这批合同文档", "合同文档审查")
+        ]
+        for (domain, query, specialty) in cases {
+            let specialist = Agent(name: "Specialist", description: specialty)
+            let definitions = [AgentTool(agent: specialist, provider: provider()).definition,
+                ToolDefinition(name: "ask_user", description: "Ask", parametersSchemaJSON: "{}")]
+            let available = Set(definitions.map(\.name))
+            let routing = EngineAssembly.delegationRouting(agents: [specialist], availableToolNames: available,
+                query: query, domains: [domain])
+            let direct = LocalIntentRoute(domains: [domain]).directToolNames(definitions: definitions, query: query,
+                recommendedAgentToolNames: routing.recommendedToolNames)
+            #expect(routing.recommendedToolNames == [specialist.toolName])
+            #expect(direct.contains(specialist.toolName))
+            let wire = definitions.filter { direct.contains($0.name) } + [ToolSearchTool.schema, ToolInvokeTool().definition]
+            #expect(TokenEstimator.estimate(messages: [], tools: wire) <= 4_096)
+        }
+    }
+
+    @Test("Coding recommendations are ordered, bounded, budgeted and still optional")
+    func codingAgentBudget() {
+        let agents = (0..<12).map { Agent(name: "Reviewer-\($0)", description: "Swift code review") }
+        let definitions = agents.map { AgentTool(agent: $0, provider: provider()).definition }
+        let available = Set(definitions.map(\.name))
+        let routing = EngineAssembly.delegationRouting(agents: agents, availableToolNames: available,
+            query: "Review Swift code", domains: [.coding])
+        let reversed = EngineAssembly.delegationRouting(agents: Array(agents.reversed()), availableToolNames: available,
+            query: "Review Swift code", domains: [.coding])
+        #expect(routing.recommendedToolNames.count == 2)
+        #expect(routing.agents.count == 6)
+        #expect(routing.recommendedToolNames == reversed.recommendedToolNames)
+        #expect(routing.agents.map(\.id) == reversed.agents.map(\.id))
+        #expect(Set(routing.recommendedToolNames).isSubset(of: Set(routing.agents.map(\.toolName))))
+        let direct = EngineAssembly.codingAgentDisclosures(definitions: definitions, query: "Review Swift code",
+            recommendedToolNames: routing.recommendedToolNames)
+        #expect(!direct.isEmpty)
+        #expect(direct == routing.recommendedToolNames.filter(Set(direct).contains))
+        let wire = definitions.filter { direct.contains($0.name) } + [ToolSearchTool.schema, ToolInvokeTool().definition]
+        #expect(TokenEstimator.estimate(messages: [], tools: wire) <= 1_024)
+        let tiny = LocalIntentRoute(domains: [.files]).directToolNames(definitions: definitions, query: "Review Swift code",
+            recommendedAgentToolNames: routing.recommendedToolNames, schemaBudget: 0)
+        #expect(tiny.isEmpty)
+    }
+
+    @Test("Runtime exclusions and allowlists cannot be undone by the roster or recommendations")
+    func delegationScopeFiltering() {
+        let allowed = Agent(name: "Allowed", description: "Swift review")
+        let excluded = Agent(name: "Excluded", description: "Swift review")
+        var disabled = Agent(name: "Disabled", description: "Swift review")
+        disabled.isEnabled = false
+        let agents = [allowed, excluded, disabled]
+        let candidates = DispatcherToolFactory.buildTools(provider: provider(), agents: agents, memoryService: nil)
+        let tools = RuntimeProfile(.conversation, host: .headless, allowedNames: [allowed.toolName, excluded.toolName])
+            .tools(candidates, excluding: [excluded.toolName])
+        let available = Set(tools.map { $0.definition.name })
+        let routing = EngineAssembly.delegationRouting(agents: agents, availableToolNames: available,
+            query: "Swift review", domains: [.coding])
+        #expect(routing.agents.map(\.id) == [allowed.id])
+        #expect(routing.recommendedToolNames == [allowed.toolName])
+        let registry = DispatcherToolFactory.buildResourceRegistry(agents: agents, skills: [], memories: [],
+            availableToolNames: [], registeredAgentToolNames: available)
+        #expect(registry.contains(allowed.toolName))
+        #expect(!registry.contains(excluded.toolName))
+        #expect(!registry.contains(disabled.toolName))
+        let none = EngineAssembly.delegationRouting(agents: agents, availableToolNames: [], query: "Swift review", domains: [.coding])
+        #expect(none.agents.isEmpty && none.recommendedToolNames.isEmpty)
+        #expect(none.reason == "filteredByRuntimeOrTaskScope")
+        let direct = LocalIntentRoute(domains: [.coding]).directToolNames(definitions: tools.map(\.definition), query: "Swift review",
+            recommendedAgentToolNames: [excluded.toolName, disabled.toolName])
+        #expect(!direct.contains(excluded.toolName) && !direct.contains(disabled.toolName))
+        for policy in [TaskDataPolicy.modelOnly, .localOnly] {
+            let scope = TaskExecutionScope.make(space: .work, sessionID: nil, runID: UUID(), parentRunID: nil,
+                workspaceID: nil, workspacePath: "", readRoots: [], writeRoots: [], artifactRoots: [],
+                mode: .readOnly, autoReviewEnabled: false, policyVersion: "fixture", userRequest: "Swift review", dataPolicy: policy)
+            let localTools = candidates.filter { scope.allowsTool(named: $0.definition.name) }
+            let local = EngineAssembly.delegationRouting(agents: agents,
+                availableToolNames: Set(localTools.map { $0.definition.name }), query: "Swift review", domains: [.coding])
+            #expect(local.agents.isEmpty && local.recommendedToolNames.isEmpty)
+        }
+        let nested = AgentTool(agent: allowed, provider: provider()).makeNestedTools().map { $0.definition.name }
+        #expect(!nested.contains("files_edit") && !nested.contains("files_apply_changes"))
+        #expect(!nested.contains("shell_run") && !nested.contains("project_build"))
+    }
+
+    @Test("Simple chat stays lightweight while explicitly named specialists remain discoverable")
+    func independentChatDelegation() {
+        let agent = Agent(name: "LanguageExpert", nickname: "语言专家", description: "translation grammar 词义 语法")
+        for query in ["你好", "解释一下语法", "Translate hello into Chinese"] {
+            let routing = EngineAssembly.delegationRouting(agents: [agent], availableToolNames: [agent.toolName],
+                query: query, domains: [.conversation], independentChat: true)
+            #expect(routing.agents.isEmpty && routing.recommendedToolNames.isEmpty)
+            #expect(!routing.explicitlyNamed)
+        }
+        let named = EngineAssembly.delegationRouting(agents: [agent], availableToolNames: [agent.toolName],
+            query: "请让语言专家解释这个词", domains: [.conversation], independentChat: true)
+        #expect(named.explicitlyNamed)
+        #expect(named.recommendedToolNames == [agent.toolName])
+        let filtered = EngineAssembly.delegationRouting(agents: [agent], availableToolNames: [],
+            query: "请让语言专家解释这个词", domains: [.conversation], independentChat: true)
+        #expect(!filtered.explicitlyNamed && filtered.agents.isEmpty)
+        // A conversation label alone must not hide experts for attachments, goals or follow-ups.
+        let attached = EngineAssembly.delegationRouting(agents: [agent], availableToolNames: [agent.toolName],
+            query: "Review grammar in the attached document", domains: [.conversation], independentChat: false)
+        #expect(attached.agents.map(\.id) == [agent.id])
+        #expect(attached.recommendedToolNames == [agent.toolName])
+    }
+
+    @Test("Restored selections keep their schema face and diagnostics expose counts, not private text")
+    func restoredDelegationAndDiagnostics() {
+        let agent = Agent(name: "PrivateName", description: "Swift private description sentinel")
+        let routing = EngineAssembly.delegationRouting(agents: [agent], availableToolNames: [agent.toolName],
+            query: "Swift private request sentinel", domains: [.coding], allowsRecommendations: false)
+        #expect(routing.recommendedToolNames.isEmpty)
+        #expect(routing.agents.map(\.id) == [agent.id])
+        #expect(routing.reason == "preservedSnapshot")
+        let fresh = EngineAssembly.delegationRouting(agents: [agent], availableToolNames: [agent.toolName],
+            query: "Swift private request sentinel", domains: [.coding])
+        let diagnostic = fresh.diagnostic(disclosedToolNames: [], rosterVisible: true)
+        #expect(diagnostic.contains("eligible=1") && diagnostic.contains("recommendedDeferred=1"))
+        #expect(!diagnostic.contains(agent.name) && !diagnostic.contains(agent.description))
+        #expect(!diagnostic.contains("private request sentinel") && !diagnostic.contains(agent.toolName))
+        #expect(fresh.diagnostic(disclosedToolNames: [agent.toolName], rosterVisible: true).contains("recommendedDeferred=0"))
+        #expect(fresh.diagnostic(disclosedToolNames: [], rosterVisible: false).contains("reason=independentChat"))
+        let unrelated = EngineAssembly.delegationRouting(agents: [agent], availableToolNames: [agent.toolName],
+            query: "botanical taxonomy", domains: [.files])
+        #expect(unrelated.recommendedToolNames.isEmpty)
+        #expect(unrelated.reason == "noSpecialtyMatch")
+    }
+
     @Test("An explicit empty or disabled skill scope cannot restore access through either assembly path")
     func explicitSkillScope() throws {
         let root = try directory()

@@ -114,7 +114,7 @@ struct KnowledgeRevisionSheet: View {
                 }
             } else if model.loading { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
             if let error = model.errorText { Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
-        }.padding(20).frame(minWidth: 720, idealWidth: 840, minHeight: 560, idealHeight: 650)
+        }.padding(20).resizableSheet(minWidth: 640, idealWidth: 840, minHeight: 480, idealHeight: 660)
         .task { model.activate(); await model.select(summary.id) }
         .interactiveDismissDisabled(model.restoring)
         .confirmationDialog(L.string("knowledge.history.restore"), isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), titleVisibility: .visible) {

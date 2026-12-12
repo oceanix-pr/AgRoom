@@ -50,11 +50,30 @@ public final class ScheduledTaskCenter {
     private var timedOutRuns: Set<UUID> = []
     private var enabled: @MainActor () -> Bool = { DispatcherSettings.scheduledTasksEnabled }
     private var notificationSink: (@MainActor (String, String) async -> Void)?
+    private var notificationDelivery: (@MainActor (String, String, String) async throws -> String)?
+    private var isAppActive: @MainActor () -> Bool = { NSApplication.shared.isActive }
+    private var displayedSpace: (@MainActor () -> AppSpace)?
+    private struct NotificationIdentity: Hashable { let space: AppSpace; let runID: UUID }
+    private struct NotificationReceipt {
+        let store: ScheduledRunStore
+        let state: ScheduledNotificationState
+        var expected: ScheduledNotificationState = .submitting
+    }
+    private var notificationReceipts: [NotificationIdentity: NotificationReceipt] = [:]
+    private var submittingNotifications: Set<NotificationIdentity> = []
     private var executeRun: @MainActor (SpaceStore, AppSpace, ScheduledTask, Date?, DaemonRunSettings, UUID) async -> ScheduledRunResult = {
         await ScheduledRunner.run(spaceStore: $0, space: $1, task: $2, scheduledFor: $3, settings: $4, runID: $5)
     }
 
+    /// Includes transitions before the running badge appears and while a result is being saved.
+    public var hasWorkPreventingUpdate: Bool {
+        !startingTaskIDs.isEmpty || !activeTasks.isEmpty || !pendingResults.isEmpty || !savingResults.isEmpty
+    }
+
     public var hasUnsavedResults: Bool { !failedSaveIDs.isEmpty }
+    public func hasUnsavedResults(in space: AppSpace) -> Bool {
+        pendingResults.values.contains { $0.space == space && failedSaveIDs.contains($0.run.id) }
+    }
     func hasPendingResult(taskID: UUID, space: AppSpace) -> Bool {
         pendingResults.values.contains { $0.space == space && $0.task.id == taskID && failedSaveIDs.contains($0.run.id) }
     }
@@ -85,9 +104,14 @@ public final class ScheduledTaskCenter {
     /// An isolated scheduler host: no observers, production files or automatic scan loop.
     init(spaceStore: SpaceStore, enabled: @escaping @MainActor () -> Bool,
          execute: @escaping @MainActor (SpaceStore, AppSpace, ScheduledTask, Date?, DaemonRunSettings, UUID) async -> ScheduledRunResult,
-         notification: @escaping @MainActor (String, String) async -> Void) {
+         notification: @escaping @MainActor (String, String) async -> Void,
+         notificationDelivery: (@MainActor (String, String, String) async throws -> String)? = nil,
+         isAppActive: @escaping @MainActor () -> Bool = { NSApplication.shared.isActive },
+         currentSpace: (@MainActor () -> AppSpace)? = nil) {
         self.spaceStore = spaceStore; self.enabled = enabled; self.executeRun = execute
         self.notificationSink = notification; self.started = true
+        self.notificationDelivery = notificationDelivery; self.isAppActive = isAppActive
+        self.displayedSpace = currentSpace
         self.lastEnabledState = enabled()
     }
 
@@ -428,7 +452,7 @@ public final class ScheduledTaskCenter {
         taskStore: ScheduledTaskStore,
         runStore: ScheduledRunStore
     ) async {
-        let run = ScheduledRun(
+        var run = ScheduledRun(
             taskID: task.id,
             taskName: task.name,
             trigger: .scheduled,
@@ -438,8 +462,12 @@ public final class ScheduledTaskCenter {
             errorCode: "missed",
             errorText: "The scheduled time passed outside the catch-up window."
         )
+        var details = ScheduledRunExperience(budget: task.effectiveOptions.budget)
+        details.notificationState = task.notificationPolicy.notifyOnMissed ? .pending : .policyDisabled
+        run.experience = details
+        let inserted: Bool
         do {
-            _ = try await runStore.insert(run)
+            inserted = try await runStore.insert(run)
         } catch {
             lastScanError = error.localizedDescription
             HubLogger.shared.error(
@@ -454,7 +482,7 @@ public final class ScheduledTaskCenter {
             try? await taskStore.setEnabled(id: task.id, enabled: false)
         }
         revision += 1
-        await notifyMissed(space: space, task: task)
+        if inserted { await submitNotification(space: space, run: run, store: runStore) }
     }
 
     private func beginExecution(
@@ -544,7 +572,7 @@ public final class ScheduledTaskCenter {
                     activeRunIdentities[pending.space]?[pending.task.id] = nil
                 }
                 runningTaskIDs = Set(activeTasks.keys).subtracting(pendingResults.values.map { $0.task.id })
-                await notifyFinished(space: pending.space, task: pending.task, run: stored)
+                await notifyFinished(space: pending.space, task: pending.task, run: stored, store: pending.store)
                 HubLogger.shared.info("Scheduled result receipt committed: \(runID.uuidString)")
                 return
             } catch {
@@ -557,60 +585,106 @@ public final class ScheduledTaskCenter {
 
     // MARK: - Notifications
 
-    private func notifyFinished(space: AppSpace, task: ScheduledTask, run: ScheduledRun) async {
-        let isCurrentSpace = space == currentSpace
-        switch run.status {
-        case .succeeded:
-            guard task.notificationPolicy.notifyOnSuccess, ScheduledComparison.shouldNotify(run),
-                  !NSApplication.shared.isActive || task.effectiveOptions.notifyOnlyOnChange else { return }
-            await sendNotification(
-                title: L.string("scheduled.notify.succeeded.title"),
-                body: isCurrentSpace
-                    ? L.format("scheduled.notify.succeeded.body", task.name)
-                    : L.string("scheduled.notify.other.succeeded.body")
-            )
-        case .failed:
-            guard task.notificationPolicy.notifyOnFailure else { return }
-            await sendNotification(
-                title: L.string("scheduled.notify.failed.title"),
-                body: isCurrentSpace
-                    ? L.format("scheduled.notify.failed.body", task.name)
-                    : L.string("scheduled.notify.other.failed.body")
-            )
-        default:
-            break
+    private func notifyFinished(space: AppSpace, task: ScheduledTask, run: ScheduledRun, store: ScheduledRunStore) async {
+        guard run.experience?.notificationState == .pending else { return }
+        if run.status == .succeeded, !task.usesAttentionNotifications,
+           !task.effectiveOptions.notifyOnlyOnChange, isAppActive() {
+            do {
+                _ = try await store.transitionNotification(id: run.id, from: .pending, to: .foregroundSuppressed)
+            } catch {
+                notificationReceipts[.init(space: space, runID: run.id)] = .init(store: store, state: .foregroundSuppressed, expected: .pending)
+                HubLogger.shared.warning("Scheduled notification suppression receipt failed: \(HubLogger.safeErrorSummary(error))")
+            }
+            return
+        }
+        await submitNotification(space: space, run: run, store: store)
+    }
+
+    func hasPendingNotificationReceipt(runID: UUID, space: AppSpace) -> Bool {
+        notificationReceipts[.init(space: space, runID: runID)] != nil
+    }
+
+    func isSubmittingNotification(runID: UUID, space: AppSpace) -> Bool {
+        submittingNotifications.contains(.init(space: space, runID: runID))
+    }
+
+    /// Retrying operates only on the saved delivery intent, never on the model or task definition.
+    func retryNotification(runID: UUID, space: AppSpace) async {
+        let identity = NotificationIdentity(space: space, runID: runID)
+        guard !submittingNotifications.contains(identity) else { return }
+        if notificationReceipts[identity] != nil {
+            await persistNotificationReceipt(identity)
+            return
+        }
+        guard let queue = spaceStore?.queue(for: space) else { return }
+        let store = ScheduledRunStore(databaseQueue: queue)
+        do {
+            guard let run = try await store.run(id: runID), run.experience?.notificationState?.canRetry == true else { return }
+            await submitNotification(space: space, run: run, store: store)
+        } catch {
+            HubLogger.shared.warning("Scheduled notification retry unavailable: \(HubLogger.safeErrorSummary(error))")
         }
     }
 
-    private func notifyMissed(space: AppSpace, task: ScheduledTask) async {
-        guard task.notificationPolicy.notifyOnMissed else { return }
-        await sendNotification(
-            title: L.string("scheduled.notify.missed.title"),
-            body: space == currentSpace
-                ? L.format("scheduled.notify.missed.body", task.name)
-                : L.string("scheduled.notify.other.missed.body")
-        )
+    private func submitNotification(space: AppSpace, run: ScheduledRun, store: ScheduledRunStore) async {
+        let identity = NotificationIdentity(space: space, runID: run.id)
+        guard let state = run.experience?.notificationState, state.canRetry,
+              !submittingNotifications.contains(identity) else { return }
+        submittingNotifications.insert(identity)
+        defer { submittingNotifications.remove(identity); revision += 1 }
+        do {
+            guard try await store.transitionNotification(id: run.id, from: state, to: .submitting) else { return }
+        } catch {
+            HubLogger.shared.warning("Scheduled notification claim failed: \(HubLogger.safeErrorSummary(error))")
+            return
+        }
+        let isCurrent = space == currentSpace
+        let kind = run.status == .failed ? "failed" : (run.status == .missed ? "missed" :
+            (run.experience?.attentionAssessment?.needsAttention == true ? "attention" : "succeeded"))
+        let title = L.string("scheduled.notify." + kind + ".title")
+        // Never place email excerpts, evidence, names or amounts on the lock screen.
+        let body = isCurrent
+            ? L.format("scheduled.notify." + kind + ".body", run.taskName)
+            : L.string("scheduled.notify.other." + kind + ".body")
+        let requestID = "agroom.scheduled." + space.rawValue + "." + run.id.uuidString
+        let finalState: ScheduledNotificationState
+        do {
+            let receipt: String
+            if let notificationDelivery { receipt = try await notificationDelivery(title, body, requestID) }
+            else if let notificationSink { await notificationSink(title, body); receipt = requestID }
+            else { receipt = try await NotificationService().send(title: title, body: body, category: .scheduled, identifier: requestID) }
+            finalState = receipt.hasPrefix("skipped-") ? .categoryDisabled : .submitted
+        } catch let error as NotificationService.NotificationError where error == .denied || error == .notAuthorized {
+            finalState = .permissionDenied
+        } catch {
+            finalState = .failed
+            HubLogger.shared.warning("Scheduled notification submission failed: \(HubLogger.safeErrorSummary(error))")
+        }
+        notificationReceipts[identity] = .init(store: store, state: finalState)
+        await persistNotificationReceipt(identity)
+    }
+
+    private func persistNotificationReceipt(_ identity: NotificationIdentity) async {
+        guard let receipt = notificationReceipts[identity] else { return }
+        defer { revision += 1 }
+        for attempt in 0..<3 {
+            do {
+                _ = try await receipt.store.transitionNotification(id: identity.runID, from: receipt.expected, to: receipt.state)
+                notificationReceipts[identity] = nil
+                return
+            } catch {
+                if attempt < 2 { try? await Task.sleep(for: .milliseconds(250 * (attempt + 1))) }
+            }
+        }
+        HubLogger.shared.warning("Scheduled notification receipt needs saving; submission will not be replayed")
     }
 
     /// 当前展示空间：通知只对当前空间显示任务名，另一空间只报通用结果。
     /// `ScheduledTaskCenter` 不持有 UI 的 SpaceStore，读取 SpaceStore 持久化的当前空间键。
     private var currentSpace: AppSpace {
-        AppSpace(rawValue: UserDefaults.standard.string(forKey: SpaceStore.StorageKeys.currentSpace) ?? "")
+        if let displayedSpace { return displayedSpace() }
+        return AppSpace(rawValue: UserDefaults.standard.string(forKey: SpaceStore.StorageKeys.currentSpace) ?? "")
             ?? .work
-    }
-
-    private func sendNotification(title: String, body: String) async {
-        if let notificationSink { await notificationSink(title, body); return }
-        do {
-            try await NotificationService().send(
-                title: title,
-                body: body,
-                category: .scheduled
-            )
-        } catch {
-            // 通知权限/分类关闭不改变运行结果；落库已完成。
-            HubLogger.shared.warning("Scheduled notification skipped: \(HubLogger.safeErrorSummary(error))")
-        }
     }
 
     // MARK: - Lifecycle Observers

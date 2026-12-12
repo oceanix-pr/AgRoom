@@ -27,7 +27,7 @@ extension ChatViewModel {
             && activeGoal?.status.isTerminal != false
     }
     var canSubmitComposerGoal: Bool {
-        isComposingGoal && canComposeGoal && pendingAttachments.isEmpty
+        isComposingGoal && canComposeGoal && pendingAttachments.isEmpty && pendingReferences.isEmpty
             && GoalSetupInput.makeDefinition(objective: inputText).isValid
     }
     func setGoalComposerEnabled(_ enabled: Bool) {
@@ -41,6 +41,9 @@ extension ChatViewModel {
         guard pendingAttachments.isEmpty else {
             errorMessage = L.string("goal.composer.attachments"); return
         }
+        guard pendingReferences.isEmpty else {
+            errorMessage = L.string("goal.composer.references"); return
+        }
         let originalText = inputText
         let definition = GoalSetupInput.makeDefinition(objective: originalText)
         guard definition.isValid else { errorMessage = L.string("goal.error.invalid"); return }
@@ -49,13 +52,15 @@ extension ChatViewModel {
             inputText = originalText; saveDraftForActive(); isComposingGoal = true
         }
         guard let sessionID = activeSessionId else { return }
+        let model = selectedChatModel(for: sessionID)
+        guard acceptsSubmittedModel(model) else { return }
         let generation = folderDraftSessionGeneration
         submittingGoalComposerSessions.insert(sessionID)
         Task {
             defer { submittingGoalComposerSessions.remove(sessionID) }
             guard spaceScope.isCurrent && spaceScope.space == space, activeSessionId == sessionID,
                   folderDraftSessionGeneration == generation, isComposingGoal else { return }
-            let started = await startGoal(definition, expectedSessionID: sessionID)
+            let started = await startGoal(definition, expectedSessionID: sessionID, submittedModel: model)
             guard started else { return }
             if activeSessionId == sessionID, folderDraftSessionGeneration == generation {
                 if inputText == originalText { inputText = ""; saveDraftForActive() }
@@ -88,7 +93,7 @@ extension ChatViewModel {
     }
 
     @discardableResult
-    func startGoal(_ definition: GoalDefinition, expectedSessionID: UUID?, draftID: UUID? = nil) async -> Bool {
+    func startGoal(_ definition: GoalDefinition, expectedSessionID: UUID?, draftID: UUID? = nil, submittedModel: ChatModelChoice? = nil) async -> Bool {
         guard activeSessionId == expectedSessionID, spaceScope.isCurrent && spaceScope.space == space,
               !hasUnfinishedTurnHere, pendingConfirmation == nil, pendingQuestion == nil,
               !goalIsPreparing, !goalSavePending, definition.isValid, let coordinator = goalCoordinator else { return false }
@@ -96,6 +101,8 @@ extension ChatViewModel {
         guard let id = activeSessionId, !isActiveSessionCorrupted,
               !isActiveSessionLoadFailed, !activeQueueHasBacklog,
               let index = sessions.firstIndex(where: { $0.id == id }), sessions[index].isMessagesLoaded else { return false }
+        let model = submittedModel ?? selectedChatModel(for: id)
+        guard acceptsSubmittedModel(model) else { return false }
         let navigationGeneration = folderDraftSessionGeneration, spaceGeneration = spaceScope.selectionGeneration
         preparingGoalSessions.insert(id)
         defer {
@@ -123,13 +130,14 @@ extension ChatViewModel {
             goalsBySession[id] = goal
             if activeSessionId == id, folderDraftSessionGeneration == navigationGeneration { isComposingGoal = false }
             preparingGoalSessions.remove(id)
-            await startGoalSegment(goal)
+            await startGoalSegment(goal, submittedModel: model)
             return true
         } catch { errorMessage = L.errorDescription(error); return false }
     }
 
-    func startGoalSegment(_ goal: ExecutionGoal) async {
+    func startGoalSegment(_ goal: ExecutionGoal, submittedModel: ChatModelChoice? = nil) async {
         let id = goal.sessionID
+        let model = submittedModel ?? selectedChatModel(for: id)
         guard !preparingGoalSessions.contains(id), pendingGoalReceipts[id] == nil,
               runState.current(for: id) == nil, let coordinator = goalCoordinator else { return }
         preparingGoalSessions.insert(id)
@@ -141,17 +149,17 @@ extension ChatViewModel {
             let current = try await coordinator.store.goal(id: goal.id)
             guard current.revision == goal.revision, [.ready, .running].contains(current.status),
                   let scope = current.scope else { throw GoalError.changed }
-            if requestedGoalStops[id] != nil || sendQueue.hasPending(for: id) {
+            if isPreparingToQuit || requestedGoalStops[id] != nil || sendQueue.hasPending(for: id) {
                 goalsBySession[id] = try await coordinator.stop(current)
                 requestedGoalStops[id] = nil; dequeueNext(sessionId: id); return
             }
             let actualScope = try await goalScope(sessionID: id)
-            if requestedGoalStops[id] != nil || sendQueue.hasPending(for: id) {
+            if isPreparingToQuit || requestedGoalStops[id] != nil || sendQueue.hasPending(for: id) {
                 goalsBySession[id] = try await coordinator.stop(current)
                 requestedGoalStops[id] = nil
                 return
             }
-            guard await goalOwnershipAllowsExecution(id), scope == actualScope, requestedGoalStops[id] == nil, !sendQueue.hasPending(for: id), pendingConfirmations[id] == nil, pendingQuestions[id] == nil,
+            guard await goalOwnershipAllowsExecution(id), !isPreparingToQuit, scope == actualScope, requestedGoalStops[id] == nil, !sendQueue.hasPending(for: id), pendingConfirmations[id] == nil, pendingQuestions[id] == nil,
                   let index = sessions.firstIndex(where: { $0.id == id }), sessions[index].isMessagesLoaded,
                   let workspace = taskWorkspace(id: sessions[index].workspaceId), workspace.id == current.workspaceID,
                   scope.directories.count == workspace.folderURLs.count,
@@ -161,7 +169,7 @@ extension ChatViewModel {
             let history = engineMessages(from: sessions[index].messages, mode: sessions[index].mode)
             let assistant = ChatMessage(role: .assistant, content: "")
             sessions[index].messages.append(assistant)
-            runEngineTurn(userEngineText: current.definition.objective, history: history, assistantId: assistant.id, goal: current)
+            runEngineTurn(userEngineText: current.definition.objective, history: history, assistantId: assistant.id, goal: current, submittedModel: model)
         } catch {
             errorMessage = L.errorDescription(error)
             do {

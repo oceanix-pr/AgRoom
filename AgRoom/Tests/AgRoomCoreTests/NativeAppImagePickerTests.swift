@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 @testable import AgRoomUI
 
 @MainActor
-@Suite("Native app photo input", .serialized)
+@Suite("Native app photo input", .serialized, .appKitHost)
 struct NativeAppImagePickerTests {
     private func legacyApp() throws -> NativeAppDefinition {
         try NativeAppDefinition.decode(Data(#"""

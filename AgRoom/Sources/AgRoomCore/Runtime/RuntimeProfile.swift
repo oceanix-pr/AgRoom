@@ -35,12 +35,16 @@ struct RuntimeProfile: Sendable {
         }
     }
 
+    func permits(_ name: String, resource: RunResourceContext?) -> Bool {
+        if role != .conversation && (name.hasPrefix("computer_") || name.hasPrefix("browser_")) { return false }
+        return host.supportsTool(named: name) && (allowedNames?.contains(name) ?? true) && (resource?.permitsTool(named: name) ?? true)
+    }
+
     func tools(_ candidates: [any DispatcherTool], excluding: Set<String> = [],
                resource: RunResourceContext? = nil) -> [any DispatcherTool] {
         candidates.filter {
             let name = $0.definition.name
-            return host.supportsTool(named: name) && (allowedNames?.contains(name) ?? true)
-                && !excluding.contains(name) && (resource?.permitsTool(named: name) ?? true)
+            return !excluding.contains(name) && permits(name, resource: resource)
         }
     }
 
@@ -63,6 +67,12 @@ struct SubtaskEngineBuilder {
     let files: FileAreaService?
     let store: SkillStore?
     let skills: [Skill]
+
+    /// Preflight one named stage without building every schema or sorting the entire mounted list.
+    func canLoadSkill(_ name: String, for agent: Agent) -> Bool {
+        store != nil && profile.permits("skill_load", resource: resource) && agent.permitsSkill(named: name) &&
+            skills.contains { $0.isEnabled && $0.name == name }
+    }
 
     func mounted(for agent: Agent) -> [Skill] {
         skills.filter { $0.isEnabled && agent.permitsSkill(named: $0.name) }.sorted { $0.name < $1.name }

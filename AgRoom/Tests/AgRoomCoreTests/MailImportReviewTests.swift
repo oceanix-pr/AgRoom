@@ -8,7 +8,7 @@ import Vision
 @testable import AgRoomUI
 
 @MainActor
-@Suite("Mail import inspection and batch navigation")
+@Suite("Mail import inspection and batch navigation", .appKitHost)
 struct MailImportReviewTests {
     private struct Fixture {
         let queue: DatabaseQueue

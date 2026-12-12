@@ -5,7 +5,7 @@ extension NoteStore {
     /// Publish the captured text and optional image together. Cancelled sheets never reach the store.
     public func createQuickNote(text: String, image: Data?, imageName: String, imageTitle: String) async throws -> WorkNote {
         let firstLine = text.split(whereSeparator: \.isNewline)
-            .lazy.map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+            .lazy.map { WorkNote.plainTitleLine(String($0)) }.first { !$0.isEmpty }
         guard firstLine != nil || image?.isEmpty == false else { throw NoteStoreError.invalidContent }
         let title = firstLine.map { $0.count > 30 ? String($0.prefix(30)) + "…" : $0 } ?? imageTitle
         var note = WorkNote(title: title, entryType: .note)

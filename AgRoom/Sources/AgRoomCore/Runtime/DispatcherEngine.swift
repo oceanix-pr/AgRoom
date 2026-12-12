@@ -37,6 +37,10 @@ public final class DispatcherEngine: @unchecked Sendable {
     let contextPrompts: [String]
     let config: LLMConfig
     public let modelParameterSnapshot: ResolvedModelParameters?
+    /// Read from the assembled provider and effective request config, without exposing credentials.
+    public var turnModelSnapshot: TurnModelSnapshot? {
+        provider?.turnModelSnapshot(requestedModel: config.modelName)
+    }
     /// 单轮任务（Turn）的总 Step 预算：一次模型请求 = 一个 Step；
     /// 确认挂起与恢复执行不额外消耗预算（属于发起该调用的那个 Step）
     let maxSteps: Int
@@ -86,6 +90,11 @@ public final class DispatcherEngine: @unchecked Sendable {
     var _pinnedUserDigest: String?
     var _completedProviderTurn: ProviderTurnHistory?
     var _imageGenerationPrompt: String?
+    private var _onImagesUnsupported: (@Sendable () -> Void)?
+    public var onImagesUnsupported: (@Sendable () -> Void)? {
+        get { stateLock.withLock { _onImagesUnsupported } }
+        set { stateLock.withLock { _onImagesUnsupported = newValue } }
+    }
     var _generatedImages: [EngineImage] = []
     var _trace: [DispatcherTraceEntry] = []
     /// 各请求的完整推理文本及工具轮中间叙述；终态与移交使用这份权威记录。
@@ -152,6 +161,7 @@ public final class DispatcherEngine: @unchecked Sendable {
     private var _onReasoningDelta: (@MainActor (String) -> Void)?
     var _onReasoningUsage: (@MainActor (ReasoningTokenUsage) -> Void)?
     var _onGenerationMetrics: (@MainActor (GenerationMetricsSnapshot) -> Void)?
+    var _onTeamTaskStarted: (@MainActor (UUID) -> Void)?
     var _generationMetrics = GenerationMetricsAccumulator()
     /// 权限模式拒绝回调：只用于审计，不改变拒绝结果。
     private var _onPermissionDenied: (@Sendable (PermissionDenialEvent) -> Void)?
@@ -299,6 +309,15 @@ public final class DispatcherEngine: @unchecked Sendable {
     public var generationMetricsSnapshot: GenerationMetricsSnapshot {
         stateLock.withLock { _generationMetrics.snapshot }
     }
+    /// 多智体任务启动回调：让聊天界面在 `team_run` 执行期间即可绑定实时进度，不必等到终态。
+    public var onTeamTaskStarted: (@MainActor (UUID) -> Void)? {
+        get { stateLock.withLock { _onTeamTaskStarted } }
+        set { stateLock.withLock { _onTeamTaskStarted = newValue } }
+    }
+    /// 当前任务预算账本的无锁只读快照（供运行期 UI 实时展示 Token / 工具数 / 截止时间）。
+    public var budgetCheckpointSnapshot: ExecutionBudgetCheckpoint? {
+        budgetLedger?.checkpoint
+    }
     /// 权限模式拒绝回调：只用于审计，拒绝结果不变。
     public var onPermissionDenied: (@Sendable (PermissionDenialEvent) -> Void)? {
         get { stateLock.withLock { _onPermissionDenied } }
@@ -424,7 +443,7 @@ public final class DispatcherEngine: @unchecked Sendable {
                                                promptModules: toolPromptModules, persist: persistDisclosures) : nil
         self.toolCatalog = catalog
         self.allowsToolDiscoveryRecovery = catalog != nil
-        let registeredTools: [any DispatcherTool] = tools + (catalog.map { [ToolSearchTool(catalog: $0), ToolInvokeTool()] as [any DispatcherTool] } ?? [])
+        let registeredTools: [any DispatcherTool] = tools + (catalog.map { [ToolSearchTool(catalog: $0), ToolInvokeTool(catalog: $0)] as [any DispatcherTool] } ?? [])
         var byName: [String: any DispatcherTool] = [:]
         for tool in registeredTools {
             byName[tool.definition.name] = tool

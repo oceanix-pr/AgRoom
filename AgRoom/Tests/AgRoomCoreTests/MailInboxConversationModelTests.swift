@@ -8,7 +8,7 @@ import Vision
 @testable import AgRoomUI
 
 @MainActor
-@Suite("Mail unified inbox and conversation readers")
+@Suite("Mail unified inbox and conversation readers", .appKitHost)
 struct MailInboxConversationModelTests {
     private struct Fixture {
         let queue: DatabaseQueue

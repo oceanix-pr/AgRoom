@@ -70,7 +70,7 @@ public struct EngineMessageSnapshot: Codable, Sendable, Equatable {
             ToolCallSnapshot(id: $0.id, name: $0.name, argumentsJSON: $0.argumentsJSON)
         }
         self.toolCallId = message.toolCallId
-        self.images = message.images.map {
+        self.images = message.images.filter { !$0.transientObservation }.map {
             ImageSnapshot(data: $0.data, mimeType: $0.mimeType)
         }
     }
@@ -374,8 +374,8 @@ public struct EngineRunSnapshot: Codable, Sendable {
         paired.pendingToolCallIds = []
         paired.messages = Array(messages.prefix(index + 1)) + [.init(role: .toolResult, text: text, toolCallId: call.id)]
         if !trace.contains(where: { $0.toolName == call.name && $0.evidence == evidence }) {
-            paired.trace.append(.init(toolName: call.name, argumentsPreview: DispatcherEngine.preview(call.argumentsJSON),
-                resultPreview: DispatcherEngine.preview(text), argumentsFull: DispatcherEngine.fullText(call.argumentsJSON),
+            paired.trace.append(.init(toolName: call.name, argumentsPreview: DispatcherEngine.preview(call.traceArguments),
+                resultPreview: DispatcherEngine.preview(text), argumentsFull: DispatcherEngine.fullText(call.traceArguments),
                 resultFull: DispatcherEngine.fullText(text), duration: 0, succeeded: succeeded, evidence: evidence))
             if tail.isEmpty {
                 paired.callFingerprintCounts[DispatcherEngine.fingerprint(of: call), default: 0] += 1

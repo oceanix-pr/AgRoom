@@ -22,6 +22,8 @@
 
 安装包见 [GitHub Releases](https://github.com/oceanix-pr/AgRoom/releases)。未公证测试版会在发布说明、文件名和应用设置中标注，macOS 可能阻止打开；安装前请阅读对应版本的说明并校验 SHA-256。正式分发的 Developer ID 签名与公证尚未完成。
 
+支持自动更新的安装包默认定期检查新版本，安装前会请你确认。可在「设置 → 通用 → 关于」手动检查或关闭自动检查。旧版需先从 GitHub Releases 手动升级一次。
+
 ## 从源码运行
 
 应用支持 macOS 15 及以上。构建需要完整 Xcode、macOS 26 或更新的 SDK，以及 Swift 6.2 或更新的工具链。已验证的环境为 Apple Silicon、Xcode 27.2 和 Swift 6.4.2。首次构建会从公开的 Swift Package 仓库和 GitHub Releases 下载锁定的依赖。仓库已包含 Xcode 工程和两种 CPU 架构的知识推理程序。

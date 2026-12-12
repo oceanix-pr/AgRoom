@@ -145,7 +145,7 @@ struct MySQLConnectionsView: View {
             if let error = model.error { Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
         }
         .padding(16)
-        .frame(minWidth: showsCloseButton ? 760 : 0, minHeight: showsCloseButton ? 500 : 0)
+        .resizableSheet(enabled: showsCloseButton, minWidth: 700, idealWidth: 820, minHeight: 480, idealHeight: 580)
         .task { await model.reload() }
         .onDisappear { model.cancel() }
         .sheet(item: $editing, onDismiss: {

@@ -6,7 +6,7 @@ import SwiftUI
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Native mini apps")
+@Suite("Native mini apps", .appKitHost)
 struct NativeAppTests {
     private func directory() -> URL {
         FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("native-app-test-" + UUID().uuidString)

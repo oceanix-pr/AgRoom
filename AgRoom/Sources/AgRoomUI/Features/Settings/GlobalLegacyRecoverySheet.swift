@@ -84,7 +84,7 @@ struct GlobalLegacyRecoverySheet: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 560, idealWidth: 650, minHeight: 400, idealHeight: 520)
+        .resizableSheet(minWidth: 540, idealWidth: 650, minHeight: 400, idealHeight: 520)
         .task { await load() }
         .onAppear { visible = true }
         .onDisappear {

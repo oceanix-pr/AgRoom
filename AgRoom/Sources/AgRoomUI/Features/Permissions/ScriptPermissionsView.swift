@@ -8,9 +8,27 @@ struct ScriptPermissionsView: View {
     let viewModel: ChatViewModel?
     let sessionId: UUID?
 
+    private enum AuditDecisionFilter: String, CaseIterable, Identifiable {
+        case all, approved, rejected, other
+        var id: String { rawValue }
+        var titleKey: String { "permissions.records.filter." + rawValue }
+
+        func matches(_ decision: String) -> Bool {
+            switch self {
+            case .all: return true
+            case .approved: return decision == "approved"
+            case .rejected: return decision == "rejected" || decision == "revoked"
+            case .other: return decision != "approved" && decision != "rejected" && decision != "revoked"
+            }
+        }
+    }
+
     @StateObject private var model: ScriptPermissionsViewModel
     @State private var selectedRule: ShellApprovalRule?
     @State private var showingClearConfirm = false
+    @State private var auditDecisionFilter: AuditDecisionFilter = .all
+    @State private var auditSearchText = ""
+    @State private var pendingTeamApprovals: [TeamApprovalRequest] = []
     @Environment(\.dismiss) private var dismiss
 
     @AppStorage(DispatcherSettings.defaultPermissionModeKey)
@@ -38,8 +56,15 @@ struct ScriptPermissionsView: View {
                 .padding(16)
             }
         }
-        .frame(minWidth: 720, idealWidth: 780, minHeight: 560, idealHeight: 680)
+        .resizableSheet(minWidth: 640, idealWidth: 780, minHeight: 480, idealHeight: 660)
         .task { await model.load() }
+        .task(id: space) {
+            pendingTeamApprovals = await TeamApprovalCenter.shared.pendingRequests(space: space.rawValue)
+            for await _ in await TeamApprovalCenter.shared.counts(space: space.rawValue) {
+                guard !Task.isCancelled else { break }
+                pendingTeamApprovals = await TeamApprovalCenter.shared.pendingRequests(space: space.rawValue)
+            }
+        }
         .sheet(item: $selectedRule) { rule in
             ApprovalRuleDetailView(rule: rule, space: space) {
                 await model.revoke(rule)
@@ -75,7 +100,7 @@ struct ScriptPermissionsView: View {
     private var header: some View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: "lock.shield")
-                .font(.title3)
+                .meetIcon(.navigation)
                 .foregroundColor(.accentColor)
             VStack(alignment: .leading, spacing: 2) {
                 Text(L.string("permissions.page.title"))
@@ -120,11 +145,33 @@ struct ScriptPermissionsView: View {
                                       current.workspaceId == session.workspaceId,
                                       viewModel.permissionConfiguration(forSession: sessionId) == configuration else { return }
                                 viewModel.setPermissionPreset(preset, forSession: sessionId)
+                            },
+                            onSelectConfiguration: { next in
+                                guard let current = viewModel.sessions.first(where: { $0.id == sessionId }),
+                                      current.restorationToken == session.restorationToken,
+                                      current.workspaceId == session.workspaceId,
+                                      viewModel.permissionConfiguration(forSession: sessionId) == configuration else { return }
+                                viewModel.setPermissionConfiguration(next, forSession: sessionId)
+                            },
+                            dataPolicy: session.dataPolicy,
+                            hasConversationHistory: !session.messages.isEmpty,
+                            onSelectDataPolicy: { policy in
+                                guard let current = viewModel.sessions.first(where: { $0.id == sessionId }),
+                                      current.restorationToken == session.restorationToken,
+                                      current.workspaceId == session.workspaceId else { return }
+                                viewModel.setDataPolicy(policy, forSession: sessionId)
+                            },
+                            allowsHostExecution: session.allowsHostExecution,
+                            onSelectHostExecution: { allows in
+                                guard let current = viewModel.sessions.first(where: { $0.id == sessionId }),
+                                      current.restorationToken == session.restorationToken,
+                                      current.workspaceId == session.workspaceId else { return }
+                                viewModel.setDataPolicy(current.dataPolicy, allowsHostExecution: allows, forSession: sessionId)
                             }
                         )
                         .id("\(sessionId)/\(session.restorationToken ?? "")/\(session.workspaceId ?? "")")
                     }
-                    Text(L.string(configuration.preset.descriptionKey))
+                    Text(configuration.displayDescription)
                         .font(.caption)
                         .foregroundColor(.secondary)
                     if configuration.preset == .custom {
@@ -180,27 +227,84 @@ struct ScriptPermissionsView: View {
             title: L.string("permissions.section.pending"),
             icon: "exclamationmark.bubble"
         ) {
-            if let viewModel, let pending = viewModel.pendingConfirmation {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(pending.toolName)
-                        .font(.subheadline.weight(.medium))
-                    Text(ConfirmationSummary.text(
-                        tool: pending.toolName,
-                        arguments: pending.argumentsDisplay,
-                        preview: pending.changePreview
-                    ))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .lineLimit(6)
-                    Button(L.string("permissions.pending.open")) { dismiss() }
-                        .font(.caption)
+            let hasChatPending = viewModel?.pendingConfirmation != nil
+            let hasQuestionPending = viewModel?.pendingQuestion != nil
+            let hasTeamPending = !pendingTeamApprovals.isEmpty
+            if hasChatPending || hasQuestionPending || hasTeamPending {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let viewModel, let pending = viewModel.pendingConfirmation {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(ChatView.localizedToolName(pending.toolName))
+                                .font(.subheadline.weight(.medium))
+                                .help(pending.toolName)
+                            Text(ConfirmationSummary.text(
+                                tool: pending.toolName,
+                                arguments: pending.argumentsDisplay,
+                                preview: pending.changePreview
+                            ))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(6)
+                            Button(L.string("permissions.pending.open")) { dismiss() }
+                                .font(.caption)
+                        }
+                    }
+                    if hasQuestionPending {
+                        HStack(spacing: 8) {
+                            Label(L.string("permissions.pending.question"), systemImage: "questionmark.bubble")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button(L.string("permissions.pending.open")) { dismiss() }
+                                .font(.caption)
+                        }
+                    }
+                    if hasTeamPending {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Label(
+                                    L.format("team.approval.chat.pending_count", pendingTeamApprovals.count),
+                                    systemImage: "checkmark.shield"
+                                )
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.orange)
+                                Spacer()
+                                Button(L.string("team.approval.view_all")) {
+                                    dismiss()
+                                    ProductRoute.open(space: space, page: HubNavItem.team.rawValue)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                            ForEach(pendingTeamApprovals.prefix(3)) { request in
+                                Text("\(request.subtaskTitle) → \(request.path)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
                 }
             } else {
-                Text(L.string(viewModel == nil
-                    ? "permissions.pending.settingsHint"
-                    : "permissions.pending.none"))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L.string(viewModel == nil
+                        ? "permissions.pending.settingsHint"
+                        : "permissions.pending.none"))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    if viewModel == nil {
+                        Button {
+                            dismiss()
+                            ProductRoute.post(.init(space: space, page: "chat", showTasks: true, initialTaskGroup: .attention))
+                        } label: {
+                            Label(L.string("permissions.pending.open_tasks"), systemImage: "checklist")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("permissions.pending.open_tasks")
+                    }
+                }
             }
         }
     }
@@ -277,7 +381,7 @@ struct ScriptPermissionsView: View {
                     .font(.caption2)
                     .foregroundColor(statusColor(rule))
                 Image(systemName: "chevron.right")
-                    .font(.caption2)
+                    .meetIcon(.micro, weight: .regular)
                     .foregroundColor(.secondary)
             }
             .padding(.vertical, 6)
@@ -363,30 +467,65 @@ struct ScriptPermissionsView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(model.auditEntries.enumerated()), id: \.offset) { _, entry in
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 8) {
-                                Text(entry.toolName)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .lineLimit(1)
-                                Text(decisionText(entry.decision))
-                                    .font(.caption2)
-                                    .foregroundColor(decisionColor(entry.decision))
-                                Spacer()
-                                Text(entry.time.formatted(date: .abbreviated, time: .shortened))
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                            }
-                            Text([entry.route, entry.executionProfile, entry.reason]
-                                .compactMap { $0 }
-                                .filter { !$0.isEmpty }
-                                .joined(separator: " · "))
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
+                let query = auditSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let filtered = model.auditEntries.filter { entry in
+                    guard auditDecisionFilter.matches(entry.decision) else { return false }
+                    guard !query.isEmpty else { return true }
+                    let localized = ChatView.localizedToolName(entry.toolName)
+                    return localized.localizedCaseInsensitiveContains(query)
+                        || entry.toolName.localizedCaseInsensitiveContains(query)
+                        || entry.reason.localizedCaseInsensitiveContains(query)
+                        || (entry.route?.localizedCaseInsensitiveContains(query) ?? false)
+                }
+                HStack(spacing: 8) {
+                    Picker(L.string("permissions.records.filter.label"), selection: $auditDecisionFilter) {
+                        ForEach(AuditDecisionFilter.allCases) { filter in
+                            Text(L.string(filter.titleKey)).tag(filter)
                         }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    TextField(L.string("permissions.records.search"), text: $auditSearchText)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .frame(maxWidth: 180)
+                }
+                if filtered.isEmpty {
+                    Text(L.string("permissions.records.filter.empty"))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                         .padding(.vertical, 4)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(filtered.enumerated()), id: \.offset) { _, entry in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 8) {
+                                    Text(ChatView.localizedToolName(entry.toolName))
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                        .help(entry.toolName)
+                                    Text(decisionText(entry.decision))
+                                        .font(.caption2)
+                                        .foregroundColor(decisionColor(entry.decision))
+                                    Spacer()
+                                    Text(entry.time.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                                let meta = [entry.route, entry.executionProfile, entry.reason]
+                                    .compactMap { $0 }
+                                    .filter { !$0.isEmpty }
+                                    .joined(separator: " · ")
+                                if !meta.isEmpty {
+                                    Text(meta)
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
                     }
                 }
             }

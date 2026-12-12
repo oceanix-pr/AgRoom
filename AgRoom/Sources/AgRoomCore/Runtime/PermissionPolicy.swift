@@ -151,6 +151,9 @@ public struct PermissionPolicy: Sendable {
         skillWorkspaceError: String? = nil,
         subtaskWriteRoots: [URL]? = nil
     ) -> PermissionVerdict {
+        if toolName.hasPrefix("computer_"), mode != .dangerFullAccess {
+            return .deny(PermissionDenial(reason: .taskScopeDenied, message: "Desktop access requires extended access."))
+        }
         if permissionClass == .confinedCodeExecution, skillWorkspaceError != nil {
             return .deny(PermissionDenial(reason: .invalidSkillWorkspace,
                 message: "The active skill has an invalid workspace. Fix its declaration before running code."))

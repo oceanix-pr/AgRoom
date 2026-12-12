@@ -303,9 +303,15 @@ public final class TeamTaskStore: @unchecked Sendable {
         var seen = Set([source.plan.goal])
         let requirements = source.plan.subtasks.flatMap { [$0.objective] + $0.acceptance }
             .filter { seen.insert($0).inserted }
+        var requiredFiles: [TeamInputFile] = []
+        for reference in source.plan.subtasks.flatMap({ $0.versionedInputFiles }) where !requiredFiles.contains(reference) {
+            requiredFiles.append(reference)
+        }
+        guard requiredFiles.count <= 4 else { throw TeamError.retryUnavailable }
         let editor = TeamSubtask(title: revisionTitle ?? source.goal, objective: source.plan.goal,
                                  role: .synthesizer, acceptance: requirements,
-                                 estimatedTokens: source.plan.subtasks.map(\.estimatedTokens).max() ?? 0)
+                                 estimatedTokens: source.plan.subtasks.map(\.estimatedTokens).max() ?? 0,
+                                 inputFiles: requiredFiles.isEmpty ? nil : requiredFiles)
         var plan = TeamPlan(goal: source.plan.goal, acceptance: source.plan.acceptance,
                             subtasks: [editor], maxConcurrency: 1, checks: source.plan.checks?.map { check in
                                 var retained = check

@@ -6,9 +6,15 @@ public enum CodingHistory {
         guard limit > 0, tokenBudget > 0 else { return [] }
         var result: [EngineMessage] = []
         var remaining = tokenBudget
-        for message in messages.suffix(limit).reversed() where message.role == .user || message.role == .assistant {
-            guard !message.content.isEmpty, remaining > 0 else { continue }
+        for message in messages.suffix(limit).reversed() where message.role == .user || message.role == .assistant || message.role == .error {
+            guard remaining > 0 else { break }
             var text = message.content
+            if text.isEmpty {
+                guard message.role != .user else { continue }
+                // A tool-only or failed turn still closes the preceding user request.
+                // This is a host summary, not a fabricated model answer or tool receipt.
+                text = "[Previous assistant turn produced no text response. This does not establish task completion. Follow the latest user request; resume the earlier task only if requested.]"
+            }
             let estimate = TokenEstimator.estimate(text)
             if estimate > remaining {
                 // 字符上限 <= token 上限，兼顾中文和代码；保留尾部验收条件并明确省略。

@@ -102,9 +102,32 @@ public final class Hub {
         var policy = dataPolicy
         if let sessionID {
             guard let service = makeSessionService(for: space) else { throw SpaceServiceError.encodingFailed }
-            if let stored = try await service.dataPolicy(id: sessionID) { policy = policy.restricted(by: stored.constraints) }
+            if let stored = try await service.executionAccess(id: sessionID) {
+                policy = policy.restricted(by: stored.dataPolicy.constraints)
+                if let id = stored.providerID {
+                    return try await providerService?.provider(id: id, usageRecorder: recorder, space: space).restricted(to: policy)
+                }
+            }
         }
         return try await providerService?.activeProvider(usageRecorder: recorder, space: space)?.restricted(to: policy)
+    }
+
+    /// Resolves the lightweight auxiliary provider for background tasks (auto-title, memory
+    /// extraction/classification, settings assist). Strictly honors the session's data policy
+    /// and falls back to `makeActiveProvider` when no separate auxiliary model is configured.
+    public func makeAuxiliaryProvider(for space: AppSpace, source: String, sessionID: UUID? = nil, dataPolicy: TaskDataPolicy = .configuredServices) async throws -> CloudProvider? {
+        let recorder = makeUsageRecorder(for: space, source: source, sessionID: sessionID)
+        var policy = dataPolicy
+        if let sessionID {
+            guard let service = makeSessionService(for: space) else { throw SpaceServiceError.encodingFailed }
+            if let stored = try await service.executionAccess(id: sessionID) {
+                policy = policy.restricted(by: stored.dataPolicy.constraints)
+            }
+        }
+        if let explicit = try await providerService?.explicitAuxiliaryConfiguration() {
+            return try await providerService?.provider(id: explicit.id, usageRecorder: recorder, space: space).restricted(to: policy)
+        }
+        return try await makeActiveProvider(for: space, source: source, sessionID: sessionID, dataPolicy: policy)
     }
 
     public func makeConfiguredProvider(for space: AppSpace, configurationID: UUID?, source: String) async throws -> CloudProvider? {

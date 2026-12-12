@@ -128,7 +128,7 @@ private final class AgentRoutingProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-@Suite("Conversation media and menu commands", .serialized)
+@Suite("Conversation media and menu commands", .serialized, .appKitHost)
 @MainActor
 struct ConversationMediaMenuTests {
     @Test("Video and audio links become media blocks while code, prose and images retain their semantics")

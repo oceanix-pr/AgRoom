@@ -43,14 +43,16 @@ public final class ModelParameterService: @unchecked Sendable {
     }
 
     public func load(provider: LLMProviderConfig, mode: ChatMode) async throws -> Snapshot {
+        try await queue.read { db in try Self.snapshot(for: provider, in: db) }
+    }
+
+    static func snapshot(for provider: LLMProviderConfig, in db: Database) throws -> Snapshot {
         let endpoint = Self.endpointIdentity(provider)
-        return try await queue.read { db in
-            let preferences = try Self.preferenceData(provider: provider, endpoint: endpoint, db: db)
-            let capabilities = try Data.fetchOne(db, sql: "SELECT payload FROM model_capabilities WHERE providerID=? AND endpoint=? AND model=?",
-                arguments: [provider.id.uuidString, endpoint, provider.model])
-            return Snapshot(preferences: try preferences.map { try JSONDecoder().decode(ModelParameterPreferences.self, from: $0) } ?? .init(),
-                capabilities: try capabilities.map { try JSONDecoder().decode(ModelCapabilities.self, from: $0) })
-        }
+        let preferences = try preferenceData(provider: provider, endpoint: endpoint, db: db)
+        let capabilities = try Data.fetchOne(db, sql: "SELECT payload FROM model_capabilities WHERE providerID=? AND endpoint=? AND model=?",
+            arguments: [provider.id.uuidString, endpoint, provider.model])
+        return Snapshot(preferences: try preferences.map { try JSONDecoder().decode(ModelParameterPreferences.self, from: $0) } ?? .init(),
+            capabilities: try capabilities.map { try JSONDecoder().decode(ModelCapabilities.self, from: $0) })
     }
 
     public func save(_ preferences: ModelParameterPreferences, provider: LLMProviderConfig, mode: ChatMode) async throws {
@@ -64,14 +66,17 @@ public final class ModelParameterService: @unchecked Sendable {
         NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 
-    public func resolve(provider: LLMProviderConfig, mode: ChatMode, refreshIfNeeded: Bool = false) async throws -> ResolvedModelParameters {
+    public func resolve(provider: LLMProviderConfig, mode: ChatMode, refreshIfNeeded: Bool = false, submitted: Snapshot? = nil) async throws -> ResolvedModelParameters {
+        var currentCapabilities: ModelCapabilities?
         if refreshIfNeeded {
-            do { _ = try await refresh(provider: provider) }
+            do { currentCapabilities = try await refresh(provider: provider) }
             catch is CancellationError { throw CancellationError() }
             catch { HubLogger.shared.debug("Model metadata unavailable; retaining cached limits") }
         }
-        let snapshot = try await load(provider: provider, mode: mode)
-        var result = snapshot.preferences.resolved(mode: mode, capabilities: snapshot.capabilities, provider: provider)
+        let snapshot: Snapshot
+        if let submitted { snapshot = submitted } else { snapshot = try await load(provider: provider, mode: mode) }
+        // Keep submitted preferences; freshly confirmed provider limits still constrain the request.
+        var result = snapshot.preferences.resolved(mode: mode, capabilities: currentCapabilities ?? snapshot.capabilities, provider: provider)
         result.config.modelName = provider.model
         result.providerID = provider.id; result.endpoint = Self.endpointIdentity(provider)
         return result

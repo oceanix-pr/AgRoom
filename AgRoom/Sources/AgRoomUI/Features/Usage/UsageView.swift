@@ -1,9 +1,13 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 import Combine
 import AgRoomCore
 
 enum UsageSection: String, CaseIterable {
     case overview, models, cache, requests, sessions
+    /// 主侧栏精简为 3 项（概览含缓存、模型含来源归因、会话含请求明细）；保留全部 case 兼容历史视图与测试。
+    static let sidebarCases: [UsageSection] = [.overview, .models, .sessions]
     var titleKey: String { "usage.section." + rawValue }
     var symbol: String {
         switch self {
@@ -18,27 +22,33 @@ enum UsageSection: String, CaseIterable {
 
 struct UsageCategoryList: View {
     @Binding var selection: UsageSection
+    private var activeSection: UsageSection {
+        switch selection {
+        case .cache: return .overview
+        case .requests: return .sessions
+        default: return selection
+        }
+    }
     var body: some View {
         ScrollView {
-            VStack(spacing: 4) {
-                ForEach(UsageSection.allCases, id: \.self) { section in
-                    Button { selection = section } label: {
-                        Label(L.string(section.titleKey), systemImage: section.symbol)
-                            .font(.body).lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12).padding(.vertical, 11)
-                            .contentShape(Rectangle())
-                            .background(selection == section ? Color.accentColor.opacity(0.12) : .clear,
-                                        in: RoundedRectangle(cornerRadius: 8))
-                            .foregroundStyle(selection == section ? Color.accentColor : .primary)
+            VStack(spacing: SecondarySidebarMetrics.itemSpacing) {
+                ForEach(UsageSection.sidebarCases, id: \.self) { section in
+                    SecondarySidebarNavButton(
+                        title: L.string(section.titleKey),
+                        systemImage: section.symbol,
+                        isSelected: activeSection == section
+                    ) {
+                        selection = section
                     }
-                    .buttonStyle(.plain).help(L.string(section.titleKey))
-                    .accessibilityAddTraits(selection == section ? [.isSelected] : [])
                 }
-            }.padding(12)
+            }
+            .padding(.horizontal, SecondarySidebarMetrics.horizontalPadding)
+            .padding(.vertical, SecondarySidebarMetrics.verticalPadding)
         }
+        .scrollIndicators(.hidden)
         .frame(width: LanguageManager.shared.usesCompactLabels ? 180 : 250)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(Color(nsColor: .windowBackgroundColor))
+        .accessibilityElement(children: .contain)
         .accessibilityLabel(L.string("usage.categories"))
     }
 }
@@ -74,6 +84,7 @@ public struct UsageView: View {
     @State private var section: UsageSection = .overview
     @State private var providers: [LLMProviderConfig] = []
     @State private var providersLoadID = UUID()
+    @State private var inspectedRequest: ProviderUsageRecord?
 
     public init(hub: Hub) {
         self.init(scope: hub.scope(for: hub.spaceStore.current))
@@ -103,19 +114,29 @@ public struct UsageView: View {
         .onReceive(NotificationCenter.default.publisher(for: UsageService.didChange)
             .debounce(for: .milliseconds(250), scheduler: RunLoop.main)) { _ in refreshID = UUID() }
         .onDisappear { loadID = UUID(); loadingMoreID = nil; providersLoadID = UUID() }
+        .onChange(of: spaceScope.isCurrent) { _, current in if !current { inspectedRequest = nil } }
+        .sheet(item: $inspectedRequest) { record in
+            UsageRequestInspector(record: record, scope: spaceScope)
+        }
     }
 
     private var content: some View {
         VStack(spacing: 0) {
             HStack(spacing: MeetSpacing.sm) {
                 Text(L.string(section.titleKey)).font(MeetTypography.pageTitle)
-                Text(L.string(space.nameKey)).font(MeetTypography.secondary).foregroundStyle(space.tint)
+                SpaceIdentityTag(space: space, compact: true)
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }
                 if let updatedAt {
                     Text(L.format("usage.updated", AppDate.timeString(from: updatedAt, includingSeconds: true)))
                         .font(MeetTypography.secondary).foregroundStyle(.secondary)
                 }
+                Button { exportCSV() } label: {
+                    Label(L.string("usage.export_csv"), systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(records.isEmpty || loading)
                 Button { refreshID = UUID() } label: { Image(systemName: "arrow.clockwise") }
                     .help(L.string("apps.refresh"))
                     .accessibilityLabel(L.string("apps.refresh"))
@@ -131,8 +152,16 @@ public struct UsageView: View {
                         VStack(alignment: .leading, spacing: MeetSpacing.xl) {
                             rangeControls
                             if section == .overview || section == .models {
-                                ProductCostView(service: spaceScope.makeProductPreferencesService(), models: usageStats.modelGroups, providers: providers,
-                                    usageService: spaceScope.makeUsageService(), interval: query.interval, revision: refreshID)
+                                ProductCostView(
+                                    service: spaceScope.makeProductPreferencesService(),
+                                    models: usageStats.modelGroups,
+                                    providers: providers,
+                                    usageService: spaceScope.makeUsageService(),
+                                    interval: query.interval,
+                                    revision: refreshID,
+                                    space: space,
+                                    compactMode: section == .models
+                                )
                             }
                             if let error {
                                 HStack(spacing: MeetSpacing.sm) {
@@ -143,10 +172,12 @@ public struct UsageView: View {
                             }
                             if loadedQuery == query {
                                 UsageDashboardContent(stats: usageStats, records: records, interval: query.interval,
+                                    space: space, enabledProviderCount: providers.filter(\.isEnabled).count,
                                     availableWidth: max(0, geometry.size.width - MeetSpacing.xl * 2),
                                     section: $section, requestFilter: $requestFilter, hasMore: hasMore,
                                     loadingMore: loadingMoreID != nil, refreshing: loading,
-                                    onLoadMore: { Task { await loadMore() } })
+                                    onLoadMore: { Task { await loadMore() } },
+                                    onInspectRequest: { inspectedRequest = $0 })
                             } else if error == nil {
                                 ProgressView(L.string("usage.loading"))
                                     .frame(maxWidth: .infinity, minHeight: 180)
@@ -245,6 +276,37 @@ public struct UsageView: View {
             self.error = L.string("error.database")
         }
     }
+
+    /// 导出当前已加载用量明细为 CSV（UTF-8 BOM，兼容 Excel/Numbers 直接打开）。
+    private func exportCSV() {
+        guard !records.isEmpty else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.nameFieldStringValue = "agroom-usage-\(space.rawValue).csv"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let iso = ISO8601DateFormatter()
+        var lines = ["started_at,provider,model,source,status,input_tokens,output_tokens,cache_read_tokens,total_tokens"]
+        for r in records {
+            let fields: [String] = [
+                iso.string(from: r.startedAt),
+                r.providerName ?? "",
+                r.usage.reportedModel ?? r.requestedModel,
+                r.source,
+                r.status,
+                r.usage.input.map(String.init) ?? "",
+                r.usage.output.map(String.init) ?? "",
+                r.usage.cacheRead.map(String.init) ?? "",
+                r.usage.reportedTotal.map(String.init) ?? ""
+            ]
+            lines.append(fields.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }.joined(separator: ","))
+        }
+        let csv = "\u{FEFF}" + lines.joined(separator: "\n") + "\n"
+        do {
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            self.error = L.actionableError(error, fallbackKey: "error.database")
+        }
+    }
 }
 
 /// The dashboard only renders a supplied snapshot; loading and space services stay in UsageView.
@@ -252,6 +314,8 @@ struct UsageDashboardContent: View {
     let stats: UsageStats
     let records: [ProviderUsageRecord]
     let interval: DateInterval?
+    var space: AppSpace = .personal
+    var enabledProviderCount: Int = 0
     let availableWidth: CGFloat
     @Binding var section: UsageSection
     @Binding var requestFilter: UsageRequestFilter
@@ -259,17 +323,32 @@ struct UsageDashboardContent: View {
     let loadingMore: Bool
     let refreshing: Bool
     let onLoadMore: () -> Void
+    var onInspectRequest: (ProviderUsageRecord) -> Void = { _ in }
     @State private var expandedModels: Set<UsageModelGroup.ID> = []
     @State private var expandedRecords: Set<String> = []
     @State private var showingAccounting = false
+    @State private var showingBudgetEditor = false
+    @State private var budgetInputText = ""
+    @State private var budgetRevision = 0
+
+    private var budgetKey: String { "agroom.usage.tokenBudget.\(space.rawValue)" }
+    private var tokenBudget: Int {
+        let _ = budgetRevision
+        return max(0, UserDefaults.standard.integer(forKey: budgetKey))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: MeetSpacing.xl) {
             switch section {
             case .overview:
                 overview
+                tokenBudgetCard
+                efficiencyDiagnosisCard
+                sourceAttributionCard
                 UsageTrendChart(stats: stats, interval: interval)
                 UsageModelChart(stats: stats)
+                cacheSummary
+                UsageCacheChart(stats: stats)
             case .models:
                 UsageModelChart(stats: stats)
                 modelSection
@@ -278,12 +357,210 @@ struct UsageDashboardContent: View {
                 UsageCacheChart(stats: stats)
                 Text(L.string("usage.cache.explanation")).foregroundStyle(.secondary)
             case .requests:
+                sessionDetailSubPicker
                 requestSection
             case .sessions:
+                sessionDetailSubPicker
                 sessions
             }
         }
         .id(section)
+    }
+
+    /// 会话与请求明细内部分段切换：收拢侧栏条目同时保留完整下钻能力。
+    private var sessionDetailSubPicker: some View {
+        Picker("", selection: $section) {
+            Text(L.string("usage.section.sessions")).tag(UsageSection.sessions)
+            Text(L.string("usage.section.requests")).tag(UsageSection.requests)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(maxWidth: 280)
+    }
+
+    /// 按任务来源归因卡（对话 / 定时 / 后台记忆提炼 / 标题与摘要等），基于已加载明细实时聚合。
+    @ViewBuilder
+    private var sourceAttributionCard: some View {
+        let grouped: [(source: String, tokens: Int, count: Int)] = {
+            var totals: [String: (tokens: Int, count: Int)] = [:]
+            for record in records {
+                let key = record.source.isEmpty ? "other" : record.source
+                let tokenCount = record.usage.reportedTotal ?? ((record.usage.input ?? 0) + (record.usage.output ?? 0))
+                let prev = totals[key] ?? (0, 0)
+                totals[key] = (prev.tokens + max(0, tokenCount), prev.count + 1)
+            }
+            return totals.map { ($0.key, $0.value.tokens, $0.value.count) }
+                .sorted { $0.tokens > $1.tokens }
+        }()
+        let totalAttributed = max(1, grouped.reduce(0) { $0 + $1.tokens })
+        if !grouped.isEmpty {
+            VStack(alignment: .leading, spacing: MeetSpacing.sm) {
+                HStack(spacing: MeetSpacing.sm) {
+                    Label(L.string("usage.attribution.title"), systemImage: "chart.pie")
+                        .font(MeetTypography.listTitle)
+                    Spacer()
+                    Text(L.string("usage.attribution.subtitle"))
+                        .font(MeetTypography.secondary)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(grouped.prefix(6), id: \.source) { item in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(sourceName(item.source))
+                                .font(MeetTypography.control)
+                            Spacer()
+                            Text("\(item.tokens.formatted()) · \(L.format("usage.attribution.calls", item.count))")
+                                .font(MeetTypography.secondary.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        ProgressView(value: Double(item.tokens), total: Double(totalAttributed))
+                            .tint(item.source == "memory-extraction" ? .orange : space.tint)
+                    }
+                }
+            }
+            .padding(MeetSpacing.lg)
+            .meetCard()
+        }
+    }
+
+    /// 按空间独立的 Token 预算预警卡（纯本地 UserDefaults 存储，零网络消耗）。
+    private var tokenBudgetCard: some View {
+        let budget = tokenBudget
+        let ratio = budget > 0 ? Double(stats.totalTokens) / Double(budget) : 0
+        let barTint: Color = ratio >= 1.0 ? .red : (ratio >= 0.8 ? .orange : space.tint)
+        return VStack(alignment: .leading, spacing: MeetSpacing.sm) {
+            HStack(spacing: MeetSpacing.sm) {
+                Label(L.string("usage.budget.title"), systemImage: "gauge.with.needle")
+                    .font(MeetTypography.listTitle)
+                Spacer()
+                Button(L.string(budget > 0 ? "usage.budget.edit" : "usage.budget.set")) {
+                    budgetInputText = budget > 0 ? "\(budget)" : "1000000"
+                    showingBudgetEditor = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .popover(isPresented: $showingBudgetEditor) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(L.string("usage.budget.popover.title"))
+                            .font(MeetTypography.listTitle)
+                        TextField(L.string("usage.budget.popover.placeholder"), text: $budgetInputText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 200)
+                        HStack {
+                            if budget > 0 {
+                                Button(L.string("usage.budget.clear"), role: .destructive) {
+                                    UserDefaults.standard.removeObject(forKey: budgetKey)
+                                    budgetRevision += 1
+                                    showingBudgetEditor = false
+                                }
+                            }
+                            Spacer()
+                            Button(L.string("common.save")) {
+                                let digits = budgetInputText.filter(\.isNumber)
+                                if let parsed = Int(digits), parsed > 0 {
+                                    UserDefaults.standard.set(parsed, forKey: budgetKey)
+                                } else {
+                                    UserDefaults.standard.removeObject(forKey: budgetKey)
+                                }
+                                budgetRevision += 1
+                                showingBudgetEditor = false
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+            if budget > 0 {
+                ProgressView(value: min(Double(stats.totalTokens), Double(budget)), total: Double(budget))
+                    .tint(barTint)
+                HStack {
+                    Text(L.format("usage.budget.progress", stats.totalTokens.formatted(), budget.formatted(), Int((ratio * 100).rounded())))
+                        .font(MeetTypography.secondary)
+                        .foregroundStyle(ratio >= 0.8 ? barTint : .secondary)
+                    Spacer()
+                    if ratio >= 1.0 {
+                        Text(L.string("usage.budget.exceeded"))
+                            .font(MeetTypography.secondary.weight(.semibold))
+                            .foregroundStyle(.red)
+                    } else if ratio >= 0.8 {
+                        Text(L.string("usage.budget.warning"))
+                            .font(MeetTypography.secondary.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
+                }
+            } else {
+                Text(L.string("usage.budget.unset"))
+                    .font(MeetTypography.secondary)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(MeetSpacing.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .meetCard()
+    }
+
+    /// 纯本地账本省费与效率诊断：不发起网络请求、不消耗 Token。
+    @ViewBuilder
+    private var efficiencyDiagnosisCard: some View {
+        let needsAuxiliary = ProviderConfigService.auxiliaryProviderID == nil && enabledProviderCount >= 2 && stats.totalRequests >= 5
+        let highFailure = stats.failedRequests >= 3 && Double(stats.failedRequests) / Double(max(1, stats.totalRequests)) >= 0.15
+        let heavySession = stats.bySession
+            .filter { $0.id != "auxiliary" && !$0.isDeleted && ($0.inputTokens + $0.outputTokens) >= 100_000 }
+            .max { ($0.inputTokens + $0.outputTokens) < ($1.inputTokens + $1.outputTokens) }
+        let hasHeavySession = heavySession.map { Double($0.inputTokens + $0.outputTokens) / Double(max(1, stats.totalTokens)) >= 0.45 } ?? false
+
+        if needsAuxiliary || highFailure || hasHeavySession {
+            VStack(alignment: .leading, spacing: MeetSpacing.md) {
+                Label(L.string("usage.diagnosis.title"), systemImage: "lightbulb")
+                    .font(MeetTypography.sectionTitle)
+                VStack(alignment: .leading, spacing: MeetSpacing.sm) {
+                    if needsAuxiliary {
+                        HStack(alignment: .center, spacing: MeetSpacing.md) {
+                            Text(L.string("usage.diagnosis.auxiliary"))
+                                .font(MeetTypography.control)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 8)
+                            Button(L.string("usage.diagnosis.configure_auxiliary")) {
+                                ProductRoute.post(.init(space: space, page: HubNavItem.settings.rawValue, settingsTab: .providers))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    if highFailure {
+                        HStack(alignment: .center, spacing: MeetSpacing.md) {
+                            Text(L.format("usage.diagnosis.failures", stats.failedRequests, stats.totalRequests))
+                                .font(MeetTypography.control)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 8)
+                            Button(L.string("usage.failures.view")) {
+                                showRequests(.failedOrCancelled)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    if hasHeavySession, let heavy = heavySession {
+                        let title = heavy.title.isEmpty ? L.string("settings.usage.unnamed") : heavy.title
+                        HStack(alignment: .center, spacing: MeetSpacing.md) {
+                            Text(L.format("usage.diagnosis.heavy_session", title, (heavy.inputTokens + heavy.outputTokens).formatted()))
+                                .font(MeetTypography.control)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 8)
+                            Button(L.string("usage.section.sessions")) {
+                                section = .sessions
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+            .padding(MeetSpacing.lg)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .meetCard()
+        }
     }
 
     private var overview: some View {
@@ -424,7 +701,7 @@ struct UsageDashboardContent: View {
                                 Button { toggle(group.id, in: &expandedModels) } label: {
                                     HStack(spacing: MeetSpacing.sm) {
                                         Image(systemName: expandedModels.contains(group.id) ? "chevron.down" : "chevron.right")
-                                            .font(MeetTypography.secondary).foregroundStyle(.secondary).frame(width: 12)
+                                            .meetIcon(.inline).foregroundStyle(.secondary).frame(width: 12)
                                         VStack(alignment: .leading, spacing: MeetSpacing.xs) {
                                             Text(modelName(group.model)).font(MeetTypography.listTitle).lineLimit(1).help(modelName(group.model))
                                             Text(group.providerName ?? L.string("usage.provider.unknown"))
@@ -505,7 +782,7 @@ struct UsageDashboardContent: View {
                                 Button { toggle(record.id, in: &expandedRecords) } label: {
                                     HStack(spacing: MeetSpacing.sm) {
                                         Image(systemName: expandedRecords.contains(record.id) ? "chevron.down" : "chevron.right")
-                                            .font(MeetTypography.secondary).foregroundStyle(.secondary).frame(width: 12)
+                                            .meetIcon(.inline).foregroundStyle(.secondary).frame(width: 12)
                                         VStack(alignment: .leading, spacing: MeetSpacing.xs) {
                                             Text(AppDate.dateString(from: record.startedAt))
                                             Text(AppDate.timeString(from: record.startedAt, includingSeconds: true))
@@ -573,6 +850,11 @@ struct UsageDashboardContent: View {
 
     private func requestDetails(_ record: ProviderUsageRecord) -> some View {
         VStack(alignment: .leading, spacing: MeetSpacing.sm) {
+            Button { onInspectRequest(record) } label: {
+                Label(L.string("usage.request.inspect"), systemImage: "doc.text.magnifyingglass")
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("usage.request.inspect")
             LabeledContent(L.string("usage.model.requested"), value: modelName(record.requestedModel))
             LabeledContent(L.string("usage.model.reported"), value: record.usage.reportedModel ?? L.string("usage.unreported"))
             LabeledContent(L.string("settings.usage.input"), value: count(record.usage.input))
@@ -639,6 +921,13 @@ struct UsageDashboardContent: View {
                             .font(MeetTypography.listTitle).lineLimit(2)
                         Spacer()
                         Text((session.inputTokens + session.outputTokens).formatted()).monospacedDigit()
+                        if !session.isDeleted, session.id != "auxiliary", let sessionUUID = UUID(uuidString: session.id) {
+                            Button(L.string("usage.session.open")) {
+                                ProductRoute.open(space: space, page: "chat", sessionID: sessionUUID)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
                     }
                     Text(L.format("usage.total.breakdown", session.inputTokens.formatted(), session.outputTokens.formatted()))
                         .font(MeetTypography.secondary).foregroundStyle(.secondary)

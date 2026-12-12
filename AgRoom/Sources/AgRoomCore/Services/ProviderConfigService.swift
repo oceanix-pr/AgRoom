@@ -1,6 +1,13 @@
 import Foundation
 import GRDB
 
+/// The composer and its queued submissions share this value, never a live selection or API key.
+public struct ChatModelChoice: Identifiable, Equatable, Sendable {
+    public let provider: LLMProviderConfig
+    public var parameters: ModelParameterService.Snapshot
+    public var id: UUID { provider.id }
+}
+
 // MARK: - Provider Config Service
 
 /// LLM 提供者配置服务（全局库）：配置入全局 sqlite，API Key 仅存 Keychain
@@ -109,8 +116,39 @@ public final class ProviderConfigService: @unchecked Sendable {
         try ProviderRow.order(Column("sortOrder").asc, Column("createdAt").asc, Column("id").asc).fetchAll(db)
     }
 
-    /// 当前生效提供者：优先用户在对话栏选择的（agroom.chat.providerId），
-    /// 选中项被停用/删除时回退首个启用者
+    /// A single local read snapshot: never load credentials or refresh remote capabilities for the menu.
+    public func chatModelChoices() async throws -> [ChatModelChoice] {
+        try await databaseQueue.read { db in
+            try Self.orderedRows(in: db).compactMap { row in
+                guard let provider = row.toConfig(), provider.isEnabled else { return nil }
+                return ChatModelChoice(provider: provider, parameters: try ModelParameterService.snapshot(for: provider, in: db))
+            }
+        }
+    }
+
+    /// Only unbound consumers may fall back to the first enabled configuration.
+    public static var defaultProviderID: UUID? {
+        UserDefaults.standard.string(forKey: "agroom.chat.providerId").flatMap(UUID.init(uuidString:))
+    }
+
+    /// Optional lightweight provider for auxiliary background tasks (auto-title, memory extraction,
+    /// memory classification, settings assist). When nil or disabled, falls back to the active provider.
+    public static let auxiliaryProviderIDKey = "agroom.provider.auxiliaryId"
+
+    public static var auxiliaryProviderID: UUID? {
+        UserDefaults.standard.string(forKey: auxiliaryProviderIDKey).flatMap(UUID.init(uuidString:))
+    }
+
+    public static func setAuxiliaryProviderID(_ id: UUID?) {
+        if let id {
+            UserDefaults.standard.set(id.uuidString, forKey: auxiliaryProviderIDKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: auxiliaryProviderIDKey)
+        }
+        NotificationCenter.default.post(name: configurationDidChange, object: nil)
+    }
+
+    /// Global default for services without a conversation binding.
     public func activeProvider(usageRecorder: ProviderUsageRecorder? = nil, mode: ChatMode = .chat, space: AppSpace? = nil) async throws -> CloudProvider? {
         guard let config = try await activeConfiguration() else { return nil }
         let key = KeychainService.loadAPIKey(for: config.id) ?? ""
@@ -121,17 +159,46 @@ public final class ProviderConfigService: @unchecked Sendable {
         let all = try await getAll()
         let enabled = all.filter { $0.isEnabled }
         guard !enabled.isEmpty else { return nil }
-        let preferredID = UserDefaults.standard.string(forKey: "agroom.chat.providerId")
-            .flatMap(UUID.init(uuidString:))
+        let preferredID = Self.defaultProviderID
         let config = enabled.first(where: { $0.id == preferredID }) ?? enabled[0]
         return config
     }
 
+    /// Returns the explicitly configured enabled auxiliary provider if available; otherwise nil.
+    public func explicitAuxiliaryConfiguration() async throws -> LLMProviderConfig? {
+        guard let preferredID = Self.auxiliaryProviderID else { return nil }
+        let all = try await getAll()
+        return all.first(where: { $0.id == preferredID && $0.isEnabled })
+    }
+
+    /// Resolves the auxiliary provider configuration, falling back to `activeConfiguration()`.
+    public func auxiliaryConfiguration() async throws -> LLMProviderConfig? {
+        if let explicit = try await explicitAuxiliaryConfiguration() {
+            return explicit
+        }
+        return try await activeConfiguration()
+    }
+
+    public func auxiliaryProvider(usageRecorder: ProviderUsageRecorder? = nil, mode: ChatMode = .chat, space: AppSpace? = nil) async throws -> CloudProvider? {
+        guard let config = try await auxiliaryConfiguration() else { return nil }
+        let key = KeychainService.loadAPIKey(for: config.id) ?? ""
+        return CloudProvider(config: config, apiKey: key, usageRecorder: usageRecorder, parameterService: modelParameters, parameterMode: mode, space: space)
+    }
+
     /// A frozen run remains bound to its selected provider/model, even if the composer changes.
     public func provider(matching parameters: ResolvedModelParameters, usageRecorder: ProviderUsageRecorder?, mode: ChatMode, space: AppSpace? = nil) async throws -> CloudProvider? {
+        try await matchingProvider(id: parameters.providerID, model: parameters.config.modelName, endpoint: parameters.endpoint,
+                                   usageRecorder: usageRecorder, mode: mode, space: space)
+    }
+
+    func provider(matching submitted: LLMProviderConfig, usageRecorder: ProviderUsageRecorder?, mode: ChatMode, space: AppSpace) async throws -> CloudProvider? {
+        try await matchingProvider(id: submitted.id, model: submitted.model, endpoint: ModelParameterService.endpointIdentity(submitted),
+                                   usageRecorder: usageRecorder, mode: mode, space: space)
+    }
+
+    private func matchingProvider(id: UUID?, model: String, endpoint: String?, usageRecorder: ProviderUsageRecorder?, mode: ChatMode, space: AppSpace?) async throws -> CloudProvider? {
         guard let config = try await getAll().first(where: {
-            $0.id == parameters.providerID && $0.isEnabled && $0.model == parameters.config.modelName
-                && CloudProvider.normalizedEndpoint($0.endpoint) == parameters.endpoint
+            $0.id == id && $0.isEnabled && $0.model == model && ModelParameterService.endpointIdentity($0) == endpoint
         }) else { return nil }
         return CloudProvider(config: config, apiKey: KeychainService.loadAPIKey(for: config.id) ?? "",
             usageRecorder: usageRecorder, parameterService: modelParameters, parameterMode: mode, space: space)
@@ -142,6 +209,89 @@ public final class ProviderConfigService: @unchecked Sendable {
         guard let config = try await getAll().first(where: { $0.id == id && $0.isEnabled }) else { throw AgentModelError.providerUnavailable }
         try EndpointSafety.validate(config.endpoint)
         return CloudProvider(config: config, apiKey: KeychainService.loadAPIKey(for: id) ?? "", usageRecorder: usageRecorder, parameterService: modelParameters, space: space)
+    }
+
+    /// Resolves the provider for a scheduled run using strict precedence and fail-closed semantics:
+    /// 1. Explicit task provider (+ optional task model name)
+    /// 2. Selected agent's bound provider (+ optional agent model name)
+    /// 3. Global active provider (+ optional agent model name when agent inherits global provider)
+    public func scheduledProvider(
+        taskProviderID: UUID?,
+        taskModelName: String?,
+        agent: Agent?,
+        usageRecorder: ProviderUsageRecorder?,
+        mode: ChatMode = .chat,
+        space: AppSpace? = nil
+    ) async throws -> CloudProvider? {
+        if let pinnedID = taskProviderID {
+            return try await resolvedScheduledProvider(
+                id: pinnedID,
+                modelOverride: taskModelName,
+                usageRecorder: usageRecorder,
+                mode: mode,
+                space: space
+            )
+        }
+        if let agent {
+            if let agentProviderID = agent.providerID {
+                return try await resolvedScheduledProvider(
+                    id: agentProviderID,
+                    modelOverride: agent.modelName,
+                    usageRecorder: usageRecorder,
+                    mode: mode,
+                    space: space
+                )
+            }
+            let agentModel = agent.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !agentModel.isEmpty {
+                guard var active = try await activeConfiguration() else { return nil }
+                active.model = agentModel
+                guard !active.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw ScheduledExecutionError.providerUnavailable
+                }
+                do { try EndpointSafety.validate(active.endpoint) }
+                catch { throw ScheduledExecutionError.providerUnavailable }
+                return CloudProvider(
+                    config: active,
+                    apiKey: KeychainService.loadAPIKey(for: active.id) ?? "",
+                    usageRecorder: usageRecorder,
+                    parameterService: modelParameters,
+                    parameterMode: mode,
+                    space: space
+                )
+            }
+        }
+        return try await activeProvider(usageRecorder: usageRecorder, mode: mode, space: space)
+    }
+
+    private func resolvedScheduledProvider(
+        id: UUID,
+        modelOverride: String?,
+        usageRecorder: ProviderUsageRecorder?,
+        mode: ChatMode,
+        space: AppSpace?
+    ) async throws -> CloudProvider {
+        guard var config = try await getAll().first(where: { $0.id == id && $0.isEnabled }) else {
+            throw ScheduledExecutionError.providerUnavailable
+        }
+        let override = modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !override.isEmpty {
+            config.model = override
+        }
+        guard !config.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ScheduledExecutionError.providerUnavailable
+        }
+        do { try EndpointSafety.validate(config.endpoint) }
+        catch { throw ScheduledExecutionError.providerUnavailable }
+        return CloudProvider(
+            config: config,
+            apiKey: KeychainService.loadAPIKey(for: id) ?? "",
+            usageRecorder: usageRecorder,
+            parameterService: modelParameters,
+            parameterMode: mode,
+            space: space
+        )
     }
 
     /// Automatic graph work stays pinned to the provider/model explicitly enabled by the user.

@@ -44,9 +44,9 @@ struct NativeAppExtendedNode: View {
                 ControlGroup { content }.controlSize(.regular)
             }
         case .sheet:
-            Color.clear.frame(height: 0).sheet(isPresented: dialogBinding) { dialog }
+            Color.clear.frame(height: 0).sheet(isPresented: dialogBinding) { dialog(resizable: true) }
         case .popover:
-            Color.clear.frame(height: 0).popover(isPresented: dialogBinding) { dialog }
+            Color.clear.frame(height: 0).popover(isPresented: dialogBinding) { dialog(resizable: false) }
         case .alert:
             Color.clear.frame(height: 0).alert(label, isPresented: dialogBinding) {
                 ForEach(children) { child in
@@ -93,12 +93,14 @@ struct NativeAppExtendedNode: View {
             ForEach(children) { NativeAppNodeView(node: $0, model: model, row: row) }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
-    private var dialog: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    @ViewBuilder
+    private func dialog(resizable: Bool) -> some View {
+        let base = VStack(alignment: .leading, spacing: 12) {
             if let pending = model.pending {
                 NativeAppConfirmationView(command: pending, space: model.space,
                     decide: { model.decide(pending, approved: $0) },
-                    authorizeVersion: { model.decide(pending, approved: true, authorizeVersion: true) })
+                    authorizeVersion: { model.decide(pending, approved: true, authorizeVersion: true) },
+                    resizable: false)
             } else {
                 HStack {
                     Text(label).font(.headline)
@@ -125,8 +127,20 @@ struct NativeAppExtendedNode: View {
                     }.disabled(model.isBusy)
                 }
             }
-        }.padding(16).frame(width: dialogSize.width, height: dialogSize.height)
-            .environment(\.isEnabled, model.isReady && model.isActive)
+        }
+        .padding(16)
+        .environment(\.isEnabled, model.isReady && model.isActive)
+
+        if resizable {
+            base.resizableSheet(
+                minWidth: min(360, dialogSize.width),
+                idealWidth: dialogSize.width,
+                minHeight: min(260, dialogSize.height),
+                idealHeight: dialogSize.height
+            )
+        } else {
+            base.frame(width: dialogSize.width, height: dialogSize.height)
+        }
     }
     private var dialogSize: CGSize {
         guard let pending = model.pending else { return CGSize(width: 600, height: config.height ?? 400) }

@@ -12,19 +12,19 @@ extension ChatViewModel {
     /// 重试指定回答：归档当前尝试为版本，原消息重新生成（错误消息同样可重试）。
     /// 版本记录（variations）跨重试保留，气泡上以 ‹ 1/2 › 切换查看历史尝试
     func retryAnswer(messageId: UUID) {
-        withEditableHistory(messageID: messageId) { [self] idx, answerIdx in
-            retryLoadedAnswer(sessionIndex: idx, answerIndex: answerIdx)
+        withEditableHistory(messageID: messageId) { [self] idx, answerIdx, model in
+            retryLoadedAnswer(sessionIndex: idx, answerIndex: answerIdx, model: model)
         }
     }
 
-    private func retryLoadedAnswer(sessionIndex: Int, answerIndex: Int) {
+    private func retryLoadedAnswer(sessionIndex: Int, answerIndex: Int, model: ChatModelChoice?) {
         var idx = sessionIndex, answerIdx = answerIndex
         guard sessions[idx].messages[answerIdx].role == .assistant || sessions[idx].messages[answerIdx].role == .error,
               answerIdx > 0,
               sessions[idx].messages[answerIdx - 1].role == .user else { return }
 
         if answerIdx + 1 < sessions[idx].messages.count {
-            guard let branch = createBranch(from: idx, pivotMessageIndex: answerIdx) else { return }
+            guard let branch = createBranch(from: idx, pivotMessageIndex: answerIdx, providerID: model?.id) else { return }
             idx = branch.sessionIndex
             answerIdx = branch.messageIndex
         }
@@ -35,8 +35,8 @@ extension ChatViewModel {
         let userMessage = sessions[idx].messages[answerIdx - 1]
         var answer = sessions[idx].messages[answerIdx]
 
-        // 建立版本记录（首次重试）：归档当前显示的尝试
-        if answer.variations == nil, !answer.content.isEmpty {
+        // 首次重试归档完整尝试；无正文的思考/取消轮次也有独立模型身份。
+        if answer.variations == nil {
             answer.variations = [AnswerVariation(question: userMessage.content, message: answer)]
         }
 
@@ -67,8 +67,12 @@ extension ChatViewModel {
             replacement.variations = answer.variations
             answer = replacement
         }
+        // The new attempt must not briefly inherit the previous answer's model.
+        answer.modelSnapshot = model.map { TurnModelSnapshot(provider: $0.provider) }
         if answer.variations != nil {
-            answer.variations?.append(AnswerVariation(question: question, content: ""))
+            var attempt = AnswerVariation(question: question, content: "")
+            attempt.modelSnapshot = answer.modelSnapshot
+            answer.variations?.append(attempt)
             answer.activeVariationIndex = (answer.variations?.count ?? 1) - 1
         }
         sessions[idx].messages[answerIdx] = answer
@@ -81,7 +85,7 @@ extension ChatViewModel {
             history: history,
             assistantId: assistantId,
             attachmentSource: userMessage,
-            consumesMemoryChoice: true
+            consumesMemoryChoice: true, submittedModel: model
         )
     }
 
@@ -90,18 +94,18 @@ extension ChatViewModel {
     func resendEdited(messageId: UUID, newText: String) {
         let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        withEditableHistory(messageID: messageId) { [self] index, userIndex in
-            resendLoadedQuestion(sessionIndex: index, userIndex: userIndex, text: trimmed)
+        withEditableHistory(messageID: messageId) { [self] index, userIndex, model in
+            resendLoadedQuestion(sessionIndex: index, userIndex: userIndex, text: trimmed, model: model)
         }
     }
 
-    private func resendLoadedQuestion(sessionIndex: Int, userIndex: Int, text trimmed: String) {
+    private func resendLoadedQuestion(sessionIndex: Int, userIndex: Int, text trimmed: String, model: ChatModelChoice?) {
         var idx = sessionIndex, userIdx = userIndex
         guard sessions[idx].messages[userIdx].role == .user else { return }
         let hasOnlyOnePreservableAnswer = userIdx + 1 == sessions[idx].messages.count - 1
             && sessions[idx].messages[userIdx + 1].role != .user
         if userIdx + 1 < sessions[idx].messages.count, !hasOnlyOnePreservableAnswer {
-            guard let branch = createBranch(from: idx, pivotMessageIndex: userIdx, includeAnswer: true) else { return }
+            guard let branch = createBranch(from: idx, pivotMessageIndex: userIdx, includeAnswer: true, providerID: model?.id) else { return }
             idx = branch.sessionIndex
             userIdx = branch.messageIndex
         }
@@ -110,10 +114,11 @@ extension ChatViewModel {
             sessions[idx].messages[userIdx].memoryExcluded = true
         }
         let oldQuestion = sessions[idx].messages[userIdx].content
+        turnIndex.invalidate()
         sessions[idx].messages[userIdx].content = trimmed
         let userMessage = sessions[idx].messages[userIdx]
 
-        // 继承旧回答的版本记录（无记录且旧回答非空时先归档为版本 1）
+        // 继承旧回答的版本记录；无正文的旧尝试也要保留模型及思考信息。
         var assistant = ChatMessage(role: .assistant, content: "")
         var variations: [AnswerVariation]?
         if userIdx + 1 < sessions[idx].messages.count,
@@ -123,16 +128,19 @@ extension ChatViewModel {
             assistant = ChatMessage(id: oldAnswer.id, role: .assistant, content: "", timestamp: oldAnswer.timestamp)
             if let existing = oldAnswer.variations {
                 variations = existing
-            } else if !oldAnswer.content.isEmpty {
+            } else {
                 variations = [AnswerVariation(question: oldQuestion, message: oldAnswer)]
             }
         }
 
         sessions[idx].messages.removeSubrange((userIdx + 1)...)
+        assistant.modelSnapshot = model.map { TurnModelSnapshot(provider: $0.provider) }
         if variations != nil {
-            // 新尝试占位（问句 = 编辑后的新文本）
+            // 新尝试占位（问句 = 编辑后的新文本），模型与本次提交一起归档。
             assistant.variations = variations
-            assistant.variations?.append(AnswerVariation(question: trimmed, content: ""))
+            var attempt = AnswerVariation(question: trimmed, content: "")
+            attempt.modelSnapshot = assistant.modelSnapshot
+            assistant.variations?.append(attempt)
             assistant.activeVariationIndex = (assistant.variations?.count ?? 1) - 1
         }
         sessions[idx].messages.append(assistant)
@@ -143,7 +151,7 @@ extension ChatViewModel {
             history: history,
             assistantId: assistant.id,
             attachmentSource: userMessage,
-            consumesMemoryChoice: true
+            consumesMemoryChoice: true, submittedModel: model
         )
     }
 
@@ -162,6 +170,7 @@ extension ChatViewModel {
         sessions[loc.sessionIndex].messages[loc.messageIndex].activeVariationIndex = index
         sessions[loc.sessionIndex].messages[loc.messageIndex].content = variation.content
         sessions[loc.sessionIndex].messages[loc.messageIndex].providerTurn = variation.providerTurn
+        sessions[loc.sessionIndex].messages[loc.messageIndex].modelSnapshot = variation.modelSnapshot
         sessions[loc.sessionIndex].messages[loc.messageIndex].attachments = variation.attachments
         sessions[loc.sessionIndex].messages[loc.messageIndex].trace = variation.trace
         sessions[loc.sessionIndex].messages[loc.messageIndex].thoughts = variation.thoughts
@@ -182,8 +191,10 @@ extension ChatViewModel {
 
     // MARK: - Turn Runner
 
-    private func withEditableHistory(messageID: UUID, edit: @escaping @MainActor (Int, Int) -> Void) {
+    private func withEditableHistory(messageID: UUID, edit: @escaping @MainActor (Int, Int, ChatModelChoice?) -> Void) {
         guard let id = activeSessionId, let original = session(id: id), canEditAnswers(in: id) else { return }
+        let model = selectedChatModel(for: id)
+        guard acceptsSubmittedModel(model) else { return }
         let generation = folderDraftSessionGeneration, spaceGeneration = spaceScope.selectionGeneration
         func apply() {
             guard activeSessionId == id, generation == folderDraftSessionGeneration, spaceScope.isCurrent && spaceScope.space == space,
@@ -191,7 +202,7 @@ extension ChatViewModel {
                   sessions[idx].messageOffset == 0, canEditAnswers(in: id),
                   let position = sessions[idx].messages.firstIndex(where: { $0.id == messageID }) else { return }
             guard !isExecutionBlocked(id) else { errorMessage = L.string("chat.background.running"); return }
-            edit(idx, position)
+            edit(idx, position, model)
         }
         if original.messageOffset == 0 { apply(); return }
         loadingEditHistory.insert(id)
@@ -207,13 +218,14 @@ extension ChatViewModel {
         }
     }
 
-    private func createBranch(from sessionIndex: Int, pivotMessageIndex: Int, includeAnswer: Bool = false) -> (sessionIndex: Int, messageIndex: Int)? {
+    private func createBranch(from sessionIndex: Int, pivotMessageIndex: Int, includeAnswer: Bool = false, providerID: UUID?) -> (sessionIndex: Int, messageIndex: Int)? {
         let source = sessions[sessionIndex]
         let next = pivotMessageIndex + 1
         let end = includeAnswer && next < source.messages.count && source.messages[next].role != .user ? next : pivotMessageIndex
-        guard let branch = source.branch(through: end, titleSuffix: L.string("chat.session.branch_suffix")) else {
+        guard var branch = source.branch(through: end, titleSuffix: L.string("chat.session.branch_suffix")) else {
             errorMessage = L.string("chat.corruption.blocked"); return nil
         }
+        if let providerID { branch.providerID = providerID }
         pendingBranchSources[branch.id] = SessionRestoreVersion(id: source.id, token: source.restorationToken)
         if nextMemoryExclusions.remove(source.id) != nil { nextMemoryExclusions.insert(branch.id) }
         sessions.insert(branch, at: 0)

@@ -245,6 +245,7 @@ struct MailView: View {
                 HStack(spacing: 0) {
                     folderColumn
                         .frame(width: CGFloat(layout[0]))
+                        .background(Color(nsColor: .windowBackgroundColor))
 
                     SplitDivider(
                         columnWidth: $folderColumnWidth,
@@ -275,6 +276,7 @@ struct MailView: View {
                         .simultaneousGesture(TapGesture().onEnded { _ in viewModel.focusConversationMessage(nil) })
                     }
                     .frame(width: CGFloat(layout[1]))
+                    .background(Color(nsColor: .windowBackgroundColor))
 
                     SplitDivider(
                         columnWidth: $listColumnWidth,
@@ -408,7 +410,44 @@ struct MailView: View {
                 message.uid >= MailService.localUIDFloor || viewModel.accounts.first { $0.id == message.accountId }?.isLocalArchive == true
             } ?? false,
             searchQuery: viewModel.listFilter.query,
-            onEnqueue: { attachment in Task { _ = await viewModel.downloadAttachment(attachment, source: content.message) } }
+            onEnqueue: { attachment in Task { _ = await viewModel.downloadAttachment(attachment, source: content.message) } },
+            onAskInChat: { message, body in
+                let space = viewModel.sourceSpace
+                let subject = message.subject.isEmpty ? L.string("mail.noSubject") : message.subject
+                let ref = MailSourceReference(message: message, space: space).url.absoluteString
+                let rawBody = body?.textBody?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let truncated = rawBody.count > 3000
+                let snippet = rawBody.isEmpty ? message.snippet : String(rawBody.prefix(3000))
+                let content = "\(subject) · \(message.displayFrom)\n\(ref)\n\n\(snippet)"
+                let reference = ChatMessageReference(
+                    kind: "mail",
+                    title: subject,
+                    content: content,
+                    truncated: truncated,
+                    sourceID: message.id.uuidString
+                )
+                ProductRoute.open(space: space, page: "chat", references: [reference], appendToActiveSession: true)
+            },
+            onSaveToNote: { message, body in
+                let space = viewModel.sourceSpace
+                guard spaceScope.isCurrent, spaceScope.space == space,
+                      let store = spaceScope.makeNoteStore() else { return }
+                let subject = message.subject.isEmpty ? L.string("mail.noSubject") : message.subject
+                let text = (body?.textBody?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? message.snippet
+                let noteBody = "# \(subject)\n\n\(message.displayFrom)\n\n\(text)"
+                Task {
+                    do {
+                        _ = try await store.createQuickNote(text: noteBody, image: nil, imageName: "", imageTitle: "")
+                        guard !Task.isCancelled, spaceScope.selectedSpace == space else { return }
+                        ProductRoute.open(space: space, page: "notes")
+                    } catch {
+                        if spaceScope.selectedSpace == space {
+                            referenceError = L.actionableError(error, fallbackKey: "error.database")
+                        }
+                    }
+                }
+            }
         )
     }
 
@@ -554,7 +593,7 @@ struct MailView: View {
                     Text(accountTitle(viewModel.currentAccount))
                         .lineLimit(1)
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10))
+                        .meetIcon(.micro, weight: .regular)
                         .foregroundStyle(.secondary)
                 }
                 .font(.system(size: 15, weight: .semibold))
@@ -578,7 +617,7 @@ struct MailView: View {
     private func folderRow(_ folder: MailFolder) -> some View {
         HStack(spacing: 7) {
             Image(systemName: folderIcon(folder.role))
-                .font(.system(size: 14))
+                .meetIcon(.control)
                 .foregroundStyle(folder.isContainer ? .tertiary : .secondary)
                 .frame(width: 20)
             Text(folder.displayName)
@@ -587,7 +626,7 @@ struct MailView: View {
                 .foregroundStyle(folder.isContainer ? .secondary : .primary)
             Spacer(minLength: 4)
             if viewModel.folderVisibility.hidden.contains(folder.id) {
-                Image(systemName: "eye.slash").font(.caption).foregroundStyle(.secondary).help(L.string("mail.folder.hidden"))
+                Image(systemName: "eye.slash").meetIcon(.inline).foregroundStyle(.secondary).help(L.string("mail.folder.hidden"))
             }
             if folder.unreadCount > 0 {
                 Text("\(folder.unreadCount)")
@@ -614,17 +653,15 @@ struct MailView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
-            Button { openImport() } label: { Label(L.string("mail.import.title"), systemImage: "square.and.arrow.down") }
-            Menu {
-                Button(L.string("mail.export.selected")) {
-                    transferRequest = .init(content: .messages(viewModel.selectedMessageIDs.sorted { $0.uuidString < $1.uuidString }))
-                }.disabled(viewModel.selectedMessageIDs.isEmpty)
-                Button(L.string("mail.export.allResults")) {
-                    let scope = viewModel.searchScope
-                    Task { if let ids = await viewModel.exportSearchIDs() { transferRequest = .init(content: .messages(ids), scope: .query(scope)) } }
-                }.disabled(viewModel.messages.isEmpty)
-            } label: { Label(L.string("mail.export.title"), systemImage: "square.and.arrow.up") }
-                .disabled(viewModel.isPerformingBatch)
+            Button {
+                guard let draft = viewModel.newDraft() else { return }
+                openCompose(draft)
+            } label: {
+                Label(L.string("mail.action.compose"), systemImage: "square.and.pencil")
+            }
+            .disabled(viewModel.composeAccount == nil)
+            .help(L.string("mail.action.compose"))
+
             Menu {
                 if viewModel.editableDrafts.isEmpty { Text(L.string("product.mail.drafts.empty")) }
                 ForEach(viewModel.editableDrafts) { draft in
@@ -643,14 +680,23 @@ struct MailView: View {
                 }
             } label: { Label(L.string("product.mail.drafts"), systemImage: "doc.text") }
 
-            Button {
-                guard let draft = viewModel.newDraft() else { return }
-                openCompose(draft)
+            // 低频导入/导出操作收敛至「更多」菜单，避免主工具栏过载折叠（顶栏菜单保留 ⇧⌘I / ⇧⌘E 快捷键）。
+            Menu {
+                Button { openImport() } label: {
+                    Label(L.string("mail.import.title"), systemImage: "square.and.arrow.down")
+                }
+                Divider()
+                Button(L.string("mail.export.selected")) {
+                    transferRequest = .init(content: .messages(viewModel.selectedMessageIDs.sorted { $0.uuidString < $1.uuidString }))
+                }.disabled(viewModel.selectedMessageIDs.isEmpty || viewModel.isPerformingBatch)
+                Button(L.string("mail.export.allResults")) {
+                    let scope = viewModel.searchScope
+                    Task { if let ids = await viewModel.exportSearchIDs() { transferRequest = .init(content: .messages(ids), scope: .query(scope)) } }
+                }.disabled(viewModel.messages.isEmpty || viewModel.isPerformingBatch)
             } label: {
-                Label(L.string("mail.action.compose"), systemImage: "square.and.pencil")
+                Label(L.string("mail.toolbar.more"), systemImage: "ellipsis.circle")
             }
-            .disabled(viewModel.composeAccount == nil)
-            .help(L.string("mail.action.compose"))
+            .help(L.string("mail.toolbar.more"))
 
             if viewModel.isSyncing {
                 // 同步可能很久（首次同步大账号）：显示逐文件夹进度并可取消
@@ -801,20 +847,33 @@ struct MailView: View {
                     savedSearchMenu(compact: true).fixedSize()
                 }
                 Spacer(minLength: 0)
+                let unreadMessages = viewModel.messages.filter { !$0.isRead }
+                if !unreadMessages.isEmpty {
+                    Button { triageUnreadInChat(unreadMessages) } label: {
+                        Image(systemName: "sparkles")
+                            .meetIcon(.control)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(IconActionButtonStyle(.standard))
+                    .help(L.format("mail.triage.help", min(unreadMessages.count, 15)))
+                    .accessibilityLabel(L.string("mail.triage.title"))
+                    .disabled(viewModel.isPerformingBatch)
+                }
                 Button { showAttachmentQueue.toggle() } label: {
                     HStack(spacing: 3) {
                         Image(systemName: viewModel.attachmentQueue.hasFailures ? "exclamationmark.arrow.triangle.2.circlepath" : "arrow.down.circle")
+                            .meetIcon(.control)
                         if viewModel.attachmentQueue.activeCount > 0 { Text(String(viewModel.attachmentQueue.activeCount)) }
                     }.foregroundStyle(viewModel.attachmentQueue.hasFailures ? Color.orange : Color.secondary)
-                        .frame(minWidth: 24, minHeight: 28)
+                        .frame(minWidth: MeetLayout.rowActionSize, minHeight: MeetLayout.rowActionSize)
                 }.help(L.string("mail.downloads.title")).accessibilityLabel(L.string("mail.downloads.title"))
                     .buttonStyle(.borderless).fixedSize()
                     .popover(isPresented: $showAttachmentQueue) { MailAttachmentQueueView(model: viewModel.attachmentQueue) }
                 Button { showAutoSync.toggle() } label: {
                     Image(systemName: viewModel.autoSync.isSyncing ? "arrow.triangle.2.circlepath" : "clock.arrow.circlepath")
-                        .frame(width: 24, height: 28)
+                        .meetIcon(.control)
                 }
-                    .buttonStyle(.borderless).foregroundStyle(.secondary)
+                    .buttonStyle(IconActionButtonStyle(.standard))
                     .help(L.string("mail.autoSync.title")).accessibilityLabel(L.string("mail.autoSync.title"))
                     .popover(isPresented: $showAutoSync) { MailAutoSyncSettingsView(model: viewModel.autoSync) }
                 Menu {
@@ -829,7 +888,7 @@ struct MailView: View {
                     }
                     Divider()
                     Button(L.string("mail.presets.manage")) { presetManager = .init(spaceScope: spaceScope, space: viewModel.sourceSpace) }
-                } label: { Image(systemName: "list.bullet.rectangle").frame(width: 24, height: 28) }
+                } label: { Image(systemName: "list.bullet.rectangle").meetIcon(.control).frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize) }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .foregroundStyle(.secondary).accessibilityLabel(L.string("mail.list.presentation"))
                     .help(L.string("mail.list.presentation")).disabled(viewModel.isPerformingBatch)
@@ -905,6 +964,23 @@ struct MailView: View {
         unreadOnly = false; starredOnly = false; attachmentsOnly = false
         sender = ""; recipient = ""; attachmentName = ""; minimumKB = 0; maximumKB = 0
         includeBody = true; afterEnabled = false; beforeEnabled = false
+    }
+
+    /// 未读邮件 AI 分诊：打包当前列表内最近最多 15 封未读邮件摘要与引用链接送入对话。
+    private func triageUnreadInChat(_ unread: [MailMessage]) {
+        let space = viewModel.sourceSpace
+        let batch = Array(unread.prefix(15))
+        guard !batch.isEmpty else { return }
+        let itemsText = batch.enumerated().map { index, message -> String in
+            let subject = message.subject.isEmpty ? L.string("mail.noSubject") : message.subject
+            let dateStr = message.date.map { AppDate.string(from: $0) } ?? ""
+            let ref = MailSourceReference(message: message, space: space).url.absoluteString
+            let snippet = String(message.snippet.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
+            return "\(index + 1). **\(subject)** · \(message.displayFrom) (\(dateStr))\n   \(ref)\n   \(snippet)"
+        }.joined(separator: "\n\n")
+        let header = L.format("mail.triage.prompt", batch.count)
+        let draft = "\(header)\n\n\(itemsText)"
+        ProductRoute.open(space: space, page: "chat", draft: draft)
     }
 
     @ViewBuilder

@@ -65,7 +65,8 @@ public struct ScheduledTask: Codable, Sendable, Identifiable, Equatable {
             return .emptyPrompt
         }
         guard isProfileSupported else { return .unsupportedProfile }
-        guard effectiveOptions.isValid, name.count <= 240, prompt.count <= 20_000 else { return .invalidOptions }
+        guard effectiveOptions.isValid, !(usesAttentionNotifications && effectiveOptions.notifyOnlyOnChange),
+              name.count <= 240, prompt.count <= 20_000 else { return .invalidOptions }
         return schedule.validate(now: now)
     }
 }
@@ -309,12 +310,29 @@ public struct ScheduledPromptContext: Sendable, Equatable {
     public let scheduledFor: Date
     public let timeZoneIdentifier: String
     public let comparisonInstructions: String?
+    public let attentionNotifications: Bool
+    public let agentID: UUID?
+    public let providerID: UUID?
+    public let modelName: String?
 
-    public init(taskName: String, scheduledFor: Date, timeZoneIdentifier: String, comparisonInstructions: String? = nil) {
+    public init(
+        taskName: String,
+        scheduledFor: Date,
+        timeZoneIdentifier: String,
+        comparisonInstructions: String? = nil,
+        attentionNotifications: Bool = false,
+        agentID: UUID? = nil,
+        providerID: UUID? = nil,
+        modelName: String? = nil
+    ) {
         self.taskName = taskName
         self.scheduledFor = scheduledFor
         self.timeZoneIdentifier = timeZoneIdentifier
         self.comparisonInstructions = comparisonInstructions
+        self.attentionNotifications = attentionNotifications
+        self.agentID = agentID
+        self.providerID = providerID
+        self.modelName = modelName
     }
 }
 
@@ -413,14 +431,18 @@ public struct ScheduledRun: Codable, Sendable, Identifiable, Equatable {
 // MARK: - Notification Policy
 
 public struct ScheduledNotificationPolicy: Codable, Sendable, Equatable {
+    /// Optional for compatibility with definitions saved before conditional notifications.
+    public var successCondition: ScheduledSuccessCondition?
     public var notifyOnSuccess: Bool
     public var notifyOnFailure: Bool
     public var notifyOnMissed: Bool
 
-    public init(notifyOnSuccess: Bool = true, notifyOnFailure: Bool = true, notifyOnMissed: Bool = false) {
+    public init(notifyOnSuccess: Bool = true, notifyOnFailure: Bool = true, notifyOnMissed: Bool = false,
+                successCondition: ScheduledSuccessCondition? = nil) {
         self.notifyOnSuccess = notifyOnSuccess
         self.notifyOnFailure = notifyOnFailure
         self.notifyOnMissed = notifyOnMissed
+        self.successCondition = successCondition
     }
 
     public static let `default` = ScheduledNotificationPolicy()
@@ -453,9 +475,12 @@ public enum ScheduledCapabilityProfile {
         version == readOnlyV1 ? allowedToolNames : nil
     }
 
-    public static let maxSteps = 12
-    public static let maxOutputTokens = 4_096
-    public static let wallClockSeconds: TimeInterval = 180
+    public static let maxSteps = 100
+    public static let defaultMaxSteps = 24
+    public static let maxOutputTokens = 65_536
+    public static let defaultMaxOutputTokens = 8_192
+    public static let wallClockSeconds: TimeInterval = 1_800
+    public static let defaultWallClockSeconds = 300
     public static let outputTextLimit = 64 * 1024
 }
 

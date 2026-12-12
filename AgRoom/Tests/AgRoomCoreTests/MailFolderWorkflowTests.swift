@@ -8,7 +8,7 @@ import Vision
 @testable import AgRoomUI
 
 @MainActor
-@Suite("Mail sidebar visibility and reviewed moves")
+@Suite("Mail sidebar visibility and reviewed moves", .appKitHost)
 struct MailFolderWorkflowTests {
     private struct Fixture {
         let queue: DatabaseQueue

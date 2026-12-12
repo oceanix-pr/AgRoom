@@ -22,7 +22,7 @@ struct TaskResultArtifactsView: View {
                 EditedFilesCard(groups: edits, roots: roots, store: store, undoScope: undoScope, canConfirmUndo: canConfirmUndo) { selection in
                     artifactDetails(edits, startingAt: selection, mixedResult: !others.isEmpty)
                         .padding(MeetSpacing.lg)
-                        .frame(minWidth: 600, idealWidth: 920, minHeight: 400, idealHeight: 600)
+                        .resizableSheet(minWidth: 640, idealWidth: 920, minHeight: 440, idealHeight: 620)
                 }
                 .id(edits.map { $0.newest.id })
             }
@@ -68,6 +68,8 @@ private struct EditedFilesCard<Review: View>: View {
     @ViewBuilder let review: (TaskArtifactGroup.ID) -> Review
     @State private var reviewing: TaskArtifactGroup?
     @State private var counts: [TaskArtifactGroup.ID: EditLineCounts] = [:]
+    @State private var inlineDiffs: [TaskArtifactGroup.ID: String] = [:]
+    @State private var expandedDiffs: Set<TaskArtifactGroup.ID> = []
     @State private var countsLoaded = false
     @State private var refresh = 0
     @State private var undoStatus = TaskArtifactUndoStatus.unavailable
@@ -88,22 +90,57 @@ private struct EditedFilesCard<Review: View>: View {
             }.padding(MeetSpacing.md)
             Divider()
             ForEach(groups) { group in
-                Button { reviewing = group } label: {
-                    HStack(spacing: MeetSpacing.sm) {
-                        pathText(paths[group.id] ?? group.id.path)
-                            .lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: MeetSpacing.xs)
-                        lineCounts(counts[group.id])
+                let isExpanded = expandedDiffs.contains(group.id)
+                let inlineDiff = inlineDiffs[group.id]
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: MeetSpacing.xs) {
+                        Button { reviewing = group } label: {
+                            HStack(spacing: MeetSpacing.sm) {
+                                pathText(paths[group.id] ?? group.id.path)
+                                    .lineLimit(1).truncationMode(.middle)
+                                Spacer(minLength: MeetSpacing.xs)
+                                lineCounts(counts[group.id])
+                            }
+                            .font(MeetTypography.control)
+                            .padding(.horizontal, MeetSpacing.sm).padding(.vertical, MeetSpacing.xs)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(HoverHighlightButtonStyle())
+                        .accessibilityLabel(paths[group.id] ?? group.id.path)
+                        .accessibilityValue(counts[group.id].map { L.format("product.edits.lines", $0.added, $0.removed) }
+                            ?? L.string(countsLoaded ? "product.edits.counts.unavailable" : "product.edits.counting"))
+                        .help(group.id.path)
+
+                        if inlineDiff != nil {
+                            Button {
+                                if isExpanded {
+                                    expandedDiffs.remove(group.id)
+                                } else {
+                                    expandedDiffs.insert(group.id)
+                                }
+                            } label: {
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .meetIcon(.micro, weight: .semibold)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, MeetSpacing.xs)
+                            .help(L.string("product.edits.inline_preview"))
+                            .accessibilityLabel(L.string("product.edits.inline_preview"))
+                        }
                     }
-                    .font(MeetTypography.control)
-                    .padding(.horizontal, MeetSpacing.sm).padding(.vertical, MeetSpacing.xs)
-                    .contentShape(Rectangle())
+                    if isExpanded, let inlineDiff {
+                        ScrollView {
+                            DiffTextView(diff: inlineDiff)
+                        }
+                        .frame(maxHeight: 160)
+                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                        .padding(.horizontal, MeetSpacing.sm)
+                        .padding(.bottom, MeetSpacing.sm)
+                    }
                 }
-                .buttonStyle(HoverHighlightButtonStyle())
-                .accessibilityLabel(paths[group.id] ?? group.id.path)
-                .accessibilityValue(counts[group.id].map { L.format("product.edits.lines", $0.added, $0.removed) }
-                    ?? L.string(countsLoaded ? "product.edits.counts.unavailable" : "product.edits.counting"))
-                .help(group.id.path)
             }
             if let errorMessage {
                 Text(errorMessage).font(MeetTypography.secondary).foregroundStyle(.red).textSelection(.enabled)
@@ -128,7 +165,7 @@ private struct EditedFilesCard<Review: View>: View {
 
     private var heading: some View {
         HStack(spacing: MeetSpacing.md) {
-            Image(systemName: "doc.badge.ellipsis").font(.title3).foregroundStyle(Color.accentColor)
+            Image(systemName: "doc.badge.ellipsis").meetIcon(.navigation).foregroundStyle(Color.accentColor)
                 .frame(width: 34, height: 34)
                 .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: MeetRadius.card))
                 .accessibilityHidden(true)
@@ -185,18 +222,51 @@ private struct EditedFilesCard<Review: View>: View {
         }
     }
 
+    private static func inlineDiffPreview(from comparison: TaskArtifactComparison, maxLines: Int = 24) -> String? {
+        guard comparison.state == .available, !comparison.hunks.isEmpty else { return nil }
+        var lines: [String] = []
+        var total = 0
+        for hunk in comparison.hunks {
+            let oldCount = hunk.lines.filter { $0.kind != .addition }.count
+            let newCount = hunk.lines.filter { $0.kind != .removal }.count
+            if lines.count < maxLines {
+                lines.append("@@ -\(hunk.oldStart),\(oldCount) +\(hunk.newStart),\(newCount) @@")
+            }
+            for row in hunk.lines {
+                total += 1
+                guard lines.count < maxLines else { continue }
+                let prefix: String
+                switch row.kind {
+                case .addition: prefix = "+"
+                case .removal: prefix = "-"
+                case .context: prefix = " "
+                }
+                lines.append(prefix + row.text)
+            }
+        }
+        if total > maxLines || comparison.truncated {
+            lines.append("…")
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
     private func loadCounts() async {
         var result: [TaskArtifactGroup.ID: EditLineCounts] = [:]
+        var previews: [TaskArtifactGroup.ID: String] = [:]
         if let store {
             for group in groups {
                 guard !Task.isCancelled else { return }
                 if let comparison = try? await store.comparison(of: group.newest) {
                     result[group.id] = EditLineCounts(comparison)
+                    if let preview = Self.inlineDiffPreview(from: comparison) {
+                        previews[group.id] = preview
+                    }
                 }
             }
         }
         guard !Task.isCancelled else { return }
         counts = result
+        inlineDiffs = previews
         countsLoaded = true
     }
 

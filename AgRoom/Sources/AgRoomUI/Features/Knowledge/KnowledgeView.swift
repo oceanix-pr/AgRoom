@@ -16,8 +16,9 @@ public struct KnowledgeView: View {
     private let chooseImportFiles: (@MainActor () async -> [URL]?)?
     @State private var model: KnowledgeBrowserModel
     @Environment(\.globalSearchText) private var searchText
-    @AppStorage("agroom.knowledge.paneWidth") private var paneWidth: Double = 270
-    @State private var paneDragStart: Double?
+    /// 栏宽记忆：拖动期间仅更新局部状态，松手才经 `SplitDivider` 落盘，避免逐帧写 `UserDefaults` 与窄窗约束环。
+    private static let paneWidthKey = "agroom.knowledge.paneWidth"
+    @State private var paneWidth = SplitColumnWidth.snapshot(key: "agroom.knowledge.paneWidth", defaultValue: 270, range: 210...440)
     @State private var kindFilter: KnowledgeKind?
     @State private var viewMode: ViewMode = .list
     @State private var showingNew = false
@@ -84,18 +85,26 @@ public struct KnowledgeView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 0) {
-            KnowledgeTreeSidebar(model: model, onAction: handleTreeAction, onDrop: handleDrop)
-                .frame(width: min(max(paneWidth, 210), 440))
-            paneDivider
-            VStack(spacing: 0) {
-                breadcrumb
-                Divider()
-                header
-                Divider()
-                content
+        GeometryReader { geo in
+            let widths = SplitWidths.resolve(available: Double(geo.size.width), dividers: 1, columns: [
+                .init(width: paneWidth, range: 210...440),
+                .init(width: 0, range: 360...(.infinity), flexible: true)
+            ])
+            HStack(spacing: 0) {
+                KnowledgeTreeSidebar(model: model, onAction: handleTreeAction, onDrop: handleDrop)
+                    .frame(width: CGFloat(widths[0]))
+                    .background(Color(nsColor: .windowBackgroundColor))
+                SplitDivider(columnWidth: $paneWidth, range: 210...440, persistKey: Self.paneWidthKey, direction: 1)
+                VStack(spacing: 0) {
+                    breadcrumb
+                    Divider()
+                    header
+                    Divider()
+                    content
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .textBackgroundColor))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .task(id: source?.id) {
             await model.reload()
@@ -186,16 +195,6 @@ public struct KnowledgeView: View {
         } message: { Text(model.errorMessage ?? "") }
     }
 
-    private var paneDivider: some View {
-        Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 4).contentShape(Rectangle())
-            .onHover { if $0 { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
-            .gesture(DragGesture(minimumDistance: 1)
-                .onChanged { value in
-                    if paneDragStart == nil { paneDragStart = paneWidth }
-                    paneWidth = min(max(210, (paneDragStart ?? paneWidth) + value.translation.width), 440)
-                }.onEnded { _ in paneDragStart = nil })
-    }
-
     private var breadcrumb: some View {
         ScrollView(.horizontal) {
             HStack(spacing: MeetSpacing.sm) {
@@ -226,7 +225,7 @@ public struct KnowledgeView: View {
     }
 
     private var separator: some View {
-        Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(.tertiary)
+        Image(systemName: "chevron.right").meetIcon(.micro, weight: .regular).foregroundStyle(.tertiary)
     }
 
     private func crumb(_ title: String, selection: KnowledgeSelection) -> some View {
@@ -241,6 +240,9 @@ public struct KnowledgeView: View {
                 Button { selectParent() } label: { Label(L.string("knowledge.back"), systemImage: "arrow.left") }
                 Spacer(minLength: MeetSpacing.sm)
                 if let item = model.selectedItem {
+                    Button { askInChat(item) } label: {
+                        Label(L.string("knowledge.ask_in_chat"), systemImage: "bubble.left.and.bubble.right")
+                    }
                     Button { editingItem = item } label: { Label(L.string("knowledge.edit"), systemImage: "pencil") }
                     Menu {
                         Button(L.string("knowledge.move")) { moveRequest = .init(node: .item(item.id)) }
@@ -364,7 +366,7 @@ public struct KnowledgeView: View {
                 if !model.selectedItemIDs.insert(item.id).inserted { model.selectedItemIDs.remove(item.id) }
             } label: {
                 Image(systemName: model.selectedItemIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
-                    .font(MeetTypography.navigation)
+                    .meetIcon(.navigation)
                     .foregroundStyle(model.selectedItemIDs.contains(item.id) ? Color.white : Color.secondary)
                     .frame(width: 20, height: 24)
             }
@@ -372,7 +374,7 @@ public struct KnowledgeView: View {
             .accessibilityLabel(L.format("knowledge.selection.toggle", item.title))
             .accessibilityAddTraits(model.selectedItemIDs.contains(item.id) ? .isSelected : [])
             Image(systemName: item.kind == .wiki ? "text.book.closed" : "doc.text")
-                .font(MeetTypography.navigation)
+                .meetIcon(.navigation)
                 .foregroundStyle(item.kind == .wiki ? MeetStatusColor.textual : MeetStatusColor.resource)
                 .frame(width: 20).padding(.top, 2)
             VStack(alignment: .leading, spacing: MeetSpacing.xs) {
@@ -510,6 +512,20 @@ public struct KnowledgeView: View {
         if let folder = model.selectedFolderID { model.selection = .folder(folder) }
         else if let base = model.selectedBaseID { model.selection = .base(base) }
         else { model.selection = .unfiled }
+    }
+
+    private func askInChat(_ item: KnowledgeItem) {
+        let trimmed = item.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let truncated = trimmed.count > 2_000
+        let excerpt = truncated ? String(trimmed.prefix(2_000)) : trimmed
+        let reference = ChatMessageReference(
+            kind: "knowledge",
+            title: item.title,
+            content: excerpt,
+            truncated: truncated,
+            sourceID: item.id.uuidString
+        )
+        ProductRoute.open(space: model.space, page: "chat", references: [reference], appendToActiveSession: true)
     }
 
     private func edit(_ id: UUID) {
@@ -820,7 +836,7 @@ struct KnowledgeAIGenerateSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 720, height: 620)
+        .resizableSheet(minWidth: 580, idealWidth: 740, minHeight: 480, idealHeight: 640)
         .onDisappear { generationTask?.cancel() }
         .alert(L.string("common.error"), isPresented: $showErrorAlert) {
             Button(L.string("common.ok"), role: .cancel) {}
@@ -1015,7 +1031,7 @@ struct KnowledgeFormSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 640, height: 640)
+        .resizableSheet(minWidth: 560, idealWidth: 720, minHeight: 600, idealHeight: 660)
         .interactiveDismissDisabled(isSaving)
         .onAppear {
             visible = true

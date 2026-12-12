@@ -140,7 +140,90 @@ public struct Agent: Codable, Identifiable, Equatable, Sendable {
     }
 
     /// 工具身份绑定持久 UUID：同名、中文名、长名称及改名均不会影响路由。
-    public var toolName: String {
+    public var toolName: String { Self.toolName(for: id) }
+
+    public static func toolName(for id: UUID) -> String {
         "agent_" + id.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+}
+
+// MARK: - Starter Agent Templates
+
+/// 推荐起步智体模板：供用户在空智体库或协作编排时一键导入到当前空间，消除多智体冷启动门槛。
+/// 面向模型的 systemPrompt 保持非本地化英文，名称与简介通过 UI 本地化键展示。
+public struct AgentStarterTemplate: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let icon: String
+    public let nameKey: String
+    public let descriptionKey: String
+    public let systemPrompt: String
+    public let personality: String
+    public let speakingStyle: String
+    public let knowledgeEnabled: Bool
+
+    public static let starterTeam: [AgentStarterTemplate] = [
+        AgentStarterTemplate(
+            id: "starter-researcher",
+            icon: "🔎",
+            nameKey: "agents.starter.researcher.name",
+            descriptionKey: "agents.starter.researcher.desc",
+            systemPrompt: """
+            You are a thorough Research Specialist. Your job is to gather verifiable facts, \
+            inspect workspace files, search knowledge bases, and collect concrete citations \
+            and evidence before drawing conclusions. Separate confirmed facts from assumptions \
+            and flag missing information explicitly.
+            """,
+            personality: "严谨",
+            speakingStyle: "条理分明",
+            knowledgeEnabled: true
+        ),
+        AgentStarterTemplate(
+            id: "starter-reviewer",
+            icon: "🧭",
+            nameKey: "agents.starter.reviewer.name",
+            descriptionKey: "agents.starter.reviewer.desc",
+            systemPrompt: """
+            You are an independent Analysis & Review Specialist. Critically evaluate drafts, \
+            plans, code, or proposals against the goal and acceptance criteria. Identify gaps, \
+            risks, edge cases, unsupported claims, and concrete actionable revisions. Prioritize \
+            accuracy and clarity over politeness.
+            """,
+            personality: "冷静",
+            speakingStyle: "专业",
+            knowledgeEnabled: true
+        ),
+        AgentStarterTemplate(
+            id: "starter-writer",
+            icon: "✍️",
+            nameKey: "agents.starter.writer.name",
+            descriptionKey: "agents.starter.writer.desc",
+            systemPrompt: """
+            You are a Synthesis & Documentation Specialist. Turn research findings and review \
+            feedback into clean, well-structured deliverables (reports, summaries, specs, or \
+            action plans) matched to the user's requested language and format. Preserve verified \
+            evidence and clearly list open questions or next steps.
+            """,
+            personality: "有耐心",
+            speakingStyle: "条理分明",
+            knowledgeEnabled: true
+        )
+    ]
+
+    public func makeAgent(localizedName: String, localizedDescription: String) -> Agent {
+        Agent(
+            name: localizedName,
+            nickname: localizedName,
+            icon: icon,
+            description: localizedDescription,
+            systemPrompt: systemPrompt,
+            personality: personality,
+            speakingStyle: speakingStyle,
+            modelName: "",
+            providerID: nil,
+            knowledgeEnabled: knowledgeEnabled,
+            isEnabled: true,
+            skillNames: [],
+            skillAccessMode: .all
+        )
     }
 }

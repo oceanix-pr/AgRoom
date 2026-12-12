@@ -28,6 +28,164 @@ struct ShellSandboxTests {
         return String(decoding: try JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]), as: UTF8.self)
     }
 
+    private struct Approver: AutoReviewReviewer {
+        func reviewCandidate(_ request: AutoReviewRequest, environment: AutoReviewEnvironment) async -> AutoReviewDecision? {
+            .approve(reason: "fixture")
+        }
+    }
+
+    private func scopedEngine(_ tool: ShellRunTool, root: URL, enabled: Bool = true,
+                              writeRoots: [URL]? = nil, userRequest: String = "Run the Python calculation and create the results folder.") throws -> DispatcherEngine {
+        let roots = writeRoots ?? [root]
+        let area = FileAreaPolicy(service: try #require(tool.fileAreaService), defaultWriteRoots: roots)
+        let policy = PermissionPolicy(mode: .workspaceWrite, fileAreaPolicy: area)
+        let scope = TaskExecutionScope.make(space: .work, sessionID: UUID(), runID: UUID(), parentRunID: nil,
+            workspaceID: UUID(), workspacePath: root.path, readRoots: [root], writeRoots: roots, artifactRoots: [],
+            mode: .workspaceWrite, autoReviewEnabled: enabled, policyVersion: AutoReviewService.ruleVersion, userRequest: userRequest)
+        return DispatcherEngine(tools: [tool], systemPrompt: "fixture", fileAreaPolicy: area, permissionPolicy: policy,
+            executionContext: ExecutionContext(space: .work, runID: scope.runID, permissionPolicy: policy, taskScope: scope),
+            autoReviewService: AutoReviewService(reviewer: Approver()))
+    }
+
+    @Test("Scoped mkdir creates only the declared directory with workspace authority and no model")
+    func managedMkdir() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = FileAreaService(baseDirectory: root, scopedRoots: [root])
+        let tool = ShellRunTool(defaultWorkingDirectory: root.path, fileAreaService: service)
+        let child = root.appendingPathComponent("child")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+        let json = try command("mkdir", ["-p", "child/results/new"])
+        #expect(tool.writeTargets(argumentsJSON: json) == [child.appendingPathComponent("results/new").path])
+        #expect(tool.approvalRoute(argumentsJSON: json) == .deterministic)
+        #expect(tool.roundAuthorizationKey(argumentsJSON: json) == nil)
+        let engine = try scopedEngine(tool, root: root, enabled: false, writeRoots: [child])
+        guard case .finished(_, _, let trace, _, _, _, _) = try await engine.executeCommand(
+            ToolCallRaw(id: "mkdir", name: "shell_run", argumentsJSON: json)) else {
+            Issue.record("Scoped creation should use the workspace grant"); return
+        }
+        #expect(trace.first?.succeeded == true)
+        #expect(FileManager.default.fileExists(atPath: child.appendingPathComponent("results/new").path))
+        for name in ["child", "missing/nested"] {
+            await #expect(throws: (any Error).self) { try await tool.execute(argumentsJSON: command("mkdir", [name])) }
+        }
+        let denied = try scopedEngine(tool, root: root, writeRoots: [child])
+        guard case .finished(_, _, let failure, _, _, _, _) = try await denied.executeCommand(
+            ToolCallRaw(id: "denied", name: "shell_run", argumentsJSON: command("mkdir", ["outside"]))) else {
+            Issue.record("Out-of-scope writes must be refused before approval"); return
+        }
+        #expect(failure.first?.succeeded == false)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("outside").path))
+    }
+
+    @Test("Only scoped, isolated Python is reviewable and script changes invalidate the decision")
+    func restrictedShellReview() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = FileAreaService(baseDirectory: root, scopedRoots: [root])
+        let tool = ShellRunTool(defaultWorkingDirectory: root.path, sandboxBackend: .compatibility, fileAreaService: service)
+        let file = root.appendingPathComponent("calc.py")
+        try Data("print(42)".utf8).write(to: file)
+        let script = try command("python3", ["calc.py"], ["read_only_workspace": true])
+        let inline = try command("python3", ["-c", "print(42)"])
+        let env = AutoReviewEnvironment(space: .work, workspacePath: root.path)
+        for json in [script, inline] {
+            let engine = try scopedEngine(tool, root: root)
+            guard case .needsConfirmation(_, _, _, let requirement) = try await engine.executeCommand(
+                ToolCallRaw(id: "py", name: "shell_run", argumentsJSON: json)) else {
+                Issue.record("Python must require review"); return
+            }
+            #expect(requirement.kind == .normal && requirement.availableApprovalDurations == [.once])
+            #expect(requirement.presentation?.resourceAccess.writable == [])
+            #expect(tool.permissionClass(argumentsJSON: json) == .confinedCodeExecution)
+            let request = try #require(engine.pendingAutoReviewRequest())
+            #expect(request.route == .modelReviewable && request.evidence["code"] == "print(42)")
+            #expect(AutoReviewService.ruleResult(request, environment: env) == .manual(reason: "unverified_executor"))
+            var evidence = request.evidence
+            evidence["executor_verified"] = "true"
+            let verified = AutoReviewRequest(callId: "py", toolName: "shell_run", argumentsJSON: json,
+                requirement: requirement, route: .modelReviewable, sideEffectClass: request.sideEffectClass,
+                taskScope: request.taskScope, evidence: evidence, readTargets: request.readTargets)
+            #expect(AutoReviewService.ruleResult(verified, environment: env) == .needsModelReview(reason: "shell_python"))
+            #expect(AutoReviewService.ruleResult(verified, environment: .init(space: .personal, workspacePath: root.path)) == .manual(reason: "unverified_executor"))
+            engine.setAutoReviewEnabled(false)
+            let disabled = try #require(engine.pendingAutoReviewRequest())
+            #expect(AutoReviewService.ruleResult(disabled, environment: env) == .manual(reason: "auto_review_disabled"))
+        }
+        #expect(throws: ToolExecutionFailure.self) {
+            try tool.validateArguments(argumentsJSON: command("ls", ["-la", root.deletingLastPathComponent().path]))
+        }
+        let destructive = try command("python3", ["-c", "import os; os.remove('old')"])
+        #expect(tool.hardConfirmationReason(argumentsJSON: destructive) == .highRiskCommand)
+        #expect(tool.approvalRoute(argumentsJSON: destructive) == .manualOnly)
+        #expect(tool.approvalPresentation(argumentsJSON: destructive)?.resourceAccess.writable == [])
+        let key = try #require(tool.executionAuthorizationKey(argumentsJSON: script))
+        try Data("print(99)".utf8).write(to: file)
+        #expect(key != tool.executionAuthorizationKey(argumentsJSON: script))
+        await #expect(throws: ToolExecutionFailure.self) { try await tool.execute(argumentsJSON: script, authorizationKey: key) }
+        let background = ShellRunTool(defaultWorkingDirectory: root.path, approvalPolicy: .scopedBackground, fileAreaService: service)
+        #expect(background.requiresHardConfirmation(argumentsJSON: inline))
+        for json in [try command("sh", ["-c", "pwd"]), try command("rm", ["data"]), try command("python3", ["calc.py"]),
+                     try command("python3", ["-c", "print(42)"], ["read_only_workspace": false]),
+                     try command("python3", ["-c", "print(42)"], ["artifact_paths": ["out.txt"]]),
+                     try command("mkdir", ["../outside"]), try command("mkdir", ["a", "b"]),
+                     try command("ls", [], ["stdout_file": "out", "output_mode": "append"]),
+                     try command("ls", [], ["stdout_file": "out", "output_mode": "overwrite"])] {
+            #expect(tool.requiresHardConfirmation(argumentsJSON: json))
+            #expect(tool.approvalRoute(argumentsJSON: json) == .manualOnly)
+        }
+        #expect(throws: ToolExecutionFailure.self) {
+            try tool.validateArguments(argumentsJSON: command("python3", ["../calc.py"], ["read_only_workspace": true]))
+        }
+    }
+
+    @Test("Signed Shell auto-review runs frozen Python without workspace writes and publishes only new files", .enabled(if: Self.signedApp))
+    func liveRestrictedReview() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = FileAreaService(baseDirectory: root, scopedRoots: [root])
+        let tool = ShellRunTool(defaultWorkingDirectory: root.path, sandboxBackend: .injected(try ScriptAppSandboxTests().runner()),
+            fileAreaService: service)
+        let code = """
+        try: open("forbidden", "w").close()
+        except PermissionError: print("write-blocked")
+        else: raise RuntimeError("unexpected write access")
+        """
+        try Data(code.utf8).write(to: root.appendingPathComponent("test.py"))
+        for json in [try command("python3", ["-c", code]), try command("python3", ["test.py"], ["read_only_workspace": true])] {
+            let engine = try scopedEngine(tool, root: root)
+            _ = try await engine.executeCommand(ToolCallRaw(id: "review", name: "shell_run", argumentsJSON: json))
+            let review = await engine.reviewPending(environment: .init(space: .work, workspacePath: root.path))
+            let evaluation = try #require(review)
+            #expect(evaluation.decision == .approve(reason: "fixture"))
+            let request = evaluation.request
+            for stale in [ResumeInput.autoApproved(callId: request.callId),
+                          .autoApproved(callId: request.callId, generation: request.authorizationGeneration, digest: "stale")] {
+                guard case .needsConfirmation = try await engine.resume(stale) else {
+                    Issue.record("Missing or stale evidence must not resume Shell"); return
+                }
+            }
+            guard case .finished(let text, _, let trace, _, _, _, _) = try await engine.resume(.autoApproved(
+                callId: request.callId, generation: request.authorizationGeneration, digest: request.callDigest)) else {
+                Issue.record("Review receipt must resume this command"); return
+            }
+            #expect(trace.first?.succeeded == true && text.contains("write-blocked"), "Runner result: \(text)")
+            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("forbidden").path))
+        }
+        let output = root.appendingPathComponent("output.txt")
+        for value in ["first", "second"] {
+            let engine = try scopedEngine(tool, root: root, enabled: false)
+            let json = try command("echo", [value], ["stdout_file": "output.txt"])
+            #expect(tool.approvalRoute(argumentsJSON: json) == .deterministic)
+            guard case .finished(_, _, let trace, _, _, _, _) = try await engine.executeCommand(
+                ToolCallRaw(id: value, name: "shell_run", argumentsJSON: json)) else {
+                Issue.record("New file publication should use the workspace grant"); return
+            }
+            #expect(trace.first?.succeeded == (value == "first"))
+            #expect(try String(contentsOf: output, encoding: .utf8) == "first\n")
+        }
+    }
+
     @Test("Numeric sed reads and recursive grep preserve output and use read-only workspace grants")
     func codingReadCommands() async throws {
         let root = try directory()
@@ -194,8 +352,12 @@ struct ShellSandboxTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let tool = ShellRunTool(defaultWorkingDirectory: root.path, workspaceRoot: root.path)
         let area = FileAreaPolicy(service: FileAreaService(baseDirectory: root, additionalRoots: [root]), defaultWriteRoots: [root])
-        for json in [try command("mkdir", ["changed"]), try command("sh", ["-c", "pwd"]),
-                     try command("ls", [], ["stdout_file": "output", "output_mode": "overwrite"])] {
+        let cases: [(String, ConfirmationRequirement.HardReason)] = [
+            (try command("mkdir", ["changed"]), .directoryWrite),
+            (try command("sh", ["-c", "pwd"]), .readOnlyUnverified),
+            (try command("ls", [], ["stdout_file": "output", "output_mode": "overwrite"]), .outputOverwrite),
+            (try command("ls", [], ["stderr_file": "output", "output_mode": "append"]), .outputAppend)]
+        for (json, reason) in cases {
             let engine = DispatcherEngine(tools: [tool], systemPrompt: "fixture", fileAreaPolicy: area,
                 permissionPolicy: PermissionPolicy(mode: .workspaceWrite, fileAreaPolicy: area))
             guard case .needsConfirmation(_, _, _, let requirement) = try await engine.executeCommand(
@@ -203,9 +365,24 @@ struct ShellSandboxTests {
                 Issue.record("Writable or unrecognized commands must still require approval"); continue
             }
             #expect(requirement.kind == .hard)
-            #expect(requirement.hardReason == (json.contains("overwrite") ? .irreversible : .directoryWrite))
+            #expect(requirement.hardReason == reason)
+            #expect(requirement.availableApprovalDurations == [.once])
+            #expect(requirement.roundKey == nil && requirement.persistentRuleCandidates == nil)
+            let restored = try JSONDecoder().decode(ConfirmationRequirement.self, from: JSONEncoder().encode(requirement))
+            #expect(restored == requirement)
         }
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("changed").path))
+    }
+
+    @Test("Legacy hard reasons in saved approval records still decode without granting approval")
+    func legacyHardReasons() throws {
+        let legacy: [(String, ConfirmationRequirement.HardReason)] = [
+            (#"{"kind":"hard","scope":"script","hardReason":"directoryWrite"}"#, .directoryWrite),
+            (#"{"kind":"hard","scope":"script","hardReason":"irreversible"}"#, .irreversible)]
+        for (json, expected) in legacy {
+            let record = try JSONDecoder().decode(ConfirmationRequirement.self, from: Data(json.utf8))
+            #expect(record.hardReason == expected && record.availableApprovalDurations == [.once])
+        }
     }
 
     @Test("Structured argv preserves literals, rejects ambiguous forms, and binds argument boundaries")
@@ -262,7 +439,8 @@ struct ShellSandboxTests {
             let pending = try #require(DispatcherEngine.confirmationRequirement(
                 ToolCallRaw(id: mode, name: "shell_run", argumentsJSON: changed), toolsByName: ["shell_run": tool], authorizedKeys: []))
             #expect(pending.kind == .hard)
-            #expect(pending.hardReason == .irreversible)
+            #expect(pending.hardReason == (mode == "overwrite" ? .outputOverwrite : .outputAppend))
+            #expect(pending.availableApprovalDurations == [.once])
         }
         let inputOnly = try command("wc", ["-c"], ["stdin_file": "data.bin"])
         #expect(tool.permissionClass(argumentsJSON: inputOnly) == .readOnly)

@@ -7,7 +7,7 @@ import Testing
 /// 原生宿主的滚动集成验证：构造长短消息混排、异步正文增高 / 收缩和可变视口的列表，
 /// 检查追加消息与布局变化后，滚动容器和最后一条可见消息都已到达底部。
 @MainActor
-@Suite("Chat scroll host integration")
+@Suite("Chat scroll host integration", .appKitHost)
 struct ChatScrollHostTests {
     @Test("上翻到图片后保留视口，图片高度变化仅补偿实际增量")
     func clippedReplyAfterScrollingToImage() async throws {

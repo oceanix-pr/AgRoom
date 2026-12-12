@@ -177,7 +177,7 @@ private final class UnfinishedSummaryProtocol: URLProtocol, @unchecked Sendable 
 }
 
 extension ArchitectureV2Tests {
-    @Test("Loopback observes keep-alive reuse within a space and distinct sockets across spaces")
+    @Test("Loopback observes keep-alive reuse within a space and distinct sockets across spaces", .responsiveExecutor)
     func physicalConnections() async throws {
         let portFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: portFile) }

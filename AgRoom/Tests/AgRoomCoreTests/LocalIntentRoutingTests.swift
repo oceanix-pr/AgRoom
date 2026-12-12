@@ -6,11 +6,38 @@ import Testing
 
 @Suite("Local intent routing")
 struct LocalIntentRoutingTests {
+    @MainActor @Test("Desktop requests disclose actions and recover a false capability refusal")
+    func desktopActionDisclosure() throws {
+        let context = ForegroundInteractions(owner: .init(space: .work, sessionID: UUID(), runID: UUID()), desktopEnabled: true)
+        defer { context.revoke() }
+        let definitions = ComputerPlan.Tool.allCases.map { ComputerTool(kind: $0, context: context).definition }
+        let catalog = ToolCatalog(definitions: definitions, directToolNames: [])
+        #expect(catalog.capabilitySummary.contains("computer_act"))
+        for request in ["打开 Windows App 连接 172.16.6.20", "启动远程桌面客户端", "操作这个桌面应用连接服务器", "Launch Windows App and connect"] {
+            let route = try #require(LocalIntentRoute.fallback(query: request))
+            let names = route.directToolNames(definitions: definitions, query: request)
+            #expect(Set(["computer_launch", "computer_observe", "computer_act", "computer_screenshot"]).isSubset(of: names))
+            for refusal in ["我没有点击或输入控件的工具。", "我目前没有桌面操控工具。", "I do not have desktop control tools."] {
+                catalog.reset()
+                let result = try #require(try catalog.recoveryMetadata(userRequest: request, response: refusal, attemptedNames: []))
+                #expect(result.contains(#""name":"computer_act""#))
+            }
+        }
+        for refusal in ["我无法确认点击是否成功。", "我没有发现桌面工具的错误。"] {
+            catalog.reset()
+            #expect(try catalog.recoveryMetadata(userRequest: "打开 Windows App", response: refusal, attemptedNames: []) == nil)
+        }
+        catalog.reset(); catalog.setRestricted(["computer_observe"])
+        let restricted = try catalog.recoveryMetadata(userRequest: "打开 Windows App", response: "我没有桌面操控工具。", attemptedNames: [])
+        #expect(restricted?.contains(#""name":"computer_act""#) != true)
+    }
+
     @Test("A standalone language question has a deterministic lightweight route without local inference",
           arguments: ["请把这句话翻译成英文：我们已收到您的申请。", "“piece of cake” 是什么意思？",
                       "请解释一下虚拟语气的语法", "什么是光合作用？", "Translate “read the previous file” into Chinese.",
                       "What does ‘break the ice’ mean?", "Explain photosynthesis.", "How do I say hello in Chinese?",
-                      "翻译：Read the previous screenshot."])
+                      "翻译：Read the previous screenshot.",
+                      "翻译：再分析一下 ComputerUse 功能还能怎么优化改进，撰写指导 GPT 的提示词"])
     func independentText(_ query: String) throws {
         let route = try #require(LocalIntentRoute.fallback(query: query))
         #expect(route.domains == [.conversation])
@@ -66,6 +93,45 @@ struct LocalIntentRoutingTests {
         }
         #expect(try await EngineAssembly.sessionDisclosureOrder([], sessions: sessions, sessionID: session.id,
             available: Set(prior), restored: ["ocr_recognize"], chatOnly: true) == prior.reversed())
+    }
+
+    @Test("Only the current execution directive can select Shell, not a domain label or quoted example")
+    func shellExecutionDirective() {
+        let definitions = ["shell_run", "repo_search", "files_edit", "python_execute"].map {
+            ToolDefinition(name: $0, description: $0, parametersSchemaJSON: "{}")
+        }
+        let route = LocalIntentRoute(domains: [.execution])
+        for (request, expected) in [("搜索代码并修改这个函数", false), ("Shell_run 权限为什么总弹窗？", false),
+            ("Explain how to run this command: pwd", false), ("不要执行这条命令，只解释脚本", false),
+            ("Translate: Run this command: pwd", false), ("运行单元测试", false),
+            ("请执行这条命令：pwd", true), ("運行這個腳本：check.sh", true), ("Please run this shell script.", true),
+            ("Execute ./check.sh", true)] {
+            let directive = ToolRoutingHints.routingDirective(request)
+            #expect(ToolRoutingHints.requestsShellExecution(directive) == expected, "\(request)")
+            #expect(route.directToolNames(definitions: definitions, query: directive).contains("shell_run") == expected, "\(request)")
+        }
+        #expect(!route.directToolNames(definitions: Array(definitions.dropFirst()), query: "Run this command: pwd").contains("shell_run"))
+        #expect(!ToolCatalog.codingCore.contains("shell_run"))
+        #expect(Set(["repo_search", "repo_changes", "files_read_range", "files_apply_changes", "python_execute"]).isSubset(of: ToolCatalog.codingCore))
+    }
+
+    @Test("Shell discovery does not leak into the next turn, but the same run can resume")
+    func shellDisclosureLifetime() async throws {
+        let db = try DatabaseQueue(); try DatabaseBootstrap.prepareSpace(db)
+        let sessions = SessionService(databaseQueue: db), session = ChatSession(title: "Shell disclosure")
+        try await sessions.save(session)
+        let prior = ["files_read", "shell_run"]
+        _ = try await sessions.mergeDisclosedTools(id: session.id, appending: prior)
+        func order(_ current: [String], restored: [String]? = nil, available: Set<String> = ["files_read", "shell_run"]) async throws -> [String] {
+            try await EngineAssembly.sessionDisclosureOrder(current, sessions: sessions, sessionID: session.id,
+                available: available, restored: restored, chatOnly: false)
+        }
+        #expect(try await order(["files_read"]) == ["files_read"])
+        #expect(try await order(["shell_run"]) == prior)
+        #expect(try await order([], restored: prior) == prior)
+        #expect(try await order([], restored: ["files_read"]) == ["files_read"])
+        #expect(try await order([], restored: prior, available: ["files_read"]) == ["files_read"])
+        #expect(try await sessions.mergeDisclosedTools(id: session.id, appending: []) == prior)
     }
 
     @Test("Discovery requires an explicit requested operation and a concrete capability refusal")

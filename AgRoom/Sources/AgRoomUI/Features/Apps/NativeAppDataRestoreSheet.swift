@@ -48,7 +48,7 @@ struct NativeAppDataRestoreSheet: View {
                 Button(L.string("apps.data.restore.confirm")) { restore() }
                     .buttonStyle(.borderedProminent).disabled(plan == nil || busy)
             }
-        }.padding(24).frame(width: 620, height: 430)
+        }.padding(24).resizableSheet(minWidth: 520, idealWidth: 620, minHeight: 360, idealHeight: 440)
         .interactiveDismissDisabled(busy)
         .task { await inspect() }
     }

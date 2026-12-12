@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Observation
 import GRDB
 import Testing
 @testable import AgRoomCore
@@ -183,7 +184,8 @@ struct MailImportMappingTests {
     }
 
     @MainActor
-    @Test("Editing mappings invalidates confirmation immediately; placeholders remain editable, and closing cancels review")
+    @Test("Editing mappings invalidates confirmation immediately; placeholders remain editable, and closing cancels review",
+          .timeLimit(.minutes(2)))
     func mappingModel() async throws {
         let (queue, mail) = try service()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("mail-map-\(UUID())")
@@ -193,7 +195,7 @@ struct MailImportMappingTests {
         try input.candidates[0].data.write(to: source)
         let model = MailImportModel(hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue)), space: .work)
         model.readFiles([source])
-        try await wait { !model.busy }
+        try await waitForImport(model)
         #expect(model.canStart && model.mappingReview?.isNewArchive == true)
         let key = MailImportMappingSource.key("")
         model.setMappingRule(key, rule: .existing(nil))
@@ -206,7 +208,7 @@ struct MailImportMappingTests {
         #expect(model.mappingReview?.rows.first?.path == ["Delivery", "2026"])
         model.start()
         model.setMappingRule(key, rule: .inbox)
-        try await wait { !model.busy }
+        try await waitForImport(model)
         let batch = try #require(model.batch), id = try #require(batch.results.first?.messageID)
         let folders = try await mail.folders(accountId: batch.accountID)
         #expect(try await mail.message(id: id)?.folderId == folders.first { $0.path == "import/Delivery/2026" }?.id)
@@ -215,9 +217,16 @@ struct MailImportMappingTests {
         #expect(try await mail.messageCount(in: .space) == 1)
     }
 
-    @MainActor private func wait(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
-        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        try #require(condition())
+    @MainActor private func waitForImport(_ model: MailImportModel) async throws {
+        // Observe on the model's actor so completion cannot race the subscription.
+        // The test-level timeout cancels the stream even if the import never finishes.
+        while model.busy {
+            try Task.checkCancellation()
+            let (changes, continuation) = AsyncStream<Void>.makeStream()
+            let busy = withObservationTracking { model.busy } onChange: { continuation.finish() }
+            guard busy else { return }
+            for await _ in changes {}
+        }
+        try Task.checkCancellation()
     }
 }

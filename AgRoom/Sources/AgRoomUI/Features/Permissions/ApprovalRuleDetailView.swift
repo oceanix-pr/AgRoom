@@ -72,7 +72,7 @@ struct ApprovalRuleDetailView: View {
             }
         }
         .padding(16)
-        .frame(minWidth: 520, minHeight: 380)
+        .resizableSheet(minWidth: 500, idealWidth: 580, minHeight: 380, idealHeight: 460)
         .confirmationDialog(
             L.string("permissions.rule.revokeConfirmTitle"),
             isPresented: $showingRevokeConfirm,

@@ -4,6 +4,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
+@Suite(.appKitHost)
 struct ProviderCompatibilityTests {
     private let tool = ToolDefinition(name: "probe", description: "Read fixture",
         parametersSchemaJSON: #"{"type":"object","properties":{"optional":{"type":"string"}},"additionalProperties":false}"#)
@@ -16,6 +17,19 @@ struct ProviderCompatibilityTests {
         config.httpAdditionalHeaders = ["X-AgRoom-Test-Fixture": id]
         return (CloudProvider(config: .init(name: "fixture", endpoint: endpoint, model: model), apiKey: "fixture-key",
                               session: URLSession(configuration: config)), id)
+    }
+
+    @Test("Stream silence is measured from the latest activity, strictly beyond the timeout")
+    func streamStallDeadline() {
+        let monitor = CloudProvider.StreamActivityMonitor()
+        let start = ContinuousClock.now
+        monitor.touch(at: start)
+        let deadline = start + .seconds(CloudProvider.streamStallThreshold)
+        #expect(!monitor.isStalled(at: deadline))
+        #expect(monitor.isStalled(at: deadline + .milliseconds(1)))
+        monitor.touch(at: deadline)
+        monitor.touch(at: start)
+        #expect(!monitor.isStalled(at: deadline + .seconds(1)))
     }
 
     @Test("The exact endpoint and model determine the available controls and the actual payload")
@@ -200,6 +214,31 @@ struct ProviderCompatibilityTests {
         let sent = try #require(messages.last?["content"] as? String)
         #expect(TurnReferenceContext.originalRequest(in: sent) == request)
         #expect(engine.takeSnapshot().pinnedUserDigest == ResponsesContextWindow.digest(sent))
+    }
+
+    @Test("Independent DeepSeek translation has no tools after an empty or missing assistant turn", arguments: [0, 1, 2])
+    func deepSeekTranslationAfterFailure(_ historyKind: Int) async throws {
+        let (cloud, id) = provider(endpoint: "https://api.deepseek.com/v1", model: "deepseek-flash",
+            replies: [.init(body: Self.chatSSE)])
+        defer { CompatibilityProtocol.remove(id) }
+        let engine = DispatcherEngine(provider: cloud, tools: [OCRTool()], systemPrompt: "rules",
+            config: .init(reasoningEffort: .high), toolDisclosure: .intentRouted([]),
+            turnReferences: ["Historical reference, not the current request"], independentTextQuestion: true)
+        let saved: [ChatMessage] = historyKind == 0 ? [] : [.init(role: .user, content: "打开 Windows App，连接主机")]
+            + (historyKind == 2 ? [.init(role: .assistant, content: "")] : [])
+        let history = CodingHistory.messages(saved, limit: 8, tokenBudget: 4096)
+        let request = "翻译：再分析一下 ComputerUse 功能还能怎么优化改进，撰写指导 GPT 的提示词"
+        _ = try await engine.run(userMessage: request, history: history)
+        let body = try object(try #require(CompatibilityProtocol.requests(id).first).body)
+        #expect(body["tools"] == nil)
+        let messages = try #require(body["messages"] as? [[String: Any]])
+        let sent = try #require(messages.last?["content"] as? String)
+        #expect(TurnReferenceContext.originalRequest(in: sent) == request)
+        if historyKind == 2 {
+            #expect(messages.compactMap { $0["role"] as? String } == ["system", "user", "assistant", "user"])
+            #expect((messages[2]["content"] as? String)?.contains("no text response") == true)
+            #expect(messages[2]["tool_calls"] == nil && messages[2]["reasoning_content"] == nil)
+        }
     }
 
     @Test("Unavailable historical calls keep scoped evidence on the assistant side only")
@@ -989,4 +1028,382 @@ final class CompatibilityProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
+}
+
+@Suite("本地模型工具调用兼容")
+struct LocalModelToolCallCompatibilityTests {
+    private let searchTool = ToolDefinition(
+        name: "tools_search",
+        description: "Search available tools",
+        parametersSchemaJSON: #"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"},"include_hidden":{"type":"boolean"},"ratio":{"type":"number"},"tags":{"type":"array","items":{"type":"string"}},"meta":{"type":"object"}}}"#
+    )
+    private let writeTool = ToolDefinition(
+        name: "files_write",
+        description: "Write file",
+        parametersSchemaJSON: #"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}"#
+    )
+    private let pingTool = ToolDefinition(
+        name: "ping",
+        description: "Ping",
+        parametersSchemaJSON: #"{"type":"object","properties":{}}"#
+    )
+
+    private func openTag(_ name: String) -> String { "<" + name + ">" }
+    private func closeTag(_ name: String) -> String { "</" + name + ">" }
+
+    private func xmlFunction(_ name: String, params: [(String, String)] = []) -> String {
+        var lines = ["<" + "function=" + name + ">"]
+        for (key, value) in params {
+            lines.append("<" + "parameter=" + key + ">")
+            lines.append(value)
+            lines.append(closeTag("parameter"))
+        }
+        lines.append(closeTag("function"))
+        return lines.joined(separator: "\n")
+    }
+
+    private func xmlBlock(_ functions: [String]) -> String {
+        ([openTag("tool_call")] + functions + [closeTag("tool_call")]).joined(separator: "\n")
+    }
+
+    private func jsonBlock(_ payload: String) -> String {
+        [openTag("tool_call"), payload, closeTag("tool_call")].joined(separator: "\n")
+    }
+
+    private func localProvider(model: String = "qwen4-35b-a3b-mlx-24gb", replies: [CompatibilityProtocol.Reply]) -> (CloudProvider, String) {
+        let id = UUID().uuidString
+        CompatibilityProtocol.register(id, replies: replies)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CompatibilityProtocol.self]
+        config.httpAdditionalHeaders = ["X-AgRoom-Test-Fixture": id]
+        return (
+            CloudProvider(
+                config: .init(name: "local-mlx", endpoint: "https://local.invalid/v1", model: model),
+                apiKey: "fixture-key",
+                session: URLSession(configuration: config)
+            ),
+            id
+        )
+    }
+
+    @Test("Qwen4 XML 工具调用解析：复现截图原样输出")
+    func qwen4XMLScreenshotPayload() throws {
+        let raw = xmlBlock([xmlFunction("tools_search", params: [("query", "files_list repo_search files_read")])])
+        let parsed = try #require(try ToolCallMarkupParser.parse(text: raw, requestedTools: [searchTool]))
+        #expect(parsed.cleanedText.isEmpty)
+        #expect(parsed.calls.count == 1)
+        #expect(parsed.calls[0].name == "tools_search")
+        let args = try #require(try JSONSerialization.jsonObject(with: Data(parsed.calls[0].argumentsJSON.utf8)) as? [String: Any])
+        #expect(args["query"] as? String == "files_list repo_search files_read")
+    }
+
+    @Test("CRLF 参数只去掉首尾各一个换行，保留 Unicode、内部换行和空值")
+    func xmlCRLFParameters() throws {
+        let raw = xmlBlock([xmlFunction("tools_search", params: [("query", "中文👩‍💻\nsecond")])])
+            .replacingOccurrences(of: "\n", with: "\r\n")
+        let empty = "<function=tools_search><parameter=query>\r\n</parameter></function>"
+        for (input, expected) in [(raw, "中文👩‍💻\r\nsecond"), (empty, "")] {
+            let parsed = try #require(try ToolCallMarkupParser.parse(text: input, requestedTools: [searchTool]))
+            let call = try #require(parsed.calls.first)
+            let args = try JSONDecoder().decode([String: String].self, from: Data(call.argumentsJSON.utf8))
+            #expect(args["query"] == expected)
+        }
+    }
+
+    @Test("流式工具标记与换行跨分片时不吞正文，CRLF 代码块内的示例不作为调用")
+    func streamFilterCRLFBoundaries() throws {
+        let function = xmlFunction("ping")
+        let block = xmlBlock([function])
+        let sample = ("说明\n```xml\n" + block + "\n```\n")
+            .replacingOccurrences(of: "\n", with: "\r\n")
+        #expect(!ToolCallMarkupDetector.containsUnparsedToolCall(sample))
+        #expect(try ToolCallMarkupParser.parse(text: sample, requestedTools: [pingTool]) == nil)
+        let parsed = try #require(try ToolCallMarkupParser.parse(text: sample + block, requestedTools: [pingTool]))
+        #expect(parsed.calls.map(\.name) == ["ping"])
+        #expect(parsed.cleanedText == sample.trimmingCharacters(in: .whitespacesAndNewlines))
+
+        for markup in [block, function, function + "\r\n" + closeTag("tool_call")] {
+            for lineBreak in ["\r\n", "\n"] {
+                for suffix in ["", "中文👩‍💻", lineBreak + "余下正文"] {
+                    let input = sample + markup + lineBreak + suffix
+                    for chunks in [[input], input.unicodeScalars.map(String.init)] {
+                        var filter = ToolCallStreamFilter()
+                        var output = ""
+                        for chunk in chunks { output += filter.consume(chunk) }
+                        output += filter.finish()
+                        #expect(output == sample + suffix)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("Qwen4 XML 多调用、无参调用、Schema 类型转换与参数内含代码块")
+    func qwen4XMLCoercionMultiCallAndEmbeddedFence() throws {
+        let block1 = xmlBlock([xmlFunction("tools_search", params: [
+            ("query", "repo_search"),
+            ("limit", "12"),
+            ("include_hidden", "true"),
+            ("ratio", "0.75"),
+            ("tags", #"["swift", "mlx"]"#),
+            ("meta", #"{"scope": "core"}"#)
+        ])])
+        let block2 = xmlBlock([
+            xmlFunction("ping"),
+            xmlFunction("files_write", params: [
+                ("path", "README.md"),
+                ("content", "# Demo\n```swift\nlet x = 1\n```")
+            ])
+        ])
+        let raw = "先查一下工具再写文件。\n" + block1 + "\n" + block2
+        let parsed = try #require(try ToolCallMarkupParser.parse(text: raw, requestedTools: [searchTool, writeTool, pingTool]))
+        #expect(parsed.cleanedText == "先查一下工具再写文件。")
+        #expect(parsed.calls.count == 3)
+
+        let searchArgs = try #require(try JSONSerialization.jsonObject(with: Data(parsed.calls[0].argumentsJSON.utf8)) as? [String: Any])
+        #expect(searchArgs["query"] as? String == "repo_search")
+        #expect(searchArgs["limit"] as? Int == 12)
+        #expect(searchArgs["include_hidden"] as? Bool == true)
+        #expect(searchArgs["ratio"] as? Double == 0.75)
+        #expect(searchArgs["tags"] as? [String] == ["swift", "mlx"])
+        #expect((searchArgs["meta"] as? [String: String])?["scope"] == "core")
+
+        #expect(parsed.calls[1].name == "ping")
+        #expect(parsed.calls[1].argumentsJSON == "{}")
+
+        #expect(parsed.calls[2].name == "files_write")
+        let writeArgs = try #require(try JSONSerialization.jsonObject(with: Data(parsed.calls[2].argumentsJSON.utf8)) as? [String: Any])
+        #expect(writeArgs["path"] as? String == "README.md")
+        #expect(writeArgs["content"] as? String == "# Demo\n```swift\nlet x = 1\n```")
+    }
+
+    @Test("Qwen2.5 / Qwen3 / Hermes JSON 形态工具调用解析")
+    func qwenHermesJSONToolCalls() throws {
+        let raw = [
+            jsonBlock(#"{"name": "tools_search", "arguments": {"query": "files_read", "limit": 3}}"#),
+            jsonBlock(#"{"name": "ping", "parameters": "{}"}"#)
+        ].joined(separator: "\n")
+        let parsed = try #require(try ToolCallMarkupParser.parse(text: raw, requestedTools: [searchTool, pingTool]))
+        #expect(parsed.cleanedText.isEmpty)
+        #expect(parsed.calls.count == 2)
+        #expect(parsed.calls[0].name == "tools_search")
+        let args = try #require(try JSONSerialization.jsonObject(with: Data(parsed.calls[0].argumentsJSON.utf8)) as? [String: Any])
+        #expect(args["query"] as? String == "files_read")
+        #expect(args["limit"] as? Int == 3)
+        #expect(parsed.calls[1].name == "ping")
+        #expect(parsed.calls[1].argumentsJSON == "{}")
+    }
+
+    @Test("安全边界：代码块示例不误执行，未知工具/截断标签/残留尾巴均 fail-closed")
+    func fencedBlocksAndFailClosedBoundaries() throws {
+        let sample = xmlBlock([xmlFunction("tools_search", params: [("query", "demo")])])
+        let exampleInFence = "你可以这样写：\n```xml\n" + sample + "\n```"
+        #expect(try ToolCallMarkupParser.parse(text: exampleInFence, requestedTools: [searchTool]) == nil)
+
+        let unknownTool = xmlBlock([xmlFunction("unregistered_tool", params: [("arg", "demo")])])
+        #expect(try ToolCallMarkupParser.parse(text: unknownTool, requestedTools: [searchTool]) == nil)
+        #expect(ToolCallMarkupDetector.containsUnparsedToolCall(unknownTool))
+
+        let truncated = [openTag("tool_call"), "<" + "function=tools_search>", "<" + "parameter=query>", "files_list"].joined(separator: "\n")
+        #expect(try ToolCallMarkupParser.parse(text: truncated, requestedTools: [searchTool]) == nil)
+        #expect(ToolCallMarkupDetector.containsUnparsedToolCall(truncated))
+
+        let mixedValidAndDangling = xmlBlock([xmlFunction("ping")]) + "\n" + closeTag("function") + "\n" + closeTag("tool_call")
+        #expect(try ToolCallMarkupParser.parse(text: mixedValidAndDangling, requestedTools: [pingTool]) == nil)
+    }
+
+    @Test("流式对话：跨 chunk 拆分工具标记时 onDelta 不泄露原始标记且正确返回 toolCalls")
+    func streamingSuppressesRawToolCallAndReturnsStructuredCall() async throws {
+        let fullCall = xmlBlock([xmlFunction("tools_search", params: [("query", "files_list repo_search")])])
+        let pieces = [
+            "我先查一下",
+            "可用工具。\n" + String(fullCall.prefix(6)),
+            String(fullCall.dropFirst(6).prefix(42)),
+            String(fullCall.dropFirst(48).dropLast(5)),
+            String(fullCall.suffix(5))
+        ]
+        let sse = try pieces.map { piece -> String in
+            let data = try JSONSerialization.data(withJSONObject: ["choices": [["delta": ["content": piece], "finish_reason": NSNull()]]])
+            return "data: " + String(decoding: data, as: UTF8.self)
+        }.joined(separator: "\n\n") + "\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+        let (cloud, id) = localProvider(replies: [.init(body: sse)])
+        defer { CompatibilityProtocol.remove(id) }
+
+        let streamed = Mutex("")
+        let reply = try await cloud.chatStream(
+            messages: [.init(role: .user, text: "帮我查一下")],
+            tools: [searchTool],
+            config: .default
+        ) { delta in
+            streamed.withLock { $0 += delta }
+        }
+
+        let visible = streamed.withLock { $0 }
+        #expect(visible.trimmingCharacters(in: .whitespacesAndNewlines) == "我先查一下可用工具。")
+        #expect(!visible.contains(openTag("tool_call")))
+        #expect(!visible.contains("function="))
+        #expect(!visible.contains("parameter="))
+        #expect(reply.text == "我先查一下可用工具。")
+        #expect(reply.finishReason == "tool_calls")
+        #expect(reply.toolCalls.count == 1)
+        #expect(reply.toolCalls[0].name == "tools_search")
+        let args = try #require(try JSONSerialization.jsonObject(with: Data(reply.toolCalls[0].argumentsJSON.utf8)) as? [String: Any])
+        #expect(args["query"] as? String == "files_list repo_search")
+    }
+
+    @Test("流式过滤器：保留 Markdown 代码块里的工具示例且不丢失普通尾部字符")
+    func streamFilterPreservesCodeFencesAndNonTagSuffixes() {
+        var filter = ToolCallStreamFilter()
+        let sample = xmlBlock([xmlFunction("tools_search")])
+        let chunks = [
+            "示例：\n``",
+            "`xml\n" + String(sample.prefix(6)),
+            String(sample.dropFirst(6)) + "\n``",
+            "`\n结论：a <t"
+        ]
+        var emitted = ""
+        for chunk in chunks {
+            emitted += filter.consume(chunk)
+        }
+        emitted += filter.finish()
+        #expect(emitted == chunks.joined())
+    }
+
+    @Test("非流式 chat()：同样支持 Qwen4 XML 与 JSON 工具调用兜底解析")
+    func nonStreamingChatParsesLocalModelToolCalls() async throws {
+        let payload: [String: Any] = [
+            "choices": [[
+                "message": ["content": xmlBlock([xmlFunction("tools_search", params: [("query", "files_read")])])],
+                "finish_reason": "stop"
+            ]],
+            "usage": ["prompt_tokens": 20, "completion_tokens": 15]
+        ]
+        let body = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+        let (cloud, id) = localProvider(replies: [.init(body: body)])
+        defer { CompatibilityProtocol.remove(id) }
+
+        let reply = try await cloud.chat(
+            messages: [.init(role: .user, text: "查工具")],
+            tools: [searchTool],
+            config: .default
+        )
+        #expect(reply.text.isEmpty)
+        #expect(reply.finishReason == "tool_calls")
+        #expect(reply.toolCalls.count == 1)
+        #expect(reply.toolCalls[0].name == "tools_search")
+        let args = try #require(try JSONSerialization.jsonObject(with: Data(reply.toolCalls[0].argumentsJSON.utf8)) as? [String: Any])
+        #expect(args["query"] as? String == "files_read")
+    }
+
+    @Test("ModelReasoningProfile 识别本地 qwen4 模型家族")
+    func modelReasoningProfileRecognizesQwen4() {
+        for model in ["qwen4-35b-a3b-mlx-24gb", "qwen4:35b", "mlx-community/qwen4-35b-a3b"] {
+            let profile = ModelReasoningProfile(
+                endpoint: "https://local.invalid/v1",
+                model: model,
+                useQwenChatTemplate: true
+            )
+            #expect(profile.offersChatTemplateSetting)
+            #expect(profile.isThinkingSwitch)
+            #expect(profile.choices == [.standard, .off, .deep])
+        }
+    }
+
+    @Test("缺 <tool_call> 开标签的裸 <function=...>（含可选尾随 </tool_call>）可被兜底解析并在流式中静默")
+    func bareFunctionXMLWithOptionalClosingToolCall() async throws {
+        let bareWithClose = "先读一下文件。\n" + xmlFunction("tools_search", params: [("query", "MessageBubble")]) + "\n" + closeTag("tool_call")
+        let parsed = try #require(try ToolCallMarkupParser.parse(text: bareWithClose, requestedTools: [searchTool]))
+        #expect(parsed.cleanedText == "先读一下文件。")
+        #expect(parsed.calls.count == 1)
+        #expect(parsed.calls[0].name == "tools_search")
+        let args = try #require(try JSONSerialization.jsonObject(with: Data(parsed.calls[0].argumentsJSON.utf8)) as? [String: Any])
+        #expect(args["query"] as? String == "MessageBubble")
+
+        let bareWithoutClose = xmlFunction("ping")
+        let parsedBare = try #require(try ToolCallMarkupParser.parse(text: bareWithoutClose, requestedTools: [pingTool]))
+        #expect(parsedBare.cleanedText.isEmpty)
+        #expect(parsedBare.calls.map(\.name) == ["ping"])
+
+        var filter = ToolCallStreamFilter()
+        let pieces = [
+            "准备调用\n<fun",
+            "ction=tools_search>\n<parameter=query>\nMessageBubble\n</parameter>\n</fun",
+            "ction>\n</to",
+            "ol_call>\n"
+        ]
+        var visible = ""
+        for piece in pieces { visible += filter.consume(piece) }
+        visible += filter.finish()
+        #expect(visible.trimmingCharacters(in: .whitespacesAndNewlines) == "准备调用")
+        #expect(!visible.contains("function="))
+        #expect(!visible.contains(closeTag("tool_call")))
+    }
+
+    @Test("正文为空且工具调用落入 reasoning_content 时自动救回；正常回答时 reasoning 提及标签不误杀")
+    func reasoningChannelToolCallRescueAndNoFalsePositive() async throws {
+        // 1) 正文为空、工具调用落入 reasoning_content（流式）
+        let reasoningWithCall = "需要继续读文件。\n" + xmlBlock([xmlFunction("tools_search", params: [("query", "chat.tokens.io")])])
+        let delta1 = try JSONSerialization.data(withJSONObject: ["choices": [["delta": ["reasoning_content": reasoningWithCall], "finish_reason": NSNull()]]])
+        let sseRescue = "data: " + String(decoding: delta1, as: UTF8.self)
+            + "\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+        // 2) 正文已有正常回答、仅 reasoning_content 提及工具标签（流式）
+        let reasoningMention = "刚才看到日志里有 " + xmlBlock([xmlFunction("tools_search", params: [("query", "demo")])]) + "，现在直接回答。"
+        let delta2 = try JSONSerialization.data(withJSONObject: ["choices": [["delta": ["reasoning_content": reasoningMention, "content": "修改方案如下：把文本换成上下箭头。"], "finish_reason": "stop"]]])
+        let sseAnswer = "data: " + String(decoding: delta2, as: UTF8.self) + "\n\ndata: [DONE]\n\n"
+
+        // 3) 正文为空且 reasoning_content 含未知工具调用 -> 仍必须 fail-closed
+        let brokenReasoning = "尝试调用：" + xmlBlock([xmlFunction("nonexistent_tool", params: [("x", "1")])])
+        let delta3 = try JSONSerialization.data(withJSONObject: ["choices": [["delta": ["reasoning_content": brokenReasoning], "finish_reason": "stop"]]])
+        let sseBroken = "data: " + String(decoding: delta3, as: UTF8.self) + "\n\ndata: [DONE]\n\n"
+
+        let (cloud, id) = localProvider(replies: [.init(body: sseRescue), .init(body: sseAnswer), .init(body: sseBroken)])
+        defer { CompatibilityProtocol.remove(id) }
+
+        let rescued = try await cloud.chatStream(
+            messages: [.init(role: .user, text: "读文件")],
+            tools: [searchTool],
+            config: .default,
+            onDelta: { _ in }
+        )
+        #expect(rescued.text.isEmpty)
+        #expect(!rescued.textUsedReasoningBackfill)
+        #expect(rescued.reasoning == "需要继续读文件。")
+        #expect(rescued.finishReason == "tool_calls")
+        #expect(rescued.toolCalls.map(\.name) == ["tools_search"])
+
+        let answered = try await cloud.chatStream(
+            messages: [.init(role: .user, text: "给出方案")],
+            tools: [searchTool],
+            config: .default,
+            onDelta: { _ in }
+        )
+        #expect(answered.text == "修改方案如下：把文本换成上下箭头。")
+        #expect(answered.toolCalls.isEmpty)
+
+        do {
+            _ = try await cloud.chatStream(
+                messages: [.init(role: .user, text: "未知工具")],
+                tools: [searchTool],
+                config: .default,
+                onDelta: { _ in }
+            )
+            Issue.record("Unknown tool call in reasoning must remain fail-closed")
+        } catch LLMError.unparsedToolCall {}
+    }
+
+    @Test("ToolCallMarkupParser.diagnoseFailure 返回脱敏失败原因")
+    func diagnoseFailureClassifiesCommonBrokenMarkup() {
+        let unclosed = openTag("tool_call") + "\n<function=tools_search><parameter=query>secret_value</parameter></function>"
+        #expect(ToolCallMarkupParser.diagnoseFailure(text: unclosed, requestedTools: [searchTool]) == "unclosed_tool_call")
+
+        let unknown = xmlBlock([xmlFunction("read_lines", params: [("secret", "do-not-log")])])
+        let reason = ToolCallMarkupParser.diagnoseFailure(text: unknown, requestedTools: [searchTool])
+        #expect(reason == "unknown_tool(read_lines)")
+        #expect(!reason.contains("do-not-log"))
+
+        let badJSON = jsonBlock(#"{"name": "tools_search", "arguments": {"# )
+        #expect(ToolCallMarkupParser.diagnoseFailure(text: badJSON, requestedTools: [searchTool]) == "invalid_json_call")
+    }
 }

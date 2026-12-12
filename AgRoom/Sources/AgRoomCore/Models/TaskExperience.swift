@@ -7,7 +7,38 @@ public enum TaskRunStatus: String, Codable, Sendable {
     case running, waitingForConfirmation, waitingForInput, succeeded, incomplete, failed, cancelled, recoveryRequired
 }
 
+/// Lightweight summary of automatic context compression applied during a turn.
+/// Optional on `RequestContextReport` so older persisted reports decode seamlessly.
+public struct ContextCompressionSummary: Codable, Equatable, Sendable {
+    public var tokensBefore: Int
+    public var tokensAfter: Int
+    public var trimmedToolResults: Int
+    public var nativeCompactions: Int
+    public var keptCheckpoint: Bool
+
+    public init(
+        tokensBefore: Int = 0,
+        tokensAfter: Int = 0,
+        trimmedToolResults: Int = 0,
+        nativeCompactions: Int = 0,
+        keptCheckpoint: Bool = false
+    ) {
+        self.tokensBefore = tokensBefore
+        self.tokensAfter = tokensAfter
+        self.trimmedToolResults = trimmedToolResults
+        self.nativeCompactions = nativeCompactions
+        self.keptCheckpoint = keptCheckpoint
+    }
+
+    public var savedTokens: Int { max(0, tokensBefore - tokensAfter) }
+    public var hasActivity: Bool { trimmedToolResults > 0 || nativeCompactions > 0 || savedTokens > 0 }
+}
+
 public struct RequestContextReport: Codable, Equatable, Sendable {
+    /// Frozen user choice, including on suspension or daemon handoff. Absent in automatic or legacy runs.
+    public var executionSpec: TurnExecutionSpec?
+    /// Latest real team task created by this engine (not a model-supplied ID).
+    public var teamTaskID: UUID?
     public var includedHistory: [UUID] = []
     public var truncatedHistory: [UUID] = []
     public var omittedHistory: [UUID] = []
@@ -20,6 +51,7 @@ public struct RequestContextReport: Codable, Equatable, Sendable {
     public var compressedToolResults: Int?
     public var repositoryEvidence: [RepositoryEvidenceReference]?
     public var nativeCompactions: Int?
+    public var contextCompression: ContextCompressionSummary?
     public var toolNames: [String] = []
     public var toolDisclosure: String?
     /// Validated domain only; no routing prompt or raw classifier output is retained.

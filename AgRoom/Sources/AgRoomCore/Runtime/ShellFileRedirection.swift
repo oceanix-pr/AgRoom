@@ -91,7 +91,7 @@ struct ShellFileRedirection {
         return Captured(result: ChildProcessResult(outcome: result.outcome, stdout: stdout, stderr: stderr, duration: result.duration), files: files)
     }
 
-    func publish(_ captured: Captured, didPublish: (URL) -> Void = { _ in }) throws -> String {
+    func publish(_ captured: Captured, expectedRoot: TaskDirectoryIdentity? = nil, didPublish: (URL) -> Void = { _ in }) throws -> String {
         try Task.checkCancellation()
         // 先检查全部追加后的大小，避免已知的配额失败造成部分发布。
         guard captured.files.allSatisfy({ destination, data in
@@ -102,7 +102,7 @@ struct ShellFileRedirection {
             let contents = mode == .append ? (destination.previous ?? Data()) + data : data
             do {
                 try SecureFileWriter.write(contents, to: destination.url, root: root,
-                    policy: destination.previous.map { .matching($0) } ?? .createOnly)
+                    policy: destination.previous.map { .matching($0) } ?? .createOnly, expectedRoot: expectedRoot)
             } catch {
                 throw ToolExecutionFailure(message: "Output publication failed: \(error.localizedDescription)\nAlready published: \(published.isEmpty ? "none" : published.joined(separator: ", ")). Do not retry automatically.")
             }

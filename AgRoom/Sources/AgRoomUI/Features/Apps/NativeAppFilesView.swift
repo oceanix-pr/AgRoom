@@ -172,7 +172,7 @@ struct NativeAppFilesView: View {
                         Spacer()
                         Button(L.string("common.close")) { dismiss() }.keyboardShortcut(.cancelAction)
                     }
-                }.padding(20).frame(width: 660, height: 480)
+                }.padding(20).resizableSheet(minWidth: 520, idealWidth: 660, minHeight: 380, idealHeight: 480)
             }
         }
         .task { await model.reload() }
@@ -199,6 +199,7 @@ struct NativeAppConfirmationView: View {
     let space: AppSpace
     let decide: (Bool) -> Void
     var authorizeVersion: (() -> Void)? = nil
+    var resizable: Bool = true
     private var approvalToolName: String {
         if case .capability = command.effect { return "nativeapp_host_call" }
         return "nativeapp_python_run"
@@ -222,7 +223,7 @@ struct NativeAppConfirmationView: View {
                     Button(L.string("apps.script.authorization.grantRun"), action: authorizeVersion)
                         .buttonStyle(.borderedProminent)
                 }
-            }.padding(20).frame(width: 720, height: 650)
+            }.padding(20).resizableSheet(enabled: resizable, minWidth: 560, idealWidth: 720, minHeight: 460, idealHeight: 650)
         } else if let presentation = command.presentation {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -232,7 +233,7 @@ struct NativeAppConfirmationView: View {
                         argumentsDisplay: command.content, requirement: .init(kind: .hard, scope: .tool), approvalID: command.id),
                         presentation: presentation, onDecision: { decide($0.approved) })
                 }.padding(16)
-            }.frame(width: 680, height: 620)
+            }.resizableSheet(enabled: resizable, minWidth: 540, idealWidth: 680, minHeight: 440, idealHeight: 620)
         } else {
         VStack(alignment: .leading, spacing: 14) {
             Label(L.string(command.titleKey), systemImage: "hand.raised").font(.headline)
@@ -244,7 +245,7 @@ struct NativeAppConfirmationView: View {
                 Button(L.string("common.cancel")) { decide(false) }.keyboardShortcut(.cancelAction)
                 Button(L.string(command.titleKey)) { decide(true) }.buttonStyle(.borderedProminent)
             }
-        }.padding(20).frame(width: 560, height: 420)
+        }.padding(20).resizableSheet(enabled: resizable, minWidth: 460, idealWidth: 560, minHeight: 340, idealHeight: 420)
         }
     }
 }

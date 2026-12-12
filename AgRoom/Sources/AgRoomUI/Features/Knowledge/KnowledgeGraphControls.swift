@@ -199,7 +199,7 @@ struct KnowledgeGraphEvidenceSheet: View {
                 Button(L.string("graph.decision.accept")) { decide("accepted") }.buttonStyle(.borderedProminent)
             }.font(MeetTypography.control).disabled(busy)
         }
-        .padding(MeetSpacing.xl).frame(width: 640)
+        .padding(MeetSpacing.xl).resizableSheet(minWidth: 540, idealWidth: 680, minHeight: 400, idealHeight: 540)
         .task {
             guard let evidence = edge.evidence else { return }
             do { item = try await service.get(id: evidence.itemID) }

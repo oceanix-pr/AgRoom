@@ -24,6 +24,28 @@ private actor TeamScenario {
     }
 }
 
+/// Mutates the original immediately after safe preparation, exposing accidental double reads.
+private actor SnapshotScenarioFactory: TeamWorkerFactory {
+    let reader: DispatcherTeamWorkerFactory
+    let file: URL
+    let scenario: TeamScenario
+    var preparations = 0
+    var observed: [TeamPreparedInput] = []
+    init(reader: DispatcherTeamWorkerFactory, file: URL, scenario: TeamScenario) {
+        self.reader = reader; self.file = file; self.scenario = scenario
+    }
+    func preparePlan(_ plan: TeamPlan) async throws -> TeamPlan {
+        preparations += 1
+        let prepared = try await reader.preparePlan(plan)
+        if preparations == 1 { try "Changed after preparation".write(to: file, atomically: true, encoding: .utf8) }
+        return prepared
+    }
+    func makeWorker(taskID: UUID, plan: TeamPlan, subtask: TeamSubtask, inputs: [TeamArtifact], budget: TeamBudget) async throws -> any TeamWorker {
+        observed.append(contentsOf: subtask.preparedInputs ?? [])
+        return ScenarioWorker(name: subtask.title, stage: subtask, inputs: inputs, scenario: scenario, ledger: nil)
+    }
+}
+
 private actor TeamInputVersion {
     var value: String
     init(_ value: String) { self.value = value }
@@ -123,6 +145,156 @@ struct TeamAssignmentAndPolicyTests {
         await #expect(throws: TeamAssignmentError.modelMismatch) { try await factory.preparePlan(TeamPlan(goal: "Work", subtasks: [stage])) }
     }
 
+    @Test("Required tools are checked after skill restriction; allowlisted tools are not requirements")
+    func skillRestrictedPreflight() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SkillStore(directoryURL: root)
+        let agent = Agent(name: "Reviewer")
+        let provider = CloudProvider(config: .init(name: "Synthetic", endpoint: "http://localhost/preflight", model: "fixture"), apiKey: "synthetic")
+        let empty = Skill(name: "review", description: "Review", content: "Review", allowedTools: "[]")
+        try store.save(empty)
+        var stage = TeamSubtask(title: "Review", objective: "Review", assigneeID: agent.id, requiredTools: ["web_search"])
+        stage.requiredSkill = "review"
+        let restricted = DispatcherTeamWorkerFactory(provider: provider, agents: [agent], skillStore: store, skills: [empty])
+        await #expect(throws: TeamError.self) { try await restricted.preparePlan(TeamPlan(goal: "Review", subtasks: [stage])) }
+        let permitted = Skill(name: "review", description: "Review", content: "Review", allowedTools: "web_search shell_run")
+        try store.save(permitted)
+        let available = DispatcherTeamWorkerFactory(provider: provider, agents: [agent], skillStore: store, skills: [permitted])
+        let prepared = try await available.preparePlan(TeamPlan(goal: "Review", subtasks: [stage]))
+        #expect(prepared.subtasks[0].assigneeID == agent.id)
+        let outputSkill = Skill(name: "review", description: "Review", content: "Create package output", outputs: ["scratch/report.json"])
+        try store.save(outputSkill)
+        let outputFactory = DispatcherTeamWorkerFactory(provider: provider, agents: [agent], skillStore: store, skills: [outputSkill])
+        await #expect(throws: TeamError.self) { try await outputFactory.preparePlan(TeamPlan(goal: "Review", subtasks: [stage])) }
+        // Merely allowing shell_run does not require or enable it.
+        stage.requiredTools = ["shell_run"]
+        await #expect(throws: TeamError.self) { try await available.preparePlan(TeamPlan(goal: "Review", subtasks: [stage])) }
+    }
+
+    @Test("Required text snapshots are complete, versioned, stage-scoped and rebuilt instead of trusting old extraction")
+    func preparedSourceSnapshots() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("source.txt")
+        let text = "开始\r\n" + String(repeating: "证据🙂\n", count: 1_001)
+        try text.write(to: file, atomically: true, encoding: .utf8)
+        let files = FileAreaService(baseDirectory: root).scoped(to: [root])
+        let agent = Agent(name: "Reader")
+        let provider = CloudProvider(config: .init(name: "Synthetic", endpoint: "http://localhost/preflight", model: "fixture"), apiKey: "synthetic")
+        let factory = DispatcherTeamWorkerFactory(provider: provider, agents: [agent], fileAreaService: files)
+        var stage = TeamSubtask(title: "Read", objective: "Read", assigneeID: agent.id, inputFiles: [.init(path: file.path)])
+        stage.preparedInputs = [.init(path: file.path, sha256: "forged", content: "FORGED", parser: "untrusted")]
+        let unrelated = TeamSubtask(title: "Other", objective: "Other", assigneeID: agent.id)
+        var plan = try await factory.preparePlan(TeamPlan(goal: "Read", subtasks: [stage, unrelated]))
+        let snapshot = try #require(plan.subtasks[0].preparedInputs?.first)
+        #expect(snapshot.content == text && snapshot.sha256.count == 64)
+        #expect(plan.subtasks[1].preparedInputs == nil)
+        #expect(snapshot.parser.contains("no visual coverage"))
+        plan.subtasks[0].inputFiles = [.init(path: file.path, sha256: snapshot.sha256)]
+        let same = try await factory.preparePlan(plan)
+        #expect(same.subtasks[0].preparedInputs?.first == snapshot)
+        try "New source revision".write(to: file, atomically: true, encoding: .utf8)
+        await #expect(throws: TeamError.self) { try await factory.preparePlan(plan) }
+
+        let data = try JSONEncoder().encode(stage)
+        var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacy.removeValue(forKey: "inputFiles"); legacy.removeValue(forKey: "preparedInputs")
+        let decoded = try JSONDecoder().decode(TeamSubtask.self, from: JSONSerialization.data(withJSONObject: legacy))
+        #expect(decoded.inputFiles == nil && decoded.preparedInputs == nil)
+        let payload: [String: Any] = ["goal": "Read", "subtasks": [["title": "Read", "objective": "Read", "input_files": [["path": file.path, "sha256": snapshot.sha256]], "preparedInputs": [["content": "FORGED"]]]]]
+        let parsed = try TeamPlanPayload.decode(String(decoding: JSONSerialization.data(withJSONObject: payload), as: UTF8.self))
+        #expect(parsed.subtasks[0].inputFiles?.first?.sha256 == snapshot.sha256)
+        #expect(parsed.subtasks[0].preparedInputs == nil)
+    }
+
+    @Test("Source snapshots match worker and persisted plan, including approved metadata edits", arguments: [false, true])
+    func sourceSnapshotExecutionMatchesPersistence(approvedEdit: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("source.txt")
+        try "Original source".write(to: file, atomically: true, encoding: .utf8)
+        let provider = CloudProvider(config: .init(name: "Synthetic", endpoint: "http://localhost/preflight", model: "fixture"), apiKey: "synthetic")
+        let reader = DispatcherTeamWorkerFactory(provider: provider, agents: [Agent(name: "Reader")],
+            fileAreaService: FileAreaService(baseDirectory: root).scoped(to: [root]))
+        let factory = SnapshotScenarioFactory(reader: reader, file: file, scenario: TeamScenario())
+        let queue = try DatabaseQueue(); try DatabaseBootstrap.prepareSpace(queue)
+        let store = TeamTaskStore(databaseQueue: queue)
+        let stage = TeamSubtask(title: "Read", objective: "Read", inputFiles: [.init(path: file.path)])
+        let gate: TeamPlanGate?
+        if approvedEdit {
+            gate = { _, plan in
+                var edited = plan; edited.subtasks[0].title = "Approved title edit"
+                return .approve(edited)
+            }
+        } else { gate = nil }
+        let report = try await TeamRunTool(factory: factory, store: store, planGate: gate).run(plan: TeamPlan(goal: "Read", subtasks: [stage]), parentTaskID: nil)
+        #expect(report.status == .completed)
+        #expect(await factory.preparations == (approvedEdit ? 2 : 1))
+        let observed = await factory.observed
+        let saved = try #require(try await store.task(id: report.taskID))
+        #expect(observed.first?.content == "Original source")
+        #expect(saved.plan.subtasks[0].preparedInputs == observed)
+        // Retrying a node preserves the source requirement and pins its observed version,
+        // but never copies the extraction body as a newly prepared source.
+        let patch = TeamPlanPatch.retrySubtask(id: stage.id, feedback: "Recheck", additionalSteps: 1)
+        let retried = try saved.plan.applying(patch, budget: .default, maxSubtasks: TeamPlanValidator.maximumSubtasks,
+            pendingSubtaskIDs: []).plan
+        #expect(retried.subtasks.last?.inputFiles?.first?.sha256 == observed.first?.sha256)
+        #expect(retried.subtasks.last?.preparedInputs == nil)
+    }
+
+    @Test("Rejected automatic revision preparation never publishes a DAG absent from the stored plan")
+    func failedRevisionPreparationKeepsPlanConsistent() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("source.txt")
+        try "Original source".write(to: file, atomically: true, encoding: .utf8)
+        let provider = CloudProvider(config: .init(name: "Synthetic", endpoint: "http://localhost/preflight", model: "fixture"), apiKey: "synthetic")
+        let reader = DispatcherTeamWorkerFactory(provider: provider, agents: [Agent(name: "Reader")],
+            fileAreaService: FileAreaService(baseDirectory: root).scoped(to: [root]))
+        let factory = SnapshotScenarioFactory(reader: reader, file: file, scenario: TeamScenario())
+        let queue = try DatabaseQueue(); try DatabaseBootstrap.prepareSpace(queue)
+        let store = TeamTaskStore(databaseQueue: queue)
+        let stage = TeamSubtask(title: "Read", objective: "Read", inputFiles: [.init(path: file.path)])
+        let plan = TeamPlan(goal: "Read", subtasks: [stage], workflow: .pipeline, automation: .init(maxRevisionRounds: 1))
+        let report = try await TeamRunTool(factory: factory, store: store, verifier: ScenarioVerifier([false])).run(plan: plan, parentTaskID: nil)
+        let saved = try #require(try await store.task(id: report.taskID))
+        #expect(report.status == .failed && saved.plan.subtasks.count == 1)
+        #expect((saved.plan.automaticRevisionCount ?? 0) == 0)
+        #expect(report.finalDeliverableSubtaskIDs == [stage.id])
+        #expect(report.subtasks.map(\.id) == saved.plan.subtasks.map(\.id))
+        #expect(saved.plan.subtasks[0].preparedInputs?.first?.content == "Original source")
+        #expect(report.errors.contains { $0.contains("Automatic revision could not be prepared") })
+    }
+
+    @Test("Unsupported, missing, binary, empty, oversized and out-of-scope required inputs block before workers start")
+    func invalidRequiredSources() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = FileAreaService(baseDirectory: root).scoped(to: [root])
+        let agent = Agent(name: "Reader")
+        let provider = CloudProvider(config: .init(name: "Synthetic", endpoint: "http://localhost/preflight", model: "fixture"), apiKey: "synthetic")
+        let factory = DispatcherTeamWorkerFactory(provider: provider, agents: [agent], fileAreaService: files)
+        try Data([0, 1, 2]).write(to: root.appendingPathComponent("binary.txt"))
+        try "".write(to: root.appendingPathComponent("empty.txt"), atomically: true, encoding: .utf8)
+        try String(repeating: "x", count: 8_001).write(to: root.appendingPathComponent("large.txt"), atomically: true, encoding: .utf8)
+        try "Text must not masquerade as Office".write(to: root.appendingPathComponent("source.pptx"), atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link.txt"), withDestinationURL: root.appendingPathComponent("large.txt"))
+        for path in ["source.pptx", "missing.txt", "binary.txt", "empty.txt", "large.txt", "link.txt", "../outside.txt"] {
+            let stage = TeamSubtask(title: "Read", objective: "Read", assigneeID: agent.id,
+                inputFiles: [.init(path: root.appendingPathComponent(path).path)])
+            let report = try await TeamRunTool(factory: factory).run(plan: TeamPlan(goal: "Read", subtasks: [stage]), parentTaskID: nil)
+            #expect(report.status == .failed && report.usage == .zero)
+            #expect(report.subtasks.allSatisfy { $0.outcome == .blocked && $0.assignment == nil })
+            #expect(report.errors.contains { $0.contains("No workers were started") })
+        }
+    }
+
     @Test("Structured checks inspect actual artifacts and fail on malformed JSON or missing evidence")
     func executableAcceptance() throws {
         let stage = TeamSubtask(title: "Report", objective: "Report")
@@ -161,8 +333,8 @@ struct TeamAssignmentAndPolicyTests {
         let headless = DispatcherToolFactory.buildToolPromptModules(teamToolAvailable: true,
             availableToolNames: ["team_run", "team_verify"]).map(\.text).joined()
         #expect(!headless.contains("project_build"))
-        let foreground = DispatcherToolFactory.buildToolPromptModules(teamToolAvailable: true,
-            availableToolNames: ["team_run", "team_verify", "project_build"]).map(\.text).joined()
+        let foreground = DispatcherToolFactory.buildToolPromptModules(teamToolAvailable: true, permissionMode: .dangerFullAccess,
+            availableToolNames: ["team_run", "team_verify", "project_build"], taskAllowsHostChecks: true).map(\.text).joined()
         #expect(foreground.contains("project_build"))
     }
 }

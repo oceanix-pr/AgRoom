@@ -5,18 +5,20 @@ cd "${0:A:h}/.."
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
 DISTRIBUTION=development
-BUMP=""
+BUMP="patch"
 while (( $# )); do
   case "$1" in
     --distribution)
       (( $# >= 2 )) || { echo 'error: --distribution requires a mode' >&2; exit 1; }
       DISTRIBUTION="$2"; shift 2 ;;
     --bump)
-      BUMP=build; shift
+      BUMP=patch; shift
       if (( $# )) && [[ "$1" != --* ]]; then BUMP="$1"; shift; fi ;;
+    --no-bump)
+      BUMP=""; shift ;;
     -h|--help)
-      echo 'Usage: scripts/package.sh [--bump [build|patch|minor|major|X.Y.Z]] [--distribution development|unnotarized-test]'
-      echo 'Default: local development package. Public notarized distribution requires Developer ID and a separate notarization workflow.'
+      echo 'Usage: scripts/package.sh [--bump [build|patch|minor|major|X.Y.Z] | --no-bump] [--distribution development|unnotarized-test]'
+      echo 'Default: auto-increment patch version and build number for a local development package. Public notarized distribution requires Developer ID and a separate notarization workflow.'
       exit 0 ;;
     *) echo 'error: unknown packaging option (use --help)' >&2; exit 1 ;;
   esac
@@ -26,23 +28,40 @@ case "$DISTRIBUTION" in
   *) echo 'error: unsupported distribution; this script does not perform notarization' >&2; exit 1 ;;
 esac
 
-if [[ -n "$BUMP" ]]; then ./bump_version.sh "$BUMP"; fi
+# All packages share one build tree. Keep concurrent invocations from mixing outputs.
+mkdir -p .build/dist
+zmodload zsh/system
+touch .build/package.lock
+zsystem flock -t 0 -f lockfd .build/package.lock || { echo 'error: packaging already in progress' >&2; exit 1; }
 # Generate even without a bump: newly added sources and resources must be included.
 xcodegen generate --quiet
-python3 scripts/version.py check
+PLAN=$(python3 scripts/package_update.py plan --distribution "$DISTRIBUTION" --bump "$BUMP")
+read -r VERSION BUILD <<< "$PLAN"
+NAME="AgRoom-$VERSION-$BUILD-macos-arm64-$DISTRIBUTION.dmg"
+[[ ! -e ".build/dist/$NAME" ]] || { echo 'error: package already exists; increment the build' >&2; exit 1; }
 cmp Package.resolved AgRoom.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
 
 DERIVED=.build/release
 DIST=.build/dist
-mkdir -p "$DIST"
-STAGE=$(mktemp -d .build/package.XXXXXX)
-trap 'rm -rf "$STAGE"' EXIT
+TEMP_DIR=$(mktemp -d .build/package.XXXXXX)
+trap 'rm -rf "$TEMP_DIR"' EXIT
+STAGE="$TEMP_DIR/image"
+mkdir "$STAGE"
+TOOLS="$DERIVED/SourcePackages/artifacts/sparkle/Sparkle/bin"
+if [[ ! -x "$TOOLS/generate_keys" || ! -x "$TOOLS/sign_update" ]]; then
+  xcodebuild -resolvePackageDependencies -project AgRoom.xcodeproj -scheme AgRoom \
+    -derivedDataPath "$DERIVED" -onlyUsePackageVersionsFromResolvedFile > "$DIST/package-resolve.log" 2>&1 || {
+    echo 'error: see .build/dist/package-resolve.log' >&2; exit 1
+  }
+fi
+KEY=$(python3 scripts/package_update.py key --distribution "$DISTRIBUTION" --tools "$TOOLS")
 LOG="$DIST/package-build.log"
 echo 'Building the signed Release app...'
 # Remap local paths before compiling; debug symbols and build logs stay local.
-if ! xcodebuild -project AgRoom.xcodeproj -scheme AgRoom -configuration Release \
+if ! env AGROOM_SKIP_AUTO_BUMP=1 xcodebuild -project AgRoom.xcodeproj -scheme AgRoom -configuration Release \
   -derivedDataPath "$DERIVED" -destination 'platform=macOS' \
-  ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+  AGROOM_SKIP_AUTO_BUMP=1 "MARKETING_VERSION=$VERSION" "CURRENT_PROJECT_VERSION=$BUILD" \
+  "AGROOM_UPDATE_PUBLIC_KEY=$KEY" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
   -onlyUsePackageVersionsFromResolvedFile \
   "AGROOM_DISTRIBUTION=$DISTRIBUTION" CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
   DEPLOYMENT_POSTPROCESSING=YES STRIP_INSTALLED_PRODUCT=YES STRIP_STYLE=non-global COPY_PHASE_STRIP=YES \
@@ -53,7 +72,7 @@ if ! xcodebuild -project AgRoom.xcodeproj -scheme AgRoom -configuration Release 
   exit 1
 fi
 APP="$DERIVED/Build/Products/Release/AgRoom.app"
-python3 scripts/version.py verify-app "$APP" --distribution "$DISTRIBUTION"
+python3 scripts/version.py verify-app "$APP" --distribution "$DISTRIBUTION" --planned-bump "$BUMP"
 python3 scripts/release_privacy.py "$APP"
 codesign --verify --deep --strict "$APP"
 TARGET_BUILD_DIR="$PWD/$DERIVED/Build/Products/Release" CONTENTS_FOLDER_PATH=AgRoom.app/Contents \
@@ -77,14 +96,15 @@ Drag AgRoom.app to Applications. Do not replace it while recording or running ta
 将 AgRoom.app 拖入 Applications；录音或任务运行期间请勿替换应用。
 NOTICE
 fi
-VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")
-BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$APP/Contents/Info.plist")
 ARCH=$(lipo -archs "$APP/Contents/MacOS/AgRoom")
 [[ "$ARCH" == arm64 ]] || { echo 'error: update the package architecture and installation notice before distributing this build' >&2; exit 1; }
-NAME="AgRoom-$VERSION-$BUILD-macos-$ARCH-$DISTRIBUTION.dmg"
-[[ ! -e "$DIST/$NAME" ]] || { echo 'error: this package already exists; increment the build before packaging again' >&2; exit 1; }
-hdiutil create -volname "AgRoom $VERSION" -srcfolder "$STAGE" -format UDZO "$DIST/$NAME" > "$DIST/package-dmg.log"
-hdiutil verify "$DIST/$NAME" > /dev/null
-(cd "$DIST" && shasum -a 256 "$NAME" > "$NAME.sha256")
+hdiutil create -volname "AgRoom $VERSION" -srcfolder "$STAGE" -format UDZO "$TEMP_DIR/$NAME" > "$DIST/package-dmg.log"
+hdiutil verify "$TEMP_DIR/$NAME" > /dev/null
+(cd "$TEMP_DIR" && shasum -a 256 "$NAME" > "$NAME.sha256")
+python3 scripts/package_update.py finish --tools "$TOOLS" --app "$STAGE/AgRoom.app" \
+  --distribution "$DISTRIBUTION" --bump "$BUMP" --dmg "$TEMP_DIR/$NAME"
 echo "Packaged: .build/dist/$NAME"
+if [[ "$DISTRIBUTION" == unnotarized-test ]]; then
+  echo "Signed feed: .build/dist/${NAME%.dmg}.appcast.xml (publish unchanged at updates:stable/appcast.xml after uploading the DMG)"
+fi
 echo 'Before uploading: inspect the actual disk image and source history for credentials and private data.'

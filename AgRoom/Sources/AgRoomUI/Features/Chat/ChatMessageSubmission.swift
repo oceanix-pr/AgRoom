@@ -10,17 +10,25 @@ extension ChatViewModel {
     func send(mode: SendMode = .afterCurrent) {
         if isComposingGoal { sendGoalFromComposer(); return }
         guard !isSendingGoalFromComposer else { return }
+        if activeSkillGenerationOffer == nil, ArrangementDraft.requestsPreview(inputText),
+           !Self.isExplicitSkillGenerationRequest(inputText) {
+            // A pinned choice must not silently take precedence over a new explicit request.
+            arrangementEditor = ArrangementPresentation(owner: activeSessionId, shortcutText: nil,
+                review: .init(text: inputText, attachments: pendingAttachments, mode: mode))
+            return
+        }
         send(requireCompleteSources: false, mode: mode)
     }
 
-    func send(requireCompleteSources: Bool, mode: SendMode = .afterCurrent) {
+    func send(requireCompleteSources: Bool, mode: SendMode = .afterCurrent, useComposerArrangement: Bool = true) {
         guard loadingAttachmentBatches[activeSessionId] == nil else { return }
         guard !goalIsCommittingReceipt else { return }
         guard !goalSavePending else { errorMessage = L.string("goal.save_pending"); return }
         guard !isSavingPermission(forSession: activeSessionId) else { return }
         let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawAttachments = pendingAttachments
-        guard !text.isEmpty || !rawAttachments.isEmpty else { return }
+        let rawReferences = pendingReferences
+        guard !text.isEmpty || !rawAttachments.isEmpty || !rawReferences.isEmpty else { return }
 
         // 会话正由守护进程后台执行：禁发（避免与后台写回互相踩踏），任务完成后自动解除
         if isExecutionBlocked(activeSessionId) {
@@ -46,6 +54,8 @@ extension ChatViewModel {
 
         guard canAcceptSend(for: activeSessionId) else { return }
 
+        let arrangement = composerArrangement
+        let owner = activeSessionId
         // “我需要一个…技能”等明确意图先在对话区询问，不直接启动生成。
         // 原输入与附件保留在待确认状态中，避免运行中的输入框与停止按钮语义冲突。
         if Self.isExplicitSkillGenerationRequest(text) {
@@ -55,7 +65,7 @@ extension ChatViewModel {
                     sessionId: sessionId,
                     request: text,
                     attachments: rawAttachments,
-                    sendMode: mode
+                    sendMode: mode, arrangement: arrangement
                 )
                 inputText = ""
                 pendingAttachments = []
@@ -65,20 +75,23 @@ extension ChatViewModel {
             return
         }
 
-        if submitMessage(text: text, attachments: rawAttachments, sessionId: activeSessionId,
-                         mode: mode, requireCompleteSources: requireCompleteSources) {
+        if submitMessage(text: text, attachments: rawAttachments, references: rawReferences, sessionId: activeSessionId,
+                         mode: mode, requireCompleteSources: requireCompleteSources,
+                         executionSpec: useComposerArrangement ? arrangement?.spec : nil) {
             if let id = activeSessionId, let preparation = attachmentPreparations[id] {
                 let originalText = inputText
-                Task {
-                    guard await preparation.value else { return }
-                    if activeSessionId == id, inputText == originalText, pendingAttachments == rawAttachments {
-                        inputText = ""; pendingAttachments = []; saveDraftForActive()
-                    } else if activeSessionId != id, drafts[id] == originalText, draftAttachments[id] == rawAttachments {
-                        drafts[id] = nil; draftAttachments[id] = nil; persistDrafts()
+                Task { [weak self] in
+                    guard await preparation.value, let self else { return }
+                    consumeArrangement(arrangement, for: owner)
+                    if activeSessionId == id, inputText == originalText, pendingAttachments == rawAttachments, pendingReferences == rawReferences {
+                        inputText = ""; pendingAttachments = []; pendingReferences = []; saveDraftForActive()
+                    } else if activeSessionId != id, drafts[id] == originalText, draftAttachments[id] == rawAttachments, draftReferences[id] == rawReferences {
+                        drafts[id] = nil; draftAttachments[id] = nil; draftReferences[id] = nil; persistDrafts()
                     }
                 }
             } else {
-                inputText = ""; pendingAttachments = []; saveDraftForActive()
+                consumeArrangement(arrangement, for: owner)
+                inputText = ""; pendingAttachments = []; pendingReferences = []; saveDraftForActive()
             }
         }
     }
@@ -142,16 +155,28 @@ extension ChatViewModel {
         }
     }
 
+    /// A custom engine factory supplies its own provider; the standard engine always requires an explicit choice.
+    func acceptsSubmittedModel(_ model: ChatModelChoice?) -> Bool {
+        guard model != nil || makeEngine != nil else {
+            errorMessage = L.string(chatModels.isEmpty ? "error.actionable.provider_missing" : "model.parameters.provider_changed")
+            return false
+        }
+        return true
+    }
+
     /// 所有用户发送方式复用附件、记忆选择与工具权限入口；只有派发时机不同。
     @discardableResult
-    func submitMessage(text: String, attachments: [URL], engineInstruction: String? = nil,
-                               sessionId: UUID?, mode: SendMode, requireCompleteSources: Bool = false) -> Bool {
+    func submitMessage(text: String, attachments: [URL], references: [ChatMessageReference] = [], engineInstruction: String? = nil,
+                       sessionId: UUID?, mode: SendMode, requireCompleteSources: Bool = false,
+                       executionSpec: TurnExecutionSpec? = nil) -> Bool {
         guard !isSendingGoalFromComposer, canAcceptSend(for: sessionId) else { return false }
+        let model = selectedChatModel(for: sessionId ?? activeSessionId)
+        guard acceptsSubmittedModel(model) else { return false }
         if let id = sessionId {
             let run = runState.current(for: id)
             if mode == .immediate {
-                let message = QueuedMessage(text: text, attachments: attachments, engineInstruction: engineInstruction,
-                    memoryExcluded: memoryExclusion(for: id), requireCompleteSources: requireCompleteSources)
+                let message = QueuedMessage(text: text, attachments: attachments, references: references, engineInstruction: engineInstruction,
+                    memoryExcluded: memoryExclusion(for: id), requireCompleteSources: requireCompleteSources, submittedModel: model, executionSpec: executionSpec)
                 guard sendQueue.requestImmediate(message, for: id, after: run?.id) else { return false }
                 consumeMemoryExclusion(for: id)
                 pauseGoalForUserTurn(in: id)
@@ -159,15 +184,15 @@ extension ChatViewModel {
                 return true
             }
             if run != nil || preparingGoalSessions.contains(id) || sendQueue.hasPending(for: id) {
-                guard enqueue(text: text, attachments: attachments, engineInstruction: engineInstruction,
-                              for: id, requireCompleteSources: requireCompleteSources) else { return false }
+                guard enqueue(text: text, attachments: attachments, references: references, engineInstruction: engineInstruction,
+                              for: id, requireCompleteSources: requireCompleteSources, submittedModel: model, executionSpec: executionSpec) else { return false }
                 pauseGoalForUserTurn(in: id)
                 drainQueue(for: id)
                 return true
             }
         }
-        return performSend(text: text, rawAttachments: attachments, engineInstruction: engineInstruction,
-                           sessionId: sessionId, requireCompleteSources: requireCompleteSources)
+        return performSend(text: text, rawAttachments: attachments, references: references, engineInstruction: engineInstruction,
+                           sessionId: sessionId, submittedModel: model, executionSpec: executionSpec, requireCompleteSources: requireCompleteSources)
     }
 
     /// 窄意图检测：必须同时出现“技能/skill”与明确的需求或创建措辞。
@@ -207,10 +232,18 @@ extension ChatViewModel {
         skillGenerationOffers[offer.sessionId] = nil
         guard submitMessage(text: offer.request, attachments: offer.attachments,
                             engineInstruction: Self.confirmedSkillGenerationInstruction,
-                            sessionId: offer.sessionId, mode: offer.sendMode) else {
+                            sessionId: offer.sessionId, mode: offer.sendMode, executionSpec: offer.arrangement?.spec) else {
             skillGenerationOffers[offer.sessionId] = offer
             return
         }
+        if let preparation = attachmentPreparations[offer.sessionId] {
+            Task { [weak self] in
+                let accepted = await preparation.value
+                guard let self, spaceScope.isCurrent, session(id: offer.sessionId) != nil else { return }
+                if accepted { consumeArrangement(offer.arrangement, for: offer.sessionId) }
+                else if skillGenerationOffers[offer.sessionId] == nil { skillGenerationOffers[offer.sessionId] = offer }
+            }
+        } else { consumeArrangement(offer.arrangement, for: offer.sessionId) }
         inputText = ""
         pendingAttachments = []
         drafts[offer.sessionId] = nil
@@ -221,6 +254,7 @@ extension ChatViewModel {
     /// 用户拒绝本次生成：关闭卡片并清掉已处理的请求。
     func dismissSkillGeneration() {
         guard let offer = activeSkillGenerationOffer else { return }
+        consumeArrangement(offer.arrangement, for: offer.sessionId)
         skillGenerationOffers[offer.sessionId] = nil
         inputText = ""
         pendingAttachments = []
@@ -235,8 +269,10 @@ extension ChatViewModel {
     func performSend(
         text: String,
         rawAttachments: [URL],
+        references: [ChatMessageReference] = [],
         engineInstruction: String? = nil,
         sessionId: UUID?,
+        submittedModel: ChatModelChoice?, executionSpec: TurnExecutionSpec? = nil,
         requireCompleteSources: Bool = false,
         memoryExcluded overrideMemoryExclusion: Bool? = nil
     ) -> Bool {
@@ -255,12 +291,12 @@ extension ChatViewModel {
         } else if let active = activeSessionId {
             targetId = active
         } else {
-            newSession()
+            newSession(providerID: submittedModel?.id)
             guard let created = activeSessionId else { return false }
             targetId = created
         }
         if rawAttachments.isEmpty {
-            return commitPreparedSend(text: text, imported: [], engineInstruction: engineInstruction, targetId: targetId,
+            return commitPreparedSend(text: text, imported: [], references: references, engineInstruction: engineInstruction, targetId: targetId, submittedModel: submittedModel, executionSpec: executionSpec,
                 exclusionOwner: exclusionOwner, memoryExcluded: memoryExcluded, consumeExclusion: overrideMemoryExclusion == nil)
         }
         let generation = sessionWriteGenerations[targetId, default: 0]
@@ -268,16 +304,18 @@ extension ChatViewModel {
         let firstTaskTicket = preparingFirstTaskSessionID == targetId || requireCompleteSources ? firstTaskPreparationID : nil
         importingURLs[targetId] = rawAttachments
         attachmentPreparations[targetId] = Task {
-            let imported = await importAttachments(rawAttachments)
+            let result = await importAttachments(rawAttachments)
             importingURLs[targetId] = nil
             attachmentPreparations[targetId] = nil
-            guard !Task.isCancelled, imported.count == rawAttachments.count, spaceScope.isCurrent,
+            guard !Task.isCancelled, spaceScope.isCurrent,
                   sessionWriteGenerations[targetId, default: 0] == generation, session(id: targetId)?.restorationToken == restoration,
                   canAcceptSend(for: targetId), runState.current(for: targetId) == nil else { return false }
-            if imported.contains(where: { $0.importWarning == true && (requireCompleteSources || [.image, .video].contains($0.mediaKind)) }) {
-                errorMessage = L.string("product.setup.sources.import_failed")
+            if !result.failures.isEmpty {
+                errorMessage = Self.attachmentImportError(result.failures)
                 return false
             }
+            let imported = result.attachments
+            guard imported.count == rawAttachments.count else { return false }
             if requireCompleteSources {
                 if startingFirstTask {
                     guard firstTaskTicket == firstTaskPreparationID, activeSessionId == targetId,
@@ -285,19 +323,26 @@ extension ChatViewModel {
                           pendingAttachments == rawAttachments else { return false }
                 }
             }
-            return commitPreparedSend(text: text, imported: imported, engineInstruction: engineInstruction, targetId: targetId,
+            return commitPreparedSend(text: text, imported: imported, references: references, engineInstruction: engineInstruction, targetId: targetId, submittedModel: submittedModel, executionSpec: executionSpec,
                 exclusionOwner: exclusionOwner, memoryExcluded: memoryExcluded, consumeExclusion: overrideMemoryExclusion == nil)
         }
         return true
     }
 
-    private func commitPreparedSend(text: String, imported: [ChatAttachment], engineInstruction: String?, targetId: UUID,
+    private func commitPreparedSend(text: String, imported: [ChatAttachment], references: [ChatMessageReference], engineInstruction: String?, targetId: UUID,
+                                    submittedModel: ChatModelChoice?, executionSpec: TurnExecutionSpec?,
                                     exclusionOwner: UUID?, memoryExcluded: Bool, consumeExclusion: Bool) -> Bool {
         for attachment in imported where attachment.importWarning == true {
             managedPastes.remove(URL(fileURLWithPath: attachment.path))
         }
         guard let idx = sessions.firstIndex(where: { $0.id == targetId }),
               sessions[idx].isMessagesLoaded else { return false }
+        // A blank draft can predate the first available configuration. Bind its first send,
+        // without changing an established session or a selection made during attachment import.
+        if sessions[idx].messages.isEmpty, sessions[idx].messageOffset == 0,
+           sessions[idx].providerID == nil, pendingProviderIDs[targetId] == nil {
+            sessions[idx].providerID = submittedModel?.id
+        }
         if imported.isEmpty { drafts[targetId] = nil }
         if consumeExclusion { consumeMemoryExclusion(for: exclusionOwner) }
 
@@ -305,11 +350,14 @@ extension ChatViewModel {
             role: .user,
             content: text,
             attachments: imported.isEmpty ? nil : imported,
-            memoryExcluded: memoryExcluded ? true : nil
+            memoryExcluded: memoryExcluded ? true : nil,
+            executionSpec: executionSpec,
+            references: references.isEmpty ? nil : references
         )
         sessions[idx].dataPolicy = sessions[idx].dataPolicy.restricted(by: TaskConstraintExtractor.detect(in: text))
         sessions[idx].messages.append(userMessage)
-        let assistant = ChatMessage(role: .assistant, content: "")
+        var assistant = ChatMessage(role: .assistant, content: "")
+        assistant.modelSnapshot = submittedModel.map { TurnModelSnapshot(provider: $0.provider) }
         sessions[idx].messages.append(assistant)
 
         let history = engineMessages(from: Array(sessions[idx].messages.dropLast(2)), mode: sessions[idx].mode)
@@ -319,7 +367,7 @@ extension ChatViewModel {
             userEngineText: userEngineText,
             history: history,
             assistantId: assistant.id,
-            attachmentSource: userMessage
+            attachmentSource: userMessage, submittedModel: submittedModel
         )
         return true
     }

@@ -43,10 +43,14 @@ struct MailMessageDetailView: View {
     var attachmentsAreLocalOnly = false
     var searchQuery = ""
     var onEnqueue: ((MailAttachment) -> Void)? = nil
+    var onAskInChat: ((MailMessage, MailBody?) -> Void)? = nil
+    var onSaveToNote: ((MailMessage, MailBody?) -> Void)? = nil
+    @State private var showFindBar = false
     @State private var findText = ""
     @State private var findRequest = UUID()
     @State private var findBackwards = false
     @State private var findMatched: Bool?
+    @FocusState private var isFindFieldFocused: Bool
 
     var body: some View {
         if let message {
@@ -67,17 +71,37 @@ struct MailMessageDetailView: View {
         VStack(alignment: .leading, spacing: 0) {
             header(message)
             Divider()
-            HStack {
-                TextField(L.string("mail.find.placeholder"), text: $findText)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { findBackwards = false; findRequest = UUID() }
-                Button { findBackwards = true; findRequest = UUID() } label: { Image(systemName: "chevron.up") }
-                    .help(L.string("mail.find.previous")).accessibilityLabel(L.string("mail.find.previous"))
-                Button { findBackwards = false; findRequest = UUID() } label: { Image(systemName: "chevron.down") }
-                    .help(L.string("mail.find.next")).accessibilityLabel(L.string("mail.find.next"))
-            }.padding(.horizontal, 14).padding(.vertical, 6).disabled(isLoadingBody || mailBody == nil)
-            if !findText.isEmpty, findMatched == false {
-                Text(L.string("mail.find.noMatch")).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14)
+            if showFindBar || !findText.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .meetIcon(.inline)
+                        .foregroundStyle(.secondary)
+                    TextField(L.string("mail.find.placeholder"), text: $findText)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($isFindFieldFocused)
+                        .onSubmit { findBackwards = false; findRequest = UUID() }
+                    Button { findBackwards = true; findRequest = UUID() } label: { Image(systemName: "chevron.up") }
+                        .help(L.string("mail.find.previous")).accessibilityLabel(L.string("mail.find.previous"))
+                    Button { findBackwards = false; findRequest = UUID() } label: { Image(systemName: "chevron.down") }
+                        .help(L.string("mail.find.next")).accessibilityLabel(L.string("mail.find.next"))
+                    Button {
+                        findText = ""
+                        findMatched = nil
+                        showFindBar = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .meetIcon(.inline)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L.string("common.close"))
+                    .accessibilityLabel(L.string("common.close"))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .disabled(isLoadingBody || mailBody == nil)
+                if !findText.isEmpty, findMatched == false {
+                    Text(L.string("mail.find.noMatch")).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.bottom, 4)
+                }
             }
 
             if isLoadingBody {
@@ -123,11 +147,12 @@ struct MailMessageDetailView: View {
                     }.padding(.horizontal, 14).padding(.bottom, 8)
                 }
             } else {
-                ContentUnavailableView(
-                    L.string("mail.bodyUnavailable"),
-                    systemImage: "doc.questionmark"
-                )
-                Button(L.string("product.mail.body.retry"), action: onRetryBody)
+                ContentUnavailableView {
+                    Label(L.string("mail.bodyUnavailable"), systemImage: "doc.questionmark")
+                } actions: {
+                    Button(L.string("product.mail.body.retry"), action: onRetryBody)
+                        .buttonStyle(.borderedProminent)
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
@@ -137,10 +162,18 @@ struct MailMessageDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear { findText = searchQuery }
-        .onChange(of: searchQuery) { _, value in findText = value }
+        .onAppear {
+            findText = searchQuery
+            if !searchQuery.isEmpty { showFindBar = true }
+        }
+        .onChange(of: searchQuery) { _, value in
+            findText = value
+            if !value.isEmpty { showFindBar = true }
+        }
         .onChange(of: message.id) { _, _ in
-            findText = searchQuery; findMatched = nil; findRequest = UUID()
+            findText = searchQuery
+            showFindBar = !searchQuery.isEmpty
+            findMatched = nil; findRequest = UUID()
             attachmentRequest = UUID(); previewURL = nil
         }
         .onChange(of: findText) { _, _ in findMatched = nil; findBackwards = false; findRequest = UUID() }
@@ -289,6 +322,51 @@ struct MailMessageDetailView: View {
                     .accessibilityLabel(L.string("mail.action.move"))
                 }
 
+                Button {
+                    showFindBar.toggle()
+                    if showFindBar {
+                        isFindFieldFocused = true
+                    } else {
+                        findText = ""
+                        findMatched = nil
+                    }
+                } label: {
+                    Label(L.string("mail.find.toggle"), systemImage: "magnifyingglass")
+                        .frame(minWidth: 28, minHeight: 28)
+                        .contentShape(Rectangle())
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(isLoadingBody || mailBody == nil)
+                .help(L.string("mail.find.toggle"))
+                .accessibilityLabel(L.string("mail.find.toggle"))
+
+                if onAskInChat != nil || onSaveToNote != nil {
+                    Menu {
+                        if let onAskInChat {
+                            Button {
+                                onAskInChat(message, mailBody)
+                            } label: {
+                                Label(L.string("mail.action.askInChat"), systemImage: "bubble.left.and.bubble.right")
+                            }
+                        }
+                        if let onSaveToNote {
+                            Button {
+                                onSaveToNote(message, mailBody)
+                            } label: {
+                                Label(L.string("mail.action.saveToNote"), systemImage: "note.text.badge.plus")
+                            }
+                        }
+                    } label: {
+                        Label(L.string("mail.action.handoff"), systemImage: "arrow.up.forward.square")
+                            .frame(minWidth: 28, minHeight: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help(L.string("mail.action.handoff"))
+                    .accessibilityLabel(L.string("mail.action.handoff"))
+                }
+
                 Button(role: .destructive) {
                     onDelete(message)
                 } label: {
@@ -362,7 +440,7 @@ struct MailMessageDetailView: View {
             ForEach(attachments) { attachment in
                 HStack(spacing: 6) {
                     Image(systemName: "paperclip")
-                        .font(MeetTypography.caption)
+                        .meetIcon(.inline)
                         .foregroundStyle(.secondary)
                     if downloadingAttachments.contains(attachment.id) {
                         ProgressView().controlSize(.mini)

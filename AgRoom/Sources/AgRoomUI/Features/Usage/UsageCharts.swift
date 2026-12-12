@@ -53,43 +53,62 @@ private struct UsageChartCard<Content: View>: View {
     }
 }
 
+private enum UsageSeriesPalette {
+    /// 输入与输出采用不同色相与明度，避免仅靠单色透明度在高对比度或色弱环境下混淆。
+    static let input = Color.teal
+    static let output = Color.indigo
+}
+
 struct UsageTrendChart: View {
     let stats: UsageStats
     let interval: DateInterval?
     @State private var selectedDate: Date?
     var body: some View {
         let buckets = UsageChartData.trend(stats, interval: interval)
+        let selectedBucket = selectedDate.flatMap { date in
+            buckets.last(where: { $0.start <= date && date < $0.end })
+        }
         UsageChartCard(title: "usage.trend", subtitle: "usage.chart.trend.desc") {
             if stats.totalTokens == 0 || buckets.isEmpty {
                 Text(L.string("settings.usage.empty")).foregroundStyle(.secondary)
             } else {
-                Chart(buckets) { bucket in
-                    let padding = bucket.end.timeIntervalSince(bucket.start) * 0.15
-                    RectangleMark(xStart: .value(L.string("usage.request.time"), bucket.start.addingTimeInterval(padding)),
-                                  xEnd: .value(L.string("usage.request.time"), bucket.end.addingTimeInterval(-padding)),
-                                  yStart: .value("Tokens", 0), yEnd: .value("Tokens", bucket.input))
-                        .foregroundStyle(by: .value(L.string("usage.chart.series"), L.string("settings.usage.input")))
-                        .accessibilityLabel(AppDate.dateString(from: bucket.start))
-                        .accessibilityValue(L.format("usage.total.breakdown", bucket.input.formatted(), bucket.output.formatted()))
-                    RectangleMark(xStart: .value(L.string("usage.request.time"), bucket.start.addingTimeInterval(padding)),
-                                  xEnd: .value(L.string("usage.request.time"), bucket.end.addingTimeInterval(-padding)),
-                                  yStart: .value("Tokens", bucket.input), yEnd: .value("Tokens", bucket.input + bucket.output))
-                        .foregroundStyle(by: .value(L.string("usage.chart.series"), L.string("settings.usage.output")))
+                Chart {
+                    ForEach(buckets) { bucket in
+                        let padding = bucket.end.timeIntervalSince(bucket.start) * 0.15
+                        RectangleMark(xStart: .value(L.string("usage.request.time"), bucket.start.addingTimeInterval(padding)),
+                                      xEnd: .value(L.string("usage.request.time"), bucket.end.addingTimeInterval(-padding)),
+                                      yStart: .value("Tokens", 0), yEnd: .value("Tokens", bucket.input))
+                            .foregroundStyle(by: .value(L.string("usage.chart.series"), L.string("settings.usage.input")))
+                            .accessibilityLabel(AppDate.dateString(from: bucket.start))
+                            .accessibilityValue(L.format("usage.total.breakdown", bucket.input.formatted(), bucket.output.formatted()))
+                        RectangleMark(xStart: .value(L.string("usage.request.time"), bucket.start.addingTimeInterval(padding)),
+                                      xEnd: .value(L.string("usage.request.time"), bucket.end.addingTimeInterval(-padding)),
+                                      yStart: .value("Tokens", bucket.input), yEnd: .value("Tokens", bucket.input + bucket.output))
+                            .foregroundStyle(by: .value(L.string("usage.chart.series"), L.string("settings.usage.output")))
+                    }
+                    if let selectedBucket {
+                        let midpoint = selectedBucket.start.addingTimeInterval(
+                            selectedBucket.end.timeIntervalSince(selectedBucket.start) * 0.5
+                        )
+                        RuleMark(x: .value(L.string("usage.request.time"), midpoint))
+                            .foregroundStyle(Color.primary.opacity(0.35))
+                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    }
                 }
                 .chartXScale(domain: buckets[0].start...buckets[buckets.count - 1].end)
                 .chartForegroundStyleScale(domain: [L.string("settings.usage.input"), L.string("settings.usage.output")],
-                                           range: [Color.accentColor.opacity(0.45), Color.accentColor])
+                                           range: [UsageSeriesPalette.input, UsageSeriesPalette.output])
                 .chartXAxis { AxisMarks(values: .automatic(desiredCount: 5)) }
                 .chartYAxis { AxisMarks(position: .leading) }
                 .chartXSelection(value: $selectedDate)
                 .frame(height: 220)
                 .environment(\.locale, Locale(identifier: LanguageManager.shared.activeLanguageCode))
-                if let selectedDate, let bucket = buckets.last(where: { $0.start <= selectedDate && selectedDate < $0.end }) {
+                if let bucket = selectedBucket {
                     Text(AppDate.dateString(from: bucket.start) + " – " + AppDate.dateString(from: bucket.end.addingTimeInterval(-1)) + " · "
                          + L.format("usage.total.breakdown", bucket.input.formatted(), bucket.output.formatted()))
                         .font(MeetTypography.secondary).monospacedDigit()
                 } else {
-                    Text(L.string("usage.chart.select")).font(MeetTypography.secondary).foregroundStyle(.secondary)
+                    Text(L.string("usage.chart.select")).font(MeetTypography.secondary).foregroundStyle(NavigationAppearance.supportingText)
                 }
             }
         }
@@ -104,6 +123,20 @@ struct UsageModelChart: View {
             if groups.isEmpty {
                 Text(L.string("settings.usage.empty")).foregroundStyle(.secondary)
             } else {
+                HStack(spacing: 14) {
+                    HStack(spacing: 5) {
+                        Circle().fill(UsageSeriesPalette.input).frame(width: 8, height: 8)
+                        Text(L.string("settings.usage.input"))
+                            .font(MeetTypography.secondary)
+                            .foregroundStyle(NavigationAppearance.supportingText)
+                    }
+                    HStack(spacing: 5) {
+                        Circle().fill(UsageSeriesPalette.output).frame(width: 8, height: 8)
+                        Text(L.string("settings.usage.output"))
+                            .font(MeetTypography.secondary)
+                            .foregroundStyle(NavigationAppearance.supportingText)
+                    }
+                }
                 let peak = max(1, groups.map { $0.input + $0.output }.max() ?? 1)
                 ForEach(groups) { group in
                     VStack(alignment: .leading, spacing: MeetSpacing.sm) {
@@ -112,21 +145,21 @@ struct UsageModelChart: View {
                                 Text(group.model.isEmpty ? L.string("usage.model.unknown") : group.model)
                                     .font(MeetTypography.listTitle).lineLimit(1).help(group.model)
                                 Text(group.providerName ?? L.string("usage.provider.unknown"))
-                                    .font(MeetTypography.secondary).foregroundStyle(.secondary)
+                                    .font(MeetTypography.secondary).foregroundStyle(NavigationAppearance.supportingText)
                             }
                             Spacer()
                             Text((group.input + group.output).formatted()).monospacedDigit()
                         }
                         GeometryReader { geometry in
                             HStack(spacing: 0) {
-                                Rectangle().fill(Color.accentColor.opacity(0.45))
+                                Rectangle().fill(UsageSeriesPalette.input)
                                     .frame(width: geometry.size.width * Double(group.input) / Double(peak))
-                                Rectangle().fill(Color.accentColor)
+                                Rectangle().fill(UsageSeriesPalette.output)
                                     .frame(width: geometry.size.width * Double(group.output) / Double(peak))
                             }.clipShape(RoundedRectangle(cornerRadius: 3))
                         }.frame(height: 10)
                         Text(L.format("usage.total.breakdown", group.input.formatted(), group.output.formatted()))
-                            .font(MeetTypography.secondary).foregroundStyle(.secondary)
+                            .font(MeetTypography.secondary).foregroundStyle(NavigationAppearance.supportingText)
                     }
                     .accessibilityElement(children: .combine)
                 }

@@ -56,39 +56,68 @@ extension ChatViewModel {
         guard let run = runState.accept(runID) else { return }
         run.trace.append(entry)
         refreshContextReport(run: run)
-        // 轨迹按会话归属：A 的轨迹写入 A 的面板，不覆盖正在查看的 B
-        tracePanelBySession[run.sessionID, default: TracePanelContent(messageID: run.messageID, trace: [])].trace.append(entry)
+        // The user may be inspecting an earlier answer in the same session. Its receipts are immutable.
+        if tracePanelBySession[run.sessionID] == nil {
+            tracePanelBySession[run.sessionID] = TracePanelContent(messageID: run.messageID, trace: run.trace)
+        } else if tracePanelBySession[run.sessionID]?.messageID == run.messageID {
+            tracePanelBySession[run.sessionID]?.trace.append(entry)
+        }
         // 每轮工具调用后刷新用量快照：输入栏累计 Token 随工具循环持续累加
         refreshLiveTokenUsage(run: run)
     }
 
-    /// 正文增量：校验运行身份后才计入本运行的缓冲（旧运行的迟到增量直接丢弃）
+    /// 多智体任务启动：立即记录可观察任务 ID，让流式气泡与右侧协作面板无需等 `team_run` 终态即可展示实时 Worker 进展。
+    func handleTeamTaskStarted(_ taskID: UUID, runID: ChatRunID) {
+        guard let run = runState.accept(runID) else { return }
+        liveTeamTaskIDByMessage[run.messageID] = taskID
+        if let loc = locate(run.messageID) {
+            var report = sessions[loc.sessionIndex].messages[loc.messageIndex].contextReport ?? RequestContextReport()
+            report.teamTaskID = taskID
+            sessions[loc.sessionIndex].messages[loc.messageIndex].contextReport = report
+        }
+        if tracePanelBySession[run.sessionID] == nil {
+            tracePanelBySession[run.sessionID] = TracePanelContent(messageID: run.messageID, trace: run.trace)
+        }
+    }
+
+    private static let streamFlushInterval: Duration = .milliseconds(150)
+
+    /// 手动冲刷、切换运行和移交均可取消等待。唤醒后重新检查所有权，避免旧任务消费新缓冲。
+    private func delayedFlush(for run: ChatRunContext,
+                              apply: @escaping @MainActor (ChatViewModel, ChatRunContext) -> Void) -> Task<Void, Never> {
+        Task { [weak self, weak run] in
+            do { try await Task.sleep(for: Self.streamFlushInterval) }
+            catch { return }
+            guard !Task.isCancelled, let self, let run, self.runState.isCurrent(run),
+                  !run.isHandingOff, !run.hasFinalResponse else { return }
+            apply(self, run)
+        }
+    }
+
     func handleStreamDelta(_ delta: String, runID: ChatRunID) {
         guard !delta.isEmpty, let run = runState.accept(runID), !run.hasFinalResponse else { return }
         run.streamBuffer += delta
-        guard Date().timeIntervalSince(run.lastDeltaFlush) >= 0.15 else {
-            // 距上次写回太近：合并缓冲，安排一次延迟冲刷
-            if !run.deltaFlushScheduled {
-                run.deltaFlushScheduled = true
-                Task { [weak self, weak run] in
-                    try? await Task.sleep(for: .milliseconds(150))
-                    guard let self, let run else { return }
-                    self.flushStreamDelta(run: run)
+        if let last = run.lastDeltaFlush, ContinuousClock.now - last < Self.streamFlushInterval {
+            if run.deltaFlushTask == nil {
+                run.deltaFlushTask = delayedFlush(for: run) { model, current in
+                    current.deltaFlushTask = nil
+                    model.flushStreamDelta(run: current)
                 }
             }
-            return
+        } else {
+            flushStreamDelta(run: run)
         }
-        flushStreamDelta(run: run)
     }
 
     /// 冲刷本运行的正文缓冲：只写自己 messageID 对应的消息，旧运行不会写错新消息
     func flushStreamDelta(run: ChatRunContext) {
-        run.deltaFlushScheduled = false
+        run.deltaFlushTask?.cancel()
+        run.deltaFlushTask = nil
         guard !run.isHandingOff else { run.streamBuffer = ""; return }
         guard !run.streamBuffer.isEmpty else { return }
         let chunk = run.streamBuffer
         run.streamBuffer = ""
-        run.lastDeltaFlush = Date()
+        run.lastDeltaFlush = .now
         guard let loc = locate(run.messageID) else { return }
         run.streaming.append(text: chunk, base: sessions[loc.sessionIndex].messages[loc.messageIndex])
         // 流式节奏同步刷新用量快照（本轮模型请求的输入/输出已在引擎侧累计）
@@ -98,13 +127,12 @@ extension ChatViewModel {
     }
 
     private func scheduleStreamingSave(_ run: ChatRunContext) {
-        // 轮中周期落盘：距上次持久化超过 8 秒 → 静默保存当前进度
-        if run.lastStreamPersist.map({ Date().timeIntervalSince($0) >= 8 }) ?? true {
-            run.lastStreamPersist = Date()
-            Task { [weak self, weak run] in
-                guard let self, let run, !run.isHandingOff else { return }
-                await self.persistSession(containing: run.messageID, unlessHandedOff: run)
-            }
+        let now = ContinuousClock.now
+        if let last = run.lastStreamPersist, now - last < .seconds(8) { return }
+        run.lastStreamPersist = now
+        Task { [weak self, weak run] in
+            guard let self, let run, self.runState.isCurrent(run), !run.isHandingOff, !run.hasFinalResponse else { return }
+            await self.persistSession(containing: run.messageID, unlessHandedOff: run)
         }
     }
 
@@ -113,17 +141,16 @@ extension ChatViewModel {
     func handleReasoningDelta(_ delta: String, runID: ChatRunID) {
         guard !delta.isEmpty, let run = runState.accept(runID), !run.hasFinalResponse else { return }
         run.reasoningBuffer += delta
-        guard !run.reasoningFlushScheduled else { return }
-        run.reasoningFlushScheduled = true
-        Task { [weak self, weak run] in
-            try? await Task.sleep(for: .milliseconds(150))
-            guard let self, let run else { return }
-            self.flushReasoningDelta(run: run)
+        guard run.reasoningFlushTask == nil else { return }
+        run.reasoningFlushTask = delayedFlush(for: run) { model, current in
+            current.reasoningFlushTask = nil
+            model.flushReasoningDelta(run: current)
         }
     }
 
     func flushReasoningDelta(run: ChatRunContext) {
-        run.reasoningFlushScheduled = false
+        run.reasoningFlushTask?.cancel()
+        run.reasoningFlushTask = nil
         guard !run.isHandingOff else { run.reasoningBuffer = ""; return }
         guard !run.reasoningBuffer.isEmpty else { return }
         let chunk = run.reasoningBuffer

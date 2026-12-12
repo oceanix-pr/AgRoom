@@ -253,6 +253,14 @@ struct ChatRunID: Hashable, Sendable {
 /// 旧运行的收尾只清理自己的上下文；新运行建立后旧上下文不再持有任何全局状态
 @MainActor
 final class ChatRunContext {
+    var interactions: ForegroundInteractions?
+    private(set) var interactionAccessRevoked = false
+    func endInteractions() {
+        interactionAccessRevoked = true
+        interactions?.revoke()
+        engine?.discardTransientObservations()
+        interactions = nil
+    }
     let streaming = StreamingMessageBuffer()
     let id: ChatRunID
     /// 本轮归属空间（写回/移交时指明空间库）
@@ -299,13 +307,22 @@ final class ChatRunContext {
 
     /// 正文增量缓冲（模型 token 频率远高于渲染需求，150ms 合并一次写回）
     var streamBuffer = ""
-    var lastDeltaFlush = Date.distantPast
-    var deltaFlushScheduled = false
-    /// 轮中周期落盘时间戳：流式写回每 8 秒静默持久化一次
-    var lastStreamPersist: Date?
-    /// 推理增量缓冲（思考型模型）
+    var lastDeltaFlush: ContinuousClock.Instant?
+    var deltaFlushTask: Task<Void, Never>?
+    /// 轮中周期落盘与渲染节流均按单调时钟计时。
+    var lastStreamPersist: ContinuousClock.Instant?
     var reasoningBuffer = ""
-    var reasoningFlushScheduled = false
+    var reasoningFlushTask: Task<Void, Never>?
+
+    func discardPendingDeltas() {
+        deltaFlushTask?.cancel()
+        reasoningFlushTask?.cancel()
+        deltaFlushTask = nil
+        reasoningFlushTask = nil
+        streamBuffer = ""
+        reasoningBuffer = ""
+    }
+
     /// 终态已用完整记录覆盖预览，迟到增量不得再次追加。
     var hasFinalResponse = false
     /// 取消或失败已经进入保存收尾，不能再次取消其保存任务。
@@ -354,6 +371,9 @@ final class ChatRunState {
 
     /// 开始一轮运行（新发送 / 挂起后原地续跑）。同一会话只保留最新运行
     func begin(_ run: ChatRunContext) {
+        if let previous = runsBySession[run.sessionID], previous !== run {
+            previous.discardPendingDeltas()
+        }
         run.isStreaming = true
         runsBySession[run.sessionID] = run
     }
@@ -375,7 +395,7 @@ final class ChatRunState {
         guard isCurrent(run) else { return false }
         run.engine = nil
         run.isStreaming = false
-        runsBySession[run.sessionID] = nil
+        clear(for: run.sessionID)
         return true
     }
 
@@ -390,7 +410,7 @@ final class ChatRunState {
 
     /// 立即清空指定会话的运行身份（停止 / 删除会话）：不等被取消任务收尾
     func clear(for sessionId: UUID) {
-        runsBySession[sessionId] = nil
+        runsBySession.removeValue(forKey: sessionId)?.discardPendingDeltas()
     }
 }
 
@@ -496,6 +516,60 @@ public final class ChatRunRegistry {
         liveModels.reduce(0) { $0 + $1.activeHandoffableRunCount }
     }
 
+    public enum QuitResult: Equatable {
+        case ready, cancelled, uncertainHandoff, relayFailed
+    }
+
+    /// Ask before transferring any ownership, so cancelling the first prompt
+    /// leaves all local work intact. Only stop runs that remain in the App.
+    public func prepareForQuit(
+        stopTimeout: Duration = .seconds(5),
+        confirmStop: ([String]) -> Bool,
+        confirmUnfinished: () -> Bool,
+        ensureRelay: (Int) async -> Bool
+    ) async -> QuitResult {
+        let models = liveModels
+        let blockers = models.flatMap { $0.quitBlockerLines() }
+        let approved = !blockers.isEmpty
+        if approved && !confirmStop(blockers) { return .cancelled }
+
+        let handedOff = handoffAllAndCancel()
+        guard !hasUncertainHandoffClaims else { return .uncertainHandoff }
+        let remaining = liveModels
+        if !approved && remaining.contains(where: { $0.hasLocalQuitWork }) {
+            guard confirmStop(remaining.flatMap { $0.quitBlockerLines(includingRemainingRuns: true) })
+            else { return .cancelled }
+        }
+
+        // Keep models alive through terminal saves, even after finishRun
+        // removes their registry entries. Do not dispatch the next queued turn.
+        for model in remaining { model.isPreparingToQuit = true }
+        var quitting = false
+        defer {
+            if !quitting {
+                for model in remaining { model.isPreparingToQuit = false }
+            }
+        }
+        for model in remaining { model.stopLocalWorkForQuit() }
+        let deadline = ContinuousClock.now + stopTimeout
+        guard await ensureRelay(handedOff) else { return .relayFailed }
+
+        // A cancelled tool may ignore cancellation. Never await its task
+        // unconditionally or let it hold the AppKit termination reply forever.
+        while remaining.contains(where: { $0.hasLocalQuitWork }), ContinuousClock.now < deadline {
+            do { try await Task.sleep(for: .milliseconds(50)) }
+            catch { return .cancelled }
+        }
+        guard !hasUncertainHandoffClaims else { return .uncertainHandoff }
+        // Recheck after READY, including work that started during the wait.
+        let unfinished = (remaining + liveModels).contains {
+            $0.hasLocalQuitWork || !$0.persistFailuresBySession.isEmpty || !$0.pendingGoalReceipts.isEmpty
+        }
+        guard !unfinished || confirmUnfinished() else { return .cancelled }
+        quitting = true
+        return .ready
+    }
+
     @ObservationIgnored private var attachmentSweeps = Set<AppSpace>()
     public func sweepConversationAttachments() {
         for model in liveModels where model.observesHostServices && model.isLoaded && model.spaceScope.isCurrent {
@@ -557,6 +631,16 @@ public final class ChatRunRegistry {
                                           archiveIdle: state.2, whileStable: { stability.isStable })
                 } catch { HubLogger.shared.warning("Conversation attachment sweep deferred") }
             }.value
+        }
+    }
+
+    func revokeInteractions(in space: AppSpace) {
+        for model in liveModels where model.space == space { model.revokeForegroundInteractions() }
+    }
+
+    func revokeDesktop(in space: AppSpace) {
+        for model in liveModels where model.space == space {
+            for run in model.runState.allRuns where run.interactions?.desktopEnabled == true { run.endInteractions() }
         }
     }
 

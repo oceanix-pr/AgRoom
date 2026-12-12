@@ -6,7 +6,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Execution goals", .serialized)
+@Suite("Execution goals", .serialized, .appKitHost)
 struct GoalTests {
     private func queue() throws -> DatabaseQueue {
         let queue = try DatabaseQueue(); try DatabaseBootstrap.prepareSpace(queue); return queue

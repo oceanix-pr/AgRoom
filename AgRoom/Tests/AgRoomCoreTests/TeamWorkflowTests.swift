@@ -83,6 +83,36 @@ struct TeamWorkflowTests {
         #expect(await handoffs.statuses.last == .completed)
     }
 
+    @Test("Confirmed custom joint review exchanges both critiques and rechecks the same revision without sibling leakage")
+    func jointReviewHandoffs() async throws {
+        let draft = TeamSubtask(title: "Draft", objective: "Produce versioned draft")
+        let reviewA = TeamSubtask(title: "Review A", objective: "Review draft independently", role: .reviewer, dependsOn: [draft.id])
+        let reviewB = TeamSubtask(title: "Review B", objective: "Review draft independently", role: .reviewer, dependsOn: [draft.id])
+        let revision = TeamSubtask(title: "Revision", objective: "Respond to each finding and produce a complete revision",
+            dependsOn: [reviewA.id, reviewB.id])
+        let finalA = TeamSubtask(title: "Recheck A", objective: "Approve or dispute the exact revision artifact version", role: .reviewer, dependsOn: [revision.id])
+        let finalB = TeamSubtask(title: "Recheck B", objective: "Approve or dispute the exact revision artifact version", role: .reviewer, dependsOn: [revision.id])
+        let tasks = [draft, reviewA, reviewB, revision, finalA, finalB]
+        let a = UUID(), b = UUID()
+        let spec = TurnExecutionSpec.team(.custom, [
+            .init(agentID: a), .init(agentID: a, role: .reviewer, predecessors: [0]),
+            .init(agentID: b, role: .reviewer, predecessors: [0]), .init(agentID: a, predecessors: [1, 2]),
+            .init(agentID: a, role: .reviewer, predecessors: [3]), .init(agentID: b, role: .reviewer, predecessors: [3])])
+        let plan = try spec.binding(TeamPlan(goal: "Joint review with bounded rechecks", subtasks: tasks, workflow: .custom))
+        let handoffs = WorkflowHandoffs()
+        let report = try await TeamRunTool(factory: WorkflowFactory(handoffs: handoffs), verifier: WorkflowVerifier()).run(plan: plan, parentTaskID: nil)
+        #expect(report.status == .completed)
+        #expect(await handoffs.inputs[reviewA.id] == [draft.id])
+        #expect(await handoffs.inputs[reviewB.id] == [draft.id])
+        #expect(await handoffs.inputs[revision.id] == [draft.id, reviewA.id, reviewB.id])
+        let revisedInputs: Set<UUID> = [draft.id, reviewA.id, reviewB.id, revision.id]
+        #expect(await handoffs.inputs[finalA.id] == revisedInputs)
+        #expect(await handoffs.inputs[finalB.id] == revisedInputs)
+        #expect(await handoffs.starts.count == tasks.count)
+        #expect(!plan.allowsFileWrites(for: reviewA) && !plan.allowsFileWrites(for: finalB))
+        // Successful execution/handoffs alone do not establish semantic agreement.
+    }
+
     @Test("Invalid workflow graphs fail before any worker starts", arguments: [TeamWorkflow.parallel, .pipeline, .review])
     func rejectsInvalidGraph(workflow: TeamWorkflow) async throws {
         let first = TeamSubtask(title: "First", objective: "First")
@@ -159,17 +189,21 @@ struct TeamWorkflowTests {
         #expect(with.map(\.text).joined().contains("team_read_artifact"))
     }
 
-    @Test("Independent verification receives complete staged outputs and unambiguous final-stage ownership")
-    func completeStageVerification() async throws {
+    @Test("Independent verification receives complete staged outputs including custom reviews", arguments: [TeamWorkflow.review, .custom])
+    func completeStageVerification(workflow: TeamWorkflow) async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [WorkflowVerifierProtocol.self]
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
         let provider = CloudProvider(config: .init(name: "Synthetic", endpoint: "http://localhost/verify", model: "test"),
             apiKey: "synthetic", session: session)
-        let plan = try TeamPlan(goal: "Revise the draft", subtasks: [
+        var plan = try TeamPlan(goal: "Revise the draft", subtasks: [
             .init(title: "Report", objective: "Draft"), .init(title: "Report", objective: "Review"),
-            .init(title: "Report", objective: "Revise")], workflow: .review).preparingWorkflow()
+            .init(title: "Report", objective: "Revise")], workflow: workflow).preparingWorkflow()
+        if workflow == .custom {
+            plan.subtasks[1].dependsOn = [plan.subtasks[0].id]
+            plan.subtasks[2].dependsOn = [plan.subtasks[1].id]
+        }
         let artifacts = plan.subtasks.enumerated().map { index, stage in
             TeamArtifact(taskID: UUID(), subtaskID: stage.id, kind: "report", title: "Report",
                 content: index == 2 ? String(repeating: "x", count: 4_000) + "COMPLETE_FINAL_TAIL" : "EARLIER_DRAFT_ISSUE",

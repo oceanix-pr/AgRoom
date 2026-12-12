@@ -30,30 +30,39 @@ public protocol WebSearchChannel: Sendable {
 /// 拿不到结果链接，故此处独立解析（链接 + 标题 + 摘要）。
 public struct DuckDuckGoSearchChannel: WebSearchChannel {
 
-    private struct Cache {
+    fileprivate struct Cache {
         var generation: UInt64 = 0
         var entries: [String: (date: Date, results: [WebSearchResult])] = [:]
     }
-    private static let caches = Mutex<[AppSpace: Cache]>([:])
+    final class CacheStore: Sendable {
+        static let shared = CacheStore()
+        fileprivate let caches = Mutex<[AppSpace: Cache]>([:])
+        func clear(space: AppSpace) {
+            caches.withLock {
+                $0[space, default: Cache()].generation &+= 1
+                $0[space]?.entries.removeAll()
+            }
+        }
+    }
+    private let cacheStore: CacheStore
     private static let perQueryLimit = 8
     private let space: AppSpace?
     private let pool: ScopedHTTPTransportPool
     public init(space: AppSpace?) { self.init(space: space, pool: .shared) }
-    init(space: AppSpace?, pool: ScopedHTTPTransportPool) { self.space = space; self.pool = pool }
-
-    static func clear(space: AppSpace) {
-        caches.withLock {
-            $0[space, default: Cache()].generation &+= 1
-            $0[space]?.entries.removeAll()
-        }
+    init(space: AppSpace?, pool: ScopedHTTPTransportPool, cacheStore: CacheStore = .shared) {
+        self.space = space
+        self.pool = pool
+        self.cacheStore = cacheStore
     }
+
+    static func clear(space: AppSpace) { CacheStore.shared.clear(space: space) }
 
     public func search(query: String) async -> [WebSearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
         guard !Task.isCancelled else { return [] }
-        let (generation, cached): (UInt64, [WebSearchResult]?) = Self.caches.withLock { caches in
+        let (generation, cached): (UInt64, [WebSearchResult]?) = cacheStore.caches.withLock { caches in
             guard let space, let cache = caches[space] else { return (0, nil) }
             let entry = cache.entries[trimmed]
             return (cache.generation, entry.flatMap { Date().timeIntervalSince($0.date) < 600 ? $0.results : nil })
@@ -80,7 +89,7 @@ public struct DuckDuckGoSearchChannel: WebSearchChannel {
             ?? ""
         let results = Array(Self.parseResults(from: html).prefix(Self.perQueryLimit))
         if let space {
-            Self.caches.withLock { caches in
+            cacheStore.caches.withLock { caches in
                 guard caches[space]?.generation ?? 0 == generation else { return }
                 if caches[space] == nil { caches[space] = Cache() }
                 if caches[space]!.entries.count >= 30,

@@ -10,6 +10,7 @@ struct ScriptApprovalCard: View {
     let onDecision: (ConfirmationDecision) -> Void
 
     @State private var duration: ConfirmationRequirement.ApprovalDuration = .once
+    @State private var showScopeDetails = false
 
     private var requirement: ConfirmationRequirement {
         pending.requirement ?? ConfirmationRequirement(kind: .normal, scope: .tool)
@@ -23,10 +24,14 @@ struct ScriptApprovalCard: View {
     private var isHost: Bool {
         [.hostCommand, .hostBuild, .hostLanguageService].contains(presentation.executionKind)
     }
+    private var hasElevatedRisk: Bool {
+        isHost || isHard || !presentation.resourceAccess.verified || presentation.network.allowed
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+            riskSummaryBadges
             Text(isRemoteMCP ? L.string("mcp.approval.summary") : ConfirmationSummary.text(
                 tool: pending.toolName, arguments: pending.argumentsDisplay, preview: pending.changePreview
             ))
@@ -42,14 +47,25 @@ struct ScriptApprovalCard: View {
                 Text(L.string("mcp.approval.scope"))
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                resourceSection
-                capabilitySection
-            }
-
-            if !presentation.constraintSources.isEmpty {
-                Text(L.format("permissions.constraints.title", constraintText))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                if !presentation.resourceAccess.verified {
+                    Label(L.string("permissions.capability.unverified"), systemImage: "questionmark.diamond")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                }
+                DisclosureGroup(L.string("permissions.scope.details"), isExpanded: $showScopeDetails) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        resourceSection
+                        capabilitySection
+                        if !presentation.constraintSources.isEmpty {
+                            Text(L.format("permissions.constraints.title", constraintText))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
             }
 
             if let preview = pending.changePreview {
@@ -74,12 +90,49 @@ struct ScriptApprovalCard: View {
         )
         .padding(.horizontal, 16)
         .padding(.bottom, 6)
+        .onAppear {
+            showScopeDetails = hasElevatedRisk
+        }
         .onChange(of: pending.argumentsDisplay) { _, _ in
             duration = .once
+            showScopeDetails = hasElevatedRisk
         }
         .onChange(of: availableDurations) { _, newValue in
             if !newValue.contains(duration) { duration = .once }
         }
+    }
+
+    private var riskSummaryBadges: some View {
+        let access = isHost ? ToolApprovalPresentation.ResourceAccess.host : presentation.resourceAccess
+        let canWrite = !access.writable.isEmpty
+        return HStack(spacing: 6) {
+            riskBadge(
+                icon: isHost ? "desktopcomputer" : (isRemoteMCP ? "cloud" : "lock.shield"),
+                text: executionKindText,
+                tint: isHost ? .red : (isRemoteMCP ? .orange : .green)
+            )
+            if !isRemoteMCP {
+                riskBadge(
+                    icon: canWrite ? "pencil.line" : "eye",
+                    text: L.string(canWrite ? (isHost ? "permissions.badge.host_write" : "permissions.badge.write") : "permissions.badge.read_only"),
+                    tint: canWrite ? (isHost ? .red : .orange) : .green
+                )
+                riskBadge(
+                    icon: presentation.network.allowed ? "network" : "wifi.slash",
+                    text: L.string(presentation.network.allowed ? "permissions.badge.network_on" : "permissions.badge.network_off"),
+                    tint: presentation.network.allowed ? .orange : .green
+                )
+            }
+        }
+    }
+
+    private func riskBadge(icon: String, text: String, tint: Color) -> some View {
+        Label(text, systemImage: icon)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.12), in: Capsule())
     }
 
     private var cardTint: Color { isHard || isHost ? .red : .orange }
@@ -141,11 +194,6 @@ struct ScriptApprovalCard: View {
             resourceRow("permissions.scope.temporary", presentation.resourceAccess.temporary)
             if let container = presentation.resourceAccess.executorContainer, !container.isEmpty {
                 resourceRow("permissions.scope.container", [container])
-            }
-            if !presentation.resourceAccess.verified {
-                Label(L.string("permissions.capability.unverified"), systemImage: "questionmark.diamond")
-                    .font(.caption2)
-                    .foregroundColor(.orange)
             }
         }
     }

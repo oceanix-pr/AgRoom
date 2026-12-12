@@ -1,0 +1,4 @@
+// Single source of truth for AgRoom release version and build number.
+// Updated via ./bump_version.sh, scripts/package.sh, or Release/Archive builds.
+MARKETING_VERSION = 1.1.2
+CURRENT_PROJECT_VERSION = 54

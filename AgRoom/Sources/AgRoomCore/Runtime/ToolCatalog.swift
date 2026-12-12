@@ -70,14 +70,14 @@ final class ToolCatalog: @unchecked Sendable {
     static let codingCore: Set<String> = [
         "project_inspect", "repo_search", "repo_changes", "files_list", "files_read", "files_read_range",
         "files_write", "files_edit", "files_apply_changes", "files_mkdir", "files_move",
-        "project_build", "coding_task_read", "coding_task_update", "ask_user", "shell_run", "python_execute",
+        "project_build", "coding_task_read", "coding_task_update", "ask_user", "python_execute",
         "skill_search", "skill_load", "skill_file", "skill_run_script"
     ]
     static let prompt = """
 
     [Tool discovery]
-    Coding tools are published directly. Other tools, including external services and delegated agents,
-    are available through tools_search. Search by exact tool name or concise English keywords, read
+    Core coding tools are published directly. Other registered capabilities, including general command
+    execution, external services and delegated agents, are available through tools_search. Search by exact tool name or concise English keywords, read
     the returned parameter schema, then call tools_invoke with that name and a JSON-encoded arguments
     object. Tool search also accepts Simplified/Traditional Chinese action and object names.
     Discovery grants no execution authority: the original tool's permissions, confirmations,
@@ -117,6 +117,9 @@ final class ToolCatalog: @unchecked Sendable {
     }
 
     private static let capabilities: [Capability] = [
+        .init(prefixes: ["computer_"], anchors: ["computer_launch", "computer_observe", "computer_act", "computer_screenshot", "computer_settings", "computer_list_apps", "computer_list_windows", "computer_wait"],
+              keywords: ["desktop", "macos", "computeruse", "computer use", "gui自动化", "gui自動化", "桌面", "操控应用", "操作視窗", "截图", "截圖"],
+              summary: "Permission-gated macOS window observation and controlled actions."),
         .init(prefixes: ["browser_"], anchors: ["browser_list", "browser_open", "browser_read", "browser_fill", "browser_click"],
               keywords: ["browser", "website", "portal", "浏览器", "瀏覽器", "网页", "網頁", "网站", "網站"],
               summary: "Built-in browser tabs and page tools; pause for manual login. Prefer listed browser tools for website operations."),
@@ -160,6 +163,14 @@ final class ToolCatalog: @unchecked Sendable {
         "repo_search": ["搜索代码", "搜尋程式碼", "search repository"],
         "project_build": ["构建项目", "建置專案", "build project"],
         "web_search": ["搜索互联网", "搜尋網路", "网上搜索", "網路搜尋", "search the web"],
+        "computer_launch": ["computeruse", "computer use", "launch app", "open app", "start application", "打开应用", "打開應用", "启动应用", "啟動應用"],
+        "computer_observe": ["computeruse", "computer use", "gui automation", "gui 自动化", "gui 自動化", "桌面操控", "桌面控制", "系统操控", "系統操控", "macos desktop", "打开应用", "打開應用"],
+        "computer_screenshot": ["desktop screenshot", "window screenshot", "桌面截图", "窗口截图", "螢幕截圖", "視窗截圖"],
+        "computer_settings": ["computeruse", "computer use", "system settings", "wallpaper", "系统设置", "系統設定", "墙纸", "壁纸", "桌布", "背景圖片", "fond d’écran", "fondo de pantalla", "обои", "خلفية الشاشة"],
+        "computer_list_apps": ["find app", "查找应用", "查找應用"],
+        "computer_list_windows": ["list windows", "选择窗口", "選擇視窗"],
+        "computer_wait": ["wait for control", "等待控件", "等待控制項"],
+        "computer_act": ["desktop action", "desktop click", "桌面点击", "桌面點擊", "鼠标键盘", "滑鼠鍵盤"],
         "browser_open": ["打开网页", "打開網頁", "open website"],
         "browser_fill": ["填写表单", "填寫表單", "fill form"],
         "ocr_recognize": ["图片文字", "圖片文字", "识别图片", "辨識圖片", "extract image text", "ocr"],
@@ -182,8 +193,7 @@ final class ToolCatalog: @unchecked Sendable {
         return aliases.keys.contains { aliasScore(name: $0, query: text) > 0 }
     }
 
-    private let definitions: [ToolDefinition]
-    private let names: Set<String>
+    private let deferredNames: Set<String>
     private let registered: [String: ToolDefinition]
     private var registeredNames: Dictionary<String, ToolDefinition>.Keys { registered.keys }
     private let promptModules: [ToolPromptModule]
@@ -194,8 +204,7 @@ final class ToolCatalog: @unchecked Sendable {
     init(definitions: [ToolDefinition], directToolNames: Set<String> = ToolCatalog.codingCore,
          promptModules: [ToolPromptModule] = [], persist: (@Sendable ([String]) async throws -> Void)? = nil) {
         self.persist = persist
-        self.definitions = definitions.filter { !directToolNames.contains($0.name) }.sorted { $0.name < $1.name }
-        self.names = Set(self.definitions.map(\.name))
+        self.deferredNames = Set(definitions.map(\.name)).subtracting(directToolNames)
         self.registered = Dictionary(definitions.map { ($0.name, $0) }, uniquingKeysWith: { _, last in last })
         self.promptModules = promptModules
     }
@@ -205,7 +214,7 @@ final class ToolCatalog: @unchecked Sendable {
         let lines = Self.capabilities.compactMap { capability -> String? in
             guard registeredNames.contains(where: capability.matches) else { return nil }
             let actual = registeredNames.filter(capability.matches).sorted()
-            let anchors = Array((capability.anchors.filter(registeredNames.contains) + actual.filter { !capability.anchors.contains($0) }).prefix(3))
+            let anchors = Array((capability.anchors.filter(registeredNames.contains) + actual.filter { !capability.anchors.contains($0) }).prefix(4))
             return "- " + capability.summary + (anchors.isEmpty ? "" : " Entries: " + anchors.joined(separator: ", ") + ".")
         }
         guard !lines.isEmpty else { return "" }
@@ -218,7 +227,7 @@ final class ToolCatalog: @unchecked Sendable {
                          preferredNames: [String] = [], sourceGuidance: String? = nil) throws -> String? {
         let candidates = preferredNames.isEmpty ? Self.refusedTools(request: userRequest, reply: response) : preferredNames
         let excluded = lock.withLock { discovered }.union(attemptedNames)
-        for name in candidates where names.contains(name) && !excluded.contains(name) {
+        for name in candidates where deferredNames.contains(name) && !excluded.contains(name) {
             let arguments = try JSONSerialization.data(withJSONObject: ["query": name, "limit": 1], options: [.sortedKeys])
             let receipt = try search(argumentsJSON: String(decoding: arguments, as: UTF8.self))
             guard var object = try JSONSerialization.jsonObject(with: Data(receipt.utf8)) as? [String: Any],
@@ -250,6 +259,11 @@ final class ToolCatalog: @unchecked Sendable {
            denied.contains(where: { $0.range(of: browserUnavailable, options: .regularExpression) != nil }) {
             candidates += capabilities.first(where: { $0.prefixes == ["browser_"] })?.anchors ?? []
         }
+        let computerUnavailable = #"(?:桌面|应用|應用|软件|軟體|控件|控制項|客户端|客戶端).{0,18}(?:操控|控制|操作|点击|點擊|输入|輸入|工具)|(?:点击|點擊|输入|輸入|操控).{0,18}(?:控件|控制項|桌面|工具)|\b(?:desktop|computer|gui|click|input) (?:control|automation|tools?|access|capabilities)\b"#
+        if ToolRoutingHints.desktopInteraction(query),
+           denied.contains(where: { $0.range(of: computerUnavailable, options: .regularExpression) != nil }) {
+            candidates += ["computer_act", "computer_observe", "computer_launch", "computer_screenshot"]
+        }
         for name in aliases.keys.sorted() {
             let requested: Bool
             switch name {
@@ -275,11 +289,23 @@ final class ToolCatalog: @unchecked Sendable {
         lock.withLock { restricted = names }
     }
 
-    /// Restore only complete, unchanged schemas actually present in the active messages.
-    /// A compacted search receipt is not proof that the model still has its arguments.
-    func synchronize(with messages: [EngineMessage]) {
+    private func matchesRegisteredSchema(name: String, schema: Any) -> Bool {
+        guard let definition = registered[name],
+              let original = try? JSONSerialization.jsonObject(with: Data(definition.parametersSchemaJSON.utf8)),
+              let current = try? JSONSerialization.data(withJSONObject: original, options: [.sortedKeys]),
+              let supplied = try? JSONSerialization.data(withJSONObject: schema, options: [.sortedKeys]) else { return false }
+        return current == supplied
+    }
+
+    /// Recognize complete, unchanged schemas in the actual wire face or active search receipts.
+    /// A compacted search receipt alone is not proof that the model still has its arguments.
+    func synchronize(with messages: [EngineMessage], publishedDefinitions: [ToolDefinition] = []) {
         var calls: [String: String] = [:]
-        var present: Set<String> = []
+        var present = Set(publishedDefinitions.compactMap { definition -> String? in
+            guard let schema = try? JSONSerialization.jsonObject(with: Data(definition.parametersSchemaJSON.utf8)),
+                  matchesRegisteredSchema(name: definition.name, schema: schema) else { return nil }
+            return definition.name
+        })
         for message in messages {
             for call in message.toolCalls { calls[call.id] = call.name }
             let receipt: String
@@ -295,10 +321,7 @@ final class ToolCatalog: @unchecked Sendable {
             let guidance = json["tool_guidance"] as? [[String: String]] ?? []
             for item in tools {
                 guard let name = item["name"] as? String, let schema = item["parameters"] as? [String: Any],
-                      let definition = registered[name],
-                      let original = try? JSONSerialization.jsonObject(with: Data(definition.parametersSchemaJSON.utf8)),
-                      let current = try? JSONSerialization.data(withJSONObject: original, options: [.sortedKeys]),
-                      let saved = try? JSONSerialization.data(withJSONObject: schema, options: [.sortedKeys]), current == saved,
+                      matchesRegisteredSchema(name: name, schema: schema),
                       promptModules.filter({ $0.applies(to: [name]) }).allSatisfy({ module in
                           guidance.contains { $0["id"] == module.id && $0["text"] == module.text }
                       }) else { continue }
@@ -314,10 +337,13 @@ final class ToolCatalog: @unchecked Sendable {
         let terms = query.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
         let limit = min(5, max(1, args["limit"] as? Int ?? 3))
         let allowed = lock.withLock { restricted }
-        let candidates = definitions.compactMap { definition -> (ToolDefinition, Int)? in
+        // Any directly published tool may be searched again, including after compaction or restore.
+        // An exact name remains authoritative when the query adds explanatory keywords.
+        let candidates = registered.values.compactMap { definition -> (ToolDefinition, Int)? in
             guard allowed?.contains(definition.name) ?? true else { return nil }
             let text = (definition.name + " " + definition.description).lowercased()
             if definition.name.lowercased() == query { return (definition, 1_000) }
+            if terms.contains(definition.name.lowercased()) { return (definition, 900) }
             let alias = Self.aliasScore(name: definition.name, query: query)
             if alias > 0 { return (definition, alias) }
             let group = Self.capabilities.contains { $0.matches(definition.name) && $0.keywords.contains(query) }
@@ -359,15 +385,52 @@ final class ToolCatalog: @unchecked Sendable {
         return canInvoke ? target : call
     }
 
+    func invocationFailure(argumentsJSON: String) -> String {
+        let target: ToolCallRaw
+        do { target = try Self.decodeInvocation(id: "", argumentsJSON: argumentsJSON) }
+        catch let failure as ToolExecutionFailure { return failure.message }
+        catch { return "Tool not invoked: invalid invocation envelope. Nothing was executed." }
+        guard registered[target.name] != nil else {
+            return "Tool not invoked: '\(target.name)' is not registered in this run. Use tools_search to find an available tool. Nothing was executed."
+        }
+        let state = lock.withLock { (discovered.contains(target.name), restricted?.contains(target.name) ?? true) }
+        guard state.1 else {
+            return "Tool not invoked: '\(target.name)' is not declared in the active skill's allowed-tools. Nothing was executed."
+        }
+        if state.0 {
+            return "Tool not invoked: the envelope was not resolved for this batch. Use the loaded schema for '\(target.name)' in a subsequent call. Discovery and invocation must be separate tool rounds. Nothing was executed."
+        }
+        return "Tool not invoked: the current complete schema for '\(target.name)' is not loaded. Use tools_search with its exact name to retrieve the schema and tool_guidance, then retry. Nothing was executed."
+    }
+
     /// Decode the wire envelope. Only the live catalog can permit execution of the target.
     static func invocationTarget(_ call: ToolCallRaw) -> ToolCallRaw? {
         guard call.name == invokeName else { return nil }
-        let args = ToolArguments.parse(call.argumentsJSON)
+        return try? decodeInvocation(id: call.id, argumentsJSON: call.argumentsJSON)
+    }
+
+    fileprivate static func decodeInvocation(id: String, argumentsJSON: String) throws -> ToolCallRaw {
+        let args = ToolArguments.parse(argumentsJSON)
         let name = ToolArguments.string(args, "name")
-        let json = ToolArguments.string(args, "arguments_json")
-        guard !name.isEmpty, let data = json.data(using: .utf8),
-              (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else { return nil }
-        return ToolCallRaw(id: call.id, name: name, argumentsJSON: json)
+        guard !name.isEmpty, name.utf8.count <= 256 else {
+            throw ToolExecutionFailure(message: "Tool not invoked: name must be a nonempty exact tool name of at most 256 bytes. Correct the invocation envelope. Nothing was executed.")
+        }
+        guard !navigation.contains(name) else {
+            throw ToolExecutionFailure(message: "Tool not invoked: discovery navigation tools cannot be wrapped in tools_invoke. Call the navigation tool directly. Nothing was executed.")
+        }
+        let json: String
+        if let encoded = args["arguments_json"] as? String,
+           (try? JSONSerialization.jsonObject(with: Data(encoded.utf8))) is [String: Any] {
+            json = encoded
+        } else if let object = args["arguments_json"] as? [String: Any],
+                  let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) {
+            // Some providers emit the inner object despite the advertised string schema.
+            // Normalize data only; the original tool still validates and authorizes it.
+            json = String(decoding: data, as: UTF8.self)
+        } else {
+            throw ToolExecutionFailure(message: "Tool not invoked: arguments_json must be a JSON object or a string encoding a JSON object. Correct this field; repeating discovery will not fix its format. Nothing was executed.")
+        }
+        return ToolCallRaw(id: id, name: name, argumentsJSON: json)
     }
 }
 
@@ -389,14 +452,18 @@ struct ToolSearchTool: DispatcherTool {
 }
 
 struct ToolInvokeTool: DispatcherTool {
+    let catalog: ToolCatalog?
+    init(catalog: ToolCatalog? = nil) { self.catalog = catalog }
     let requiresConfirmation = false
     var sideEffectClass: ToolSideEffectClass { .readOnly }
     var definition: ToolDefinition {
         .init(name: ToolCatalog.invokeName,
-              description: "Invoke a tool returned by tools_search. Supply its exact name and complete arguments as a JSON object encoded into arguments_json. The host applies the original tool's confirmation and execution policy.",
+              description: "Invoke a tool whose complete schema is directly published or returned by tools_search. Supply its exact name and complete arguments as a JSON object encoded into arguments_json. Original confirmation and execution policies apply.",
               parametersSchemaJSON: #"{"type":"object","properties":{"name":{"type":"string"},"arguments_json":{"type":"string","description":"A JSON-encoded object matching the discovered tool's parameters"}},"required":["name","arguments_json"]}"#)
     }
     func execute(argumentsJSON: String) async throws -> String {
-        throw ToolExecutionFailure(message: "Tool not invoked. First use tools_search to retrieve an available tool's complete schema, then supply its exact name and a valid arguments_json object. Skill restrictions still apply.")
+        if let catalog { throw ToolExecutionFailure(message: catalog.invocationFailure(argumentsJSON: argumentsJSON)) }
+        _ = try ToolCatalog.decodeInvocation(id: "", argumentsJSON: argumentsJSON)
+        throw ToolExecutionFailure(message: "Tool not invoked: retrieve the tool's current complete schema with tools_search, then supply its exact name and valid arguments_json. Nothing was executed.")
     }
 }

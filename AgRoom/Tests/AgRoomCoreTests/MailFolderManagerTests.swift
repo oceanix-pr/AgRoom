@@ -8,7 +8,7 @@ import Vision
 @testable import AgRoomUI
 
 @MainActor
-@Suite("Native folder management and confirmation")
+@Suite("Native folder management and confirmation", .appKitHost)
 struct MailFolderManagerTests {
     private struct Fixture {
         let queue: DatabaseQueue

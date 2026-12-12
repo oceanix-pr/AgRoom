@@ -96,6 +96,7 @@ public struct DelegatedRunResult: Codable, Equatable, Sendable {
     public var answerTruncated: Bool? = nil
     public var recentSteps: [Step]? = nil
     public var stepCount: Int? = nil
+    public var loadedSkill: String? = nil
 
     static func status(reason: DispatcherStopReason, completion: TaskCompletionAssessment,
                        steps: [DispatcherTraceEntry], hasVersions: Bool) -> Status {
@@ -126,6 +127,8 @@ public struct DelegatedRunResult: Codable, Equatable, Sendable {
 }
 
 public struct ToolExecutionEvidence: Codable, Equatable, Sendable {
+    public var loadedSkill: String?
+    public var teamRun: ArrangedTeamReceipt?
     public var skillAssessment: TaskCompletionAssessment?
     public var delegation: DelegatedRunResult?
     public var requiresManualRecovery: Bool?
@@ -133,6 +136,8 @@ public struct ToolExecutionEvidence: Codable, Equatable, Sendable {
     public var savedMailDraftID: UUID?
     /// The host stopped this call before approval, journaling or execution.
     var awaitingReadSource: ToolSourceReceipt.Source?
+    /// The model response hit its token limit before this tool call's arguments were complete, so it was not executed.
+    var notExecutedBecauseTruncated: Bool?
 }
 
 /// Stored inside the same space-bound, atomically replaced parent checkpoint.

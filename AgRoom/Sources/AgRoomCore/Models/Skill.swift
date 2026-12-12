@@ -172,9 +172,18 @@ public struct Skill: Codable, Identifiable, Equatable, Sendable {
     // MARK: - Validation
 
     /// Anthropic 标准：小写字母/数字/连字符，1-64 字符
-    public var isNameValid: Bool {
-        !name.isEmpty && name.count <= Constants.nameLimit
-            && name.range(of: "^[a-z0-9]+(-[a-z0-9]+)*$", options: .regularExpression) != nil
+    public var isNameValid: Bool { Self.isValidName(name) }
+
+    public static func isValidName(_ name: String) -> Bool {
+        let bytes = name.utf8
+        guard !bytes.isEmpty, bytes.prefix(Constants.nameLimit + 1).count <= Constants.nameLimit else { return false }
+        var afterHyphen = true
+        for byte in bytes {
+            if byte == 45 { guard !afterHyphen else { return false }; afterHyphen = true }
+            else if (97...122).contains(byte) || (48...57).contains(byte) { afterHyphen = false }
+            else { return false }
+        }
+        return !afterHyphen
     }
 
     public var isDescriptionValid: Bool {

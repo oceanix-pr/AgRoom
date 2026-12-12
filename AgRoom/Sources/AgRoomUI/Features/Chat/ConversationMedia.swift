@@ -189,8 +189,7 @@ struct ConversationMediaPreview: View {
                 ConversationPlayerView(player: player).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else { Color.clear }
         }
-        .frame(minWidth: 480, idealWidth: 960, maxWidth: .infinity, minHeight: 320, idealHeight: 640, maxHeight: .infinity)
-        .background(SheetResizeEnabler())
+        .resizableSheet(minWidth: 480, idealWidth: 960, minHeight: 320, idealHeight: 640)
         .onDisappear { playback.pause() }
     }
 }

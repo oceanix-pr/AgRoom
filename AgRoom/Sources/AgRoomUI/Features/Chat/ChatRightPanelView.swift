@@ -20,18 +20,41 @@ extension ChatView {
             rightPanelTabBar
             Divider()
 
+            if let interactions = viewModel.activeRun?.interactions {
+                ComputerPreviewView(preview: interactions.preview, run: interactions.run, context: interactions)
+            }
             if effectiveRightTab == .trace {
                 tracePanelContent
+            } else if effectiveRightTab == .collaboration {
+                ChatCollaborationPanel(model: viewModel) { editNextArrangement() }
+                    .id(viewModel.activeSessionId)
             } else if effectiveRightTab == .references, let report = viewModel.liveContextReport {
                 ScrollView {
-                    RequestContextView(report: report, messages: activeSession?.messages ?? []) { text in
+                    RequestContextView(report: report, messages: activeSession?.messages ?? [], onQuote: { text in
                         viewModel.inputText += "\n\n" + L.string("product.context.quote.prefix") + "\n" + text
                         isComposerFocused = true
-                    }.padding(12)
-                }
-            } else if effectiveRightTab == .tools, let report = viewModel.liveContextReport {
-                RequestToolsView(report: report, trace: viewModel.liveTrace) { index, entry in
-                    detailEntry = TraceDetailContext(entry: entry, index: index)
+                    }, onQuoteReference: { reference in
+                        viewModel.addReferences([reference])
+                        isComposerFocused = true
+                    }, onSummarize: (viewModel.isSummarizing || viewModel.hasUnfinishedTurnHere) ? nil : {
+                        showSummaryConfirmation = true
+                    }, onOpenMemory: {
+                        ProductRoute.open(space: viewModel.space, page: "memory")
+                    }, onDisableMemory: { content in
+                        guard spaceScope.isCurrent, spaceScope.space == viewModel.space,
+                              let service = spaceScope.makeMemoryService() else { return false }
+                        do {
+                            let all = try await service.getAll()
+                            let matches = all.filter { $0.isEnabled && $0.content.trimmingCharacters(in: .whitespacesAndNewlines) == content.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            guard !matches.isEmpty else { return false }
+                            for item in matches {
+                                try await service.setEnabled(id: item.id, enabled: false)
+                            }
+                            return true
+                        } catch {
+                            return false
+                        }
+                    }).padding(12)
                 }
             } else if effectiveRightTab == .browser {
                 ChatBrowserPanel(viewModel: viewModel)
@@ -47,13 +70,38 @@ extension ChatView {
         }
     }
 
-    /// 固定栏内容为空时的空态：面板保持存在，不因内容为空整栏消失
+    /// 固定栏内容为空时的空态：面板保持存在，同时提供高频直达入口。
     private var rightPanelEmptyState: some View {
-        ContentUnavailableView(
-            L.string("chat.panel.empty.title"),
-            systemImage: "sidebar.right",
-            description: Text(L.string("chat.panel.empty.desc"))
-        )
+        ContentUnavailableView {
+            Label(L.string("chat.panel.empty.title"), systemImage: "sidebar.right")
+        } description: {
+            Text(L.string("chat.panel.empty.desc"))
+        } actions: {
+            VStack(spacing: 8) {
+                Button {
+                    viewModel.openBrowserTab()
+                } label: {
+                    Label(L.string("chat.browser.open"), systemImage: "globe")
+                }
+                .buttonStyle(.bordered)
+                Button {
+                    editNextArrangement()
+                } label: {
+                    Label(L.string("chat.arrange.configure"), systemImage: "person.3")
+                }
+                .buttonStyle(.bordered)
+                .disabled(viewModel.isComposingGoal || viewModel.activeSkillGenerationOffer != nil)
+                if let workspace = activeWorkspace {
+                    Button {
+                        workspaceForProject = workspace
+                    } label: {
+                        Label(L.string("workspace.settings.title"), systemImage: "folder.badge.gear")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .controlSize(.small)
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -61,15 +109,23 @@ extension ChatView {
     private var rightPanelTabBar: some View {
         HStack(spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
-              HStack(spacing: 6) {
+              HStack(spacing: 4) {
                 if viewModel.availableRightTabs.contains(.trace) {
                     rightTabChip(.trace, title: L.format("chat.trace.tab", viewModel.liveTrace.count))
                 }
+                if viewModel.showCollaborationTab {
+                    rightTabChip(.collaboration, title: L.string("nav.team"))
+                } else {
+                    Button { viewModel.openPanel(tab: .collaboration) } label: {
+                        Image(systemName: "person.3")
+                            .meetIcon(.control)
+                    }
+                    .buttonStyle(IconActionButtonStyle())
+                    .help(L.string("nav.team"))
+                    .accessibilityLabel(L.string("nav.team"))
+                }
                 if viewModel.availableRightTabs.contains(.references) {
                     rightTabChip(.references, title: L.string("chat.panel.references"))
-                }
-                if viewModel.availableRightTabs.contains(.tools) {
-                    rightTabChip(.tools, title: L.string("chat.panel.tools"))
                 }
                 if viewModel.showBrowserPanel {
                 // 页签标题联动网页标题（加载后显示页面名，空则回退“浏览器”）
@@ -90,107 +146,92 @@ extension ChatView {
             if effectiveRightTab != .browser {
                 Button(action: { viewModel.openBrowserTab() }) {
                     Image(systemName: "globe")
-                        .font(.system(size: 13))
-                        .foregroundColor(.secondary)
+                        .meetIcon(.control)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(IconActionButtonStyle())
                 .help(L.string("chat.browser.open"))
+                .accessibilityLabel(L.string("chat.browser.open"))
             }
 
             // 固定 / 取消固定：用户主动改变三栏宽度的唯一入口
             if viewModel.rightPanelMode == .docked {
                 Button(action: { viewModel.undockRightPanel() }) {
                     Image(systemName: "rectangle.portrait.on.rectangle.portrait")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
+                        .meetIcon(.control)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(IconActionButtonStyle())
                 .help(L.string("chat.panel.undock"))
+                .accessibilityLabel(L.string("chat.panel.undock"))
             } else {
                 Button(action: { viewModel.dockRightPanel() }) {
                     Image(systemName: "sidebar.right")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
+                        .meetIcon(.control)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(IconActionButtonStyle())
                 .help(L.string("chat.panel.dock"))
+                .accessibilityLabel(L.string("chat.panel.dock"))
             }
 
             // 关闭整个面板（内容态保留，入口可再次打开）
             Button(action: { viewModel.closeRightPanel() }) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.secondary)
+                    .meetIcon(.micro, weight: .semibold)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(IconActionButtonStyle())
             .help(L.string("common.close"))
+            .accessibilityLabel(L.string("common.close"))
         }
         .padding(.horizontal, 12)
         // 标题栏统一高度（与会话列表/对话区标题栏一致）
         .columnHeader()
     }
 
-    /// 页签胶囊：点击切换 + 右侧独立关闭按钮（互不影响另一页签）。
-    /// 宽度随内容自适应（短标题收紧），面板空间不足时标题中间截断
+    /// 页签按钮：与左侧检查器按钮（`IconActionButtonStyle`）统一 28pt 高度、6pt 连续圆角、字号及悬停/选中态。
+    @ViewBuilder
     private func rightTabChip(_ tab: RightPanelTab, title: String) -> some View {
         let isActive = effectiveRightTab == tab
-        return HStack(spacing: 4) {
-            Button(action: {
-                viewModel.rightTab = tab
-            }) {
+        if tab == .browser {
+            RightPanelClosableTabChip(
+                title: title,
+                isActive: isActive,
+                onSelect: { viewModel.rightTab = tab },
+                onClose: { viewModel.closeRightTab(tab) }
+            )
+        } else {
+            Button(action: { viewModel.rightTab = tab }) {
                 Text(title)
-                    .font(.system(size: 11, weight: isActive ? .semibold : .regular))
+                    .font(MeetTypography.secondary.monospacedDigit())
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .foregroundColor(isActive ? .accentColor : .secondary)
             }
-            .buttonStyle(.plain)
-
-            // 本页签独立的关闭按钮
-            Button(action: { viewModel.closeRightTab(tab) }) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundColor(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help(L.string("common.close"))
+            .buttonStyle(ToolbarActionButtonStyle(horizontalPadding: 8, isActive: isActive))
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(isActive ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08))
-        )
     }
 
     // MARK: - Trace Panel Content
 
-    /// 工具执行轨迹页签内容：本轮参考内容（输入侧）+ 逐步执行步骤（执行侧）构成完整执行档案
+    /// 工具执行轨迹页签内容：整合执行步骤与本轮可用工具目录，避免右栏页签过载。
     private var tracePanelContent: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    if viewModel.liveTrace.isEmpty {
-                        Text(L.string("chat.trace.empty")).font(.callout).foregroundStyle(.secondary)
-                    }
-                    ForEach(Array(viewModel.liveTrace.enumerated()), id: \.offset) { index, entry in
-                        traceRow(index: index, entry: entry)
-                            .id(index)
-                    }
-                }
-                .padding(12)
+        ChatTracePanelBody(
+            trace: viewModel.liveTrace,
+            report: viewModel.liveContextReport,
+            localizedToolName: { name in
+                Self.localizedToolName(name, agentDisplayName: { viewModel.agentDisplayName(forToolName: $0) })
+            },
+            onSelectTrace: { index, entry in
+                detailEntry = TraceDetailContext(entry: entry, index: index)
+            },
+            rowView: { index, entry in
+                traceRow(index: index, entry: entry)
             }
-            .onChange(of: viewModel.liveTrace.count) { _, _ in
-                proxy.scrollTo(viewModel.liveTrace.count - 1, anchor: .bottom)
-            }
-        }
+        )
     }
 
     private func traceRow(index: Int, entry: DispatcherTraceEntry) -> some View {
         Button(action: { detailEntry = TraceDetailContext(entry: entry, index: index) }) {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: entry.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
-                    .font(.caption2)
+                    .meetIcon(.micro, weight: .regular)
                     .foregroundColor(entry.succeeded ? .green : .red)
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 2) {
@@ -209,7 +250,7 @@ extension ChatView {
                             .multilineTextAlignment(.leading)
                     }
                     if !entry.resultPreview.isEmpty {
-                        Text("← \(entry.resultPreview)")
+                        Text("← \(entry.localizedResultPreview)")
                             .font(MeetTypography.secondary.monospaced())
                             .foregroundColor(.secondary)
                             .lineLimit(3)
@@ -221,7 +262,7 @@ extension ChatView {
                 if entry.toolName == "web_fetch" {
                     Button(action: { viewModel.openBrowserTab(url: Self.webFetchURL(from: entry)) }) {
                         Image(systemName: "globe")
-                            .font(.system(size: 11))
+                            .meetIcon(.inline)
                             .foregroundColor(.secondary)
                     }
                     .buttonStyle(.plain)
@@ -308,5 +349,192 @@ extension ChatView {
         let slug = String(base.dropFirst("agent_".count))
             .replacingOccurrences(of: "_", with: " ")
         return slug + suffix
+    }
+}
+
+/// 带关闭按钮的右侧面板页签（浏览器页签），与 `IconActionButtonStyle` / `ToolbarActionButtonStyle` 保持完全一致的视觉规范。
+private struct RightPanelClosableTabChip: View {
+    let title: String
+    let isActive: Bool
+    let onSelect: () -> Void
+    let onClose: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
+                Text(title)
+                    .font(MeetTypography.secondary.monospacedDigit())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(isActive ? Color.accentColor : (isHovered ? Color.primary : Color.secondary))
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .meetIcon(.micro, weight: .semibold)
+            }
+            .buttonStyle(IconActionButtonStyle(.compact))
+            .help(L.string("chat.browser.close_tab"))
+            .accessibilityLabel(L.string("chat.browser.close_tab"))
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 3)
+        .frame(minHeight: MeetLayout.rowActionSize)
+        .background(
+            RoundedRectangle(cornerRadius: MeetIcon.HitTarget.standard.cornerRadius, style: .continuous)
+                .fill(backgroundColor)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: MeetIcon.HitTarget.standard.cornerRadius, style: .continuous))
+        .onHover { isHovered = $0 }
+    }
+
+    private var backgroundColor: Color {
+        if isActive { return Color.accentColor.opacity(0.14) }
+        if isHovered { return Color.primary.opacity(0.07) }
+        return .clear
+    }
+}
+
+private struct ChatTracePanelBody<RowView: View>: View {
+    let trace: [DispatcherTraceEntry]
+    let report: RequestContextReport?
+    let localizedToolName: (String) -> String
+    let onSelectTrace: (Int, DispatcherTraceEntry) -> Void
+    @ViewBuilder let rowView: (Int, DispatcherTraceEntry) -> RowView
+
+    private enum TraceSubtab: String, CaseIterable { case steps, tools }
+    @State private var subtab: TraceSubtab = .steps
+    @State private var showOnlyFailed = false
+    @State private var copiedSummary = false
+
+    private var availableToolsCount: Int {
+        guard let report else { return 0 }
+        return Set((report.availableToolNames ?? report.toolNames) + (report.mcpToolNames ?? [])).count
+    }
+
+    private var failedCount: Int {
+        trace.filter { !$0.succeeded }.count
+    }
+
+    private var displayedEntries: [(offset: Int, element: DispatcherTraceEntry)] {
+        let all = Array(trace.enumerated())
+        if showOnlyFailed && failedCount > 0 {
+            return all.filter { !$0.element.succeeded }
+        }
+        return all
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if report != nil {
+                HStack(spacing: 8) {
+                    Picker("", selection: $subtab) {
+                        Text(L.format("chat.trace.subtab.steps", trace.count)).tag(TraceSubtab.steps)
+                        Text(L.format("chat.trace.subtab.tools", availableToolsCount)).tag(TraceSubtab.tools)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                Divider()
+            }
+
+            if subtab == .tools, let report {
+                RequestToolsView(report: report, trace: trace, onSelect: onSelectTrace)
+            } else {
+                if !trace.isEmpty {
+                    HStack(spacing: 8) {
+                        if failedCount > 0 {
+                            Button {
+                                showOnlyFailed.toggle()
+                            } label: {
+                                Label(
+                                    L.format("chat.trace.only_failed", failedCount),
+                                    systemImage: showOnlyFailed ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle"
+                                )
+                                .font(.caption)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule().fill(showOnlyFailed ? Color.red.opacity(0.14) : Color.secondary.opacity(0.08))
+                                )
+                                .foregroundStyle(showOnlyFailed ? Color.red : Color.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            copyTraceSummary()
+                        } label: {
+                            Label(
+                                L.string(copiedSummary ? "audio.action.copied" : "chat.trace.copy_summary"),
+                                systemImage: copiedSummary ? "checkmark" : "doc.on.doc"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    Divider()
+                }
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if trace.isEmpty {
+                                Text(L.string("chat.trace.empty")).font(.callout).foregroundStyle(.secondary)
+                            }
+                            ForEach(displayedEntries, id: \.offset) { item in
+                                rowView(item.offset, item.element)
+                                    .id(item.offset)
+                            }
+                        }
+                        .padding(12)
+                    }
+                    .onChange(of: trace.count) { _, _ in
+                        if let last = displayedEntries.last?.offset {
+                            proxy.scrollTo(last, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: report == nil) { _, isNil in
+            if isNil && subtab == .tools { subtab = .steps }
+        }
+        .onChange(of: failedCount) { _, count in
+            if count == 0 && showOnlyFailed {
+                showOnlyFailed = false
+            }
+        }
+    }
+
+    private func copyTraceSummary() {
+        let lines = trace.enumerated().map { index, entry -> String in
+            let status = entry.succeeded ? "OK" : "FAILED"
+            let name = localizedToolName(entry.toolName)
+            let duration = String(format: "%.2fs", entry.duration)
+            var parts = ["\(index + 1). [\(status)] \(name) (\(duration))"]
+            if !entry.argumentsPreview.isEmpty {
+                parts.append("   args: \(entry.argumentsPreview)")
+            }
+            if !entry.resultPreview.isEmpty {
+                parts.append("   result: \(entry.resultPreview)")
+            }
+            return parts.joined(separator: "\n")
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        copiedSummary = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.4))
+            copiedSummary = false
+        }
     }
 }

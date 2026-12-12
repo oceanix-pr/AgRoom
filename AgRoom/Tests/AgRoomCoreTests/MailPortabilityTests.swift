@@ -8,7 +8,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Mail portability")
+@Suite("Mail portability", .appKitHost)
 struct MailPortabilityTests {
     private func fixture() async throws -> (DatabaseQueue, MailService, MailMessage) {
         let queue = try DatabaseQueue(); try DatabaseBootstrap.prepareSpace(queue)

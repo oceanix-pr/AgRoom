@@ -4,7 +4,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("MCP", .serialized)
+@Suite("MCP", .serialized, .appKitHost)
 struct MCPTests {
     private func descriptor(_ name: String = "files_read", schema: String = #"{"type":"object","properties":{"q":{"type":"string"}}}"#) throws -> MCPToolDescriptor {
         try MCPToolDescriptor(name: name, description: "External test tool", inputSchemaJSON: schema)

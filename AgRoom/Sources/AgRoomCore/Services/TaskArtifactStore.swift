@@ -53,6 +53,25 @@ public struct TaskArtifactStore: Sendable {
         self.operationSnapshotLimit = min(Self.maximumOperationSnapshotBytes, max(1, operationSnapshotLimit))
     }
 
+    public func categoryTree() async throws -> LogicalCategoryTree {
+        try await ProductPreferencesService(databaseQueue: queue).categoryTree(for: .artifacts)
+    }
+
+    @discardableResult
+    public func mutateCategoryTree(
+        _ mutate: @Sendable (inout LogicalCategoryTree) throws -> Void
+    ) async throws -> LogicalCategoryTree {
+        try await ProductPreferencesService(databaseQueue: queue).mutateCategoryTree(for: .artifacts, mutate)
+    }
+
+    public func listPresentation() async throws -> CategoryListPresentation {
+        try await ProductPreferencesService(databaseQueue: queue).listPresentation(for: .artifacts)
+    }
+
+    public func saveListPresentation(_ presentation: CategoryListPresentation) async throws {
+        try await ProductPreferencesService(databaseQueue: queue).saveListPresentation(presentation, for: .artifacts)
+    }
+
     static func createSchema(_ db: Database) throws {
         try db.create(table: "artifact_versions", ifNotExists: true) { t in
             t.column("id", .text).primaryKey()
@@ -329,7 +348,13 @@ final class ToolArtifactCapture: @unchecked Sendable {
     let mailTarget: MailTurnTarget?
     let checkpointChild: ChildCheckpointWriter?
     var artifacts: [TaskArtifact] { lock.withLock { values } }
-    init(store: TaskArtifactStore?, origin: TaskArtifactStore.Origin, mailTarget: MailTurnTarget? = nil, checkpointChild: ChildCheckpointWriter? = nil) {
+    let executionSpec: TurnExecutionSpec?
+    let teamStarted: (@Sendable (UUID) -> Void)?
+    init(store: TaskArtifactStore?, origin: TaskArtifactStore.Origin, mailTarget: MailTurnTarget? = nil,
+         executionSpec: TurnExecutionSpec? = nil, teamStarted: (@Sendable (UUID) -> Void)? = nil,
+         checkpointChild: ChildCheckpointWriter? = nil) {
+        self.teamStarted = teamStarted
+        self.executionSpec = executionSpec
         self.store = store
         self.mailTarget = mailTarget
         self.origin = origin

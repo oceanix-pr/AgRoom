@@ -73,7 +73,7 @@ struct NativeAppImagePicker: View {
             if selection.isEmpty {
                 Button { choosing = true } label: {
                     VStack(spacing: 8) {
-                        Image(systemName: "photo.badge.plus").font(.largeTitle)
+                        Image(systemName: "photo.badge.plus").meetIcon(.hero)
                         Text(L.string("apps.image.choose"))
                     }
                     .foregroundStyle(.secondary)

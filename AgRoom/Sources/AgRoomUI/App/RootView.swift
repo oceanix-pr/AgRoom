@@ -31,13 +31,7 @@ public enum HubNavItem: String, CaseIterable, Identifiable {
     case files
     case knowledge
     case memory
-    case python
     case database
-    case browser
-    case ocr
-    case audio
-    case images
-    case markdown
     case usage
     case settings
     case help
@@ -64,13 +58,7 @@ public enum HubNavItem: String, CaseIterable, Identifiable {
         case .knowledge: return "books.vertical"
         case .memory: return "brain.head.profile"
         case .tools: return "wand.and.stars"
-        case .python: return "chevron.left.forwardslash.chevron.right"
         case .database: return "cylinder.split.1x2"
-        case .browser: return "globe"
-        case .ocr: return "text.viewfinder"
-        case .audio: return "waveform"
-        case .images: return "photo"
-        case .markdown: return "doc.richtext"
         case .usage: return "chart.bar"
         case .settings: return "gearshape"
         case .help: return "questionmark.circle"
@@ -91,13 +79,7 @@ public enum HubNavItem: String, CaseIterable, Identifiable {
         case .knowledge: return .orange
         case .memory: return .pink
         case .tools: return .indigo
-        case .python: return .green
         case .database: return .teal
-        case .browser: return .cyan
-        case .ocr: return .mint
-        case .audio: return .red
-        case .images: return .yellow
-        case .markdown: return .brown
         case .usage: return .green
         case .settings: return .gray
         case .help: return .teal
@@ -109,12 +91,10 @@ public enum HubNavItem: String, CaseIterable, Identifiable {
         false
     }
 
-    /// 系统内置能力页（Python/OCR/音频/图片/Markdown）不在侧栏展示：
-    /// 它们是调度 Agent 的底层能力，由智能体按需调用，无需独立入口。
-    /// 浏览器同样不设独立入口：对话过程中经工具执行轨迹面板的浏览器页签打开
+    /// 团队协作页从对话协作面板与任务中心进入；帮助、用量与设置固定在左侧栏底部。
     var isVisibleInSidebar: Bool {
         switch self {
-        case .python, .ocr, .audio, .images, .markdown, .browser:
+        case .team:
             return false
         default:
             return true
@@ -130,22 +110,18 @@ enum HubNavSection: String, CaseIterable {
         switch self {
         case .common: [.chat, .mail, .notes, .apps]
         case .resources: [.files, .knowledge, .memory, .database]
-        case .abilities: [.team, .agents, .tools, .scheduled]
-        case .system: [.usage, .settings, .help]
+        case .abilities: [.agents, .tools, .scheduled]
+        case .system: [.help, .usage, .settings]
         }
     }
 }
 
-// MARK: - Apple Palette
+// MARK: - Navigation Appearance
 
-/// Apple 官方配色（随深浅色模式自动适配）
-enum ApplePalette {
-    /// 侧栏背景：浅色 #F5F5F7，深色 #2C2C2E（Apple 官方灰阶）
-    static let sidebarBackground = Color(nsColor: NSColor(name: nil, dynamicProvider: { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 44 / 255, green: 44 / 255, blue: 46 / 255, alpha: 1)
-            : NSColor(red: 245 / 255, green: 245 / 255, blue: 247 / 255, alpha: 1)
-    }))
+/// 使用系统语义色，跟随外观、强调色与辅助功能设置。
+enum NavigationAppearance {
+    static let sidebarBackground = Color(nsColor: .windowBackgroundColor)
+    static let supportingText = Color(nsColor: .labelColor).opacity(0.72)
 }
 
 // MARK: - Global Search Environment
@@ -182,17 +158,51 @@ extension EnvironmentValues {
     }
 }
 
-/// 搜索能力属于当前页面；无搜索语义的页面不占用工具栏位置。
-private struct PageSearchModifier: ViewModifier {
+/// Switching between searchable and non-searchable pages replaces the inner view.
+/// Keep the foreground lease on the stable parent so the outgoing page cannot revoke the new one.
+struct WorkspacePageModifier: ViewModifier {
     @Binding var text: String
-    let placeholderKey: String?
+    let selection: HubNavItem
+    let scope: SpaceScope
+    let chatModelCache: ChatViewModelCache
+
+    func body(content: Content) -> some View {
+        pageContent(content)
+            .onAppear { chatModelCache.showChat(in: scope, selected: selection == .chat) }
+            .onChange(of: selection) { _, page in
+                chatModelCache.showChat(in: scope, selected: page == .chat)
+            }
+            .onChange(of: scope.space) { _, _ in
+                chatModelCache.showChat(in: scope, selected: selection == .chat)
+            }
+            .onDisappear { chatModelCache.dismissChat() }
+    }
 
     @ViewBuilder
-    func body(content: Content) -> some View {
-        if let placeholderKey {
-            content.searchable(text: $text, placement: .toolbar, prompt: Text(L.string(placeholderKey)))
+    private func pageContent(_ content: Content) -> some View {
+        if let searchPlaceholderKey {
+            content.searchable(text: $text, placement: .toolbar, prompt: Text(L.string(searchPlaceholderKey)))
         } else {
             content
+        }
+    }
+
+    /// 当前页面搜索框的 placeholder 本地化键；nil 表示该页无搜索（不显示搜索框）
+    /// 选中项就是当前内容页，避免侧栏高亮与实际页面分离。
+    private var searchPlaceholderKey: String? {
+        switch selection {
+        case .chat: return "search.sessions"
+        case .notes: return "notes.search"
+        case .mail: return "search.mail"
+        case .apps: return "apps.search"
+        case .agents: return "search.agents"
+        case .team: return "team.search"
+        case .files: return "search.files"
+        case .knowledge: return "knowledge.search"
+        case .memory: return "search.memories"
+        case .tools: return "search.skills"
+        case .database: return "search.databases"
+        default: return nil
         }
     }
 }
@@ -202,10 +212,23 @@ private struct PageSearchModifier: ViewModifier {
 /// 对话视图模型缓存：按空间持有 ChatViewModel，切换功能页签时对话状态不丢失。
 /// （引用类型容器：body 内懒创建不触碰 @State 存储本身，避免渲染期状态突变）
 @MainActor
-private final class ChatViewModelCache {
+final class ChatViewModelCache {
     private var models: [AppSpace: ChatViewModel] = [:]
 
     func suspend(_ space: AppSpace) { models[space]?.suspendInactiveSpaceMemory() }
+
+    /// This route belongs to the owning window. Nested hosting views may be
+    /// replaced during a split-view layout while the same conversation stays visible.
+    func showChat(in scope: SpaceScope, selected: Bool) {
+        for (space, model) in models where space != scope.space || !selected {
+            model.setChatPresented(false)
+        }
+        if selected { model(scope: scope).setChatPresented(true) }
+    }
+
+    func dismissChat() {
+        for model in models.values { model.setChatPresented(false) }
+    }
 
     func model(scope: SpaceScope) -> ChatViewModel {
         let space = scope.space
@@ -274,8 +297,10 @@ public struct RootView: View {
     @State private var pendingSearchRoute: ProductRoute?
     @State private var pendingSearchCommand: (AppSpace, SpaceSearchAction)?
     @State private var languageManager = LanguageManager.shared
+    @State private var interfaceTypography = InterfaceTypographyPreferences.shared
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     /// 首次启动引导标志（P5）
     @AppStorage("agroom.onboarding_completed") private var onboardingCompleted = false
     @State private var showingFirstTask = false
@@ -291,7 +316,7 @@ public struct RootView: View {
     }
     /// 工具栏全局搜索词（各页面按自己的语义过滤）
     @State private var searchText = ""
-    /// 待审批的团队写请求数：侧栏「协作」红点，提醒用户去任务板处理。
+    /// 团队写审批仍在原任务板处理；侧栏对话入口提示数量。
     @State private var pendingTeamApprovals = 0
     /// 对话视图模型缓存（按空间隔离）：切页签再回来时正在运行的对话不丢失
     @State private var chatModelCache = ChatViewModelCache()
@@ -310,25 +335,6 @@ public struct RootView: View {
         self.hub = hub
     }
 
-    /// 当前页面搜索框的 placeholder 本地化键；nil 表示该页无搜索（不显示搜索框）
-    /// 选中项就是当前内容页，避免侧栏高亮与实际页面分离。
-    private var searchPlaceholderKey: String? {
-        switch selection {
-        case .chat: return "search.sessions"
-        case .notes: return "notes.search"
-        case .mail: return "search.mail"
-        case .apps: return "apps.search"
-        case .agents: return "search.agents"
-        case .team: return "team.search"
-        case .files: return "search.files"
-        case .knowledge: return "knowledge.search"
-        case .memory: return "search.memories"
-        case .tools: return "search.skills"
-        case .database: return "search.databases"
-        default: return nil
-        }
-    }
-
     @AppStorage(KnowledgeEmbeddingSettings.enabledKey) private var embeddingEnabled = true
     @AppStorage(KnowledgeEmbeddingSettings.modelPathKey) private var embeddingModelPath = KnowledgeEmbeddingSettings.defaultModelURL.path
 
@@ -343,7 +349,8 @@ public struct RootView: View {
                 ProgressView(L.string("db.mounting")).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(minWidth: 1120, minHeight: 640)
+        .frame(minWidth: 980, minHeight: 640)
+        .dynamicTypeSize(interfaceTypography.isLarge ? .xxLarge : .large)
         .task(id: hub.spaceStore.current) {
             let space = hub.spaceStore.current
             await hub.prepare(space)
@@ -367,6 +374,7 @@ public struct RootView: View {
         // 空间切换：取消其余空间邮箱模型的在途任务，作废其迟到回调
         // （视图已按空间重建，但旧异步任务不会自动结束）
         .onChange(of: hub.spaceStore.current) { oldValue, newValue in
+            ChatRunRegistry.shared.revokeInteractions(in: oldValue)
             MarkdownRasterizerPool.shared.trimIdle()
             BrowserService.observeSpace(hub.spaceStore)
             mailReferenceGeneration = UUID(); mailReferenceError = nil
@@ -376,6 +384,7 @@ public struct RootView: View {
             showingFirstTask = false
             pendingSearchRoute = nil; pendingSearchCommand = nil
             spaceSearchPresentation = nil; searchArtifactPresentation = nil; searchTaskPresentation = nil
+            TaskCenterWindowCoordinator.shared.close()
             WorkspaceRegistry.shared.releaseAccess(for: oldValue)
             chatModelCache.suspend(oldValue)
             mailModelCache.cancelPendingWork(except: newValue)
@@ -391,7 +400,7 @@ public struct RootView: View {
             CompactSidebar(
                 spaceStore: hub.spaceStore,
                 selection: selection,
-                pendingTeamApprovals: pendingTeamApprovals,
+                pendingTeamApprovals: totalPendingChatAttentionCount,
                 onSelect: selectNavigationItem
             )
         } detail: {
@@ -409,11 +418,16 @@ public struct RootView: View {
         .toolbarBackground(Color(nsColor: .windowBackgroundColor), for: .windowToolbar)
         .toolbarBackground(.visible, for: .windowToolbar)
         .overlay(alignment: .top) {
-            Rectangle()
-                .fill(Color(nsColor: .separatorColor))
-                .frame(height: 1 / displayScale)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(Color(nsColor: .separatorColor))
+                    .frame(height: 1 / displayScale)
+                Rectangle()
+                    .fill(hub.spaceStore.current.tint.opacity(0.42))
+                    .frame(height: 1.5)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         // 工具栏后台作业指示器（有作业时出现：进行中计数/完成勾 + 列表 popover）
         .toolbar {
@@ -421,8 +435,11 @@ public struct RootView: View {
                 Button {
                     pendingSearchRoute = nil; pendingSearchCommand = nil
                     spaceSearchPresentation = .init(space: hub.spaceStore.current)
-                } label: { Label(L.string("search.space.title"), systemImage: "magnifyingglass") }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
                     .help(L.string("search.space.shortcut"))
+                    .accessibilityLabel(L.string("search.space.title"))
                     .disabled(isFirstTaskPresented)
             }
             ToolbarItem(placement: .primaryAction) {
@@ -444,7 +461,8 @@ public struct RootView: View {
         }
         // App 层隐藏可见窗口标题，保留窗口身份；此处只在支持列表搜索的页面显示搜索栏。
         // 标题栏底部分隔线由整个分栏视图顶边的水平细线常驻绘制。
-        .modifier(PageSearchModifier(text: $searchText, placeholderKey: searchPlaceholderKey))
+        .modifier(WorkspacePageModifier(text: $searchText, selection: selection,
+                                        scope: hub.scope(for: hub.spaceStore.current), chatModelCache: chatModelCache))
         // 切换页面清空搜索词：不同页面的搜索语义不同，残留词会造成困惑
         .onReceive(NotificationCenter.default.publisher(for: ProductRoute.notification)) { notification in
             guard let route = notification.object as? ProductRoute else { return }
@@ -477,8 +495,8 @@ public struct RootView: View {
             AppNavigation.shared.deliverPendingIfNeeded(space: hub.spaceStore.current)
             AppNavigation.shared.deliverCommandIfNeeded(space: hub.spaceStore.current)
         }
-        // 最小宽度须容纳主侧栏与详情页内部多栏，避免窄窗口挤压正文与输入区。
-        .frame(minWidth: 1120, idealWidth: 1200, minHeight: 640, idealHeight: 760)
+        // 最小宽度兼顾多栏可读性与 13"/14" 笔记本并排分屏，窄窗时右栏自动切换浮层。
+        .frame(minWidth: 980, idealWidth: 1200, minHeight: 640, idealHeight: 760)
         // 守护进程后台执行横幅：有后台任务时悬于顶部（完成后自动消失并刷新会话）
         .overlay(alignment: .top) {
             if DaemonSupervisor.shared.isRunning {
@@ -486,22 +504,27 @@ public struct RootView: View {
                     ProgressView()
                         .controlSize(.mini)
                     Text(L.string("banner.daemon.running"))
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
+                        .font(MeetTypography.caption)
+                        .foregroundStyle(NavigationAppearance.supportingText)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(.thinMaterial, in: Capsule())
+                .background(
+                    reduceTransparency
+                        ? AnyShapeStyle(Color(nsColor: .controlBackgroundColor))
+                        : AnyShapeStyle(.thinMaterial),
+                    in: Capsule()
+                )
                 .overlay(
                     Capsule()
                         .stroke(Color.secondary.opacity(0.2), lineWidth: 0.5)
                 )
                 .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
                 .padding(.top, 6)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: DaemonSupervisor.shared.isRunning)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: DaemonSupervisor.shared.isRunning)
         .tint(hub.spaceStore.current.tint)
         .environment(languageManager)
         .id(languageManager.version)
@@ -509,8 +532,14 @@ public struct RootView: View {
             spaceSearchSheet(context)
         }
         .sheet(item: $searchArtifactPresentation) { context in searchArtifactSheet(context) }
-        .sheet(item: $searchTaskPresentation) { context in
-            TaskCenterPanel(model: chatModelCache.model(scope: hub.scope(for: context.space)), initialJobID: context.jobID).id(context.space)
+        .onChange(of: searchTaskPresentation?.id) { _, _ in
+            guard let context = searchTaskPresentation else { return }
+            searchTaskPresentation = nil
+            guard context.space == hub.spaceStore.current else { return }
+            TaskCenterWindowCoordinator.shared.open(
+                presentation: context,
+                model: chatModelCache.model(scope: hub.scope(for: context.space))
+            )
         }
         .sheet(isPresented: Binding(
             get: { isFirstTaskPresented },
@@ -631,10 +660,34 @@ public struct RootView: View {
     /// 路由来源有两处：UI 层内的 `ProductRoute.open`，以及 App 层菜单经
     /// `AppNavigation` 发起的跳转；两者语义一致，统一在此落地。
     private func applyRoute(_ route: ProductRoute) {
-        mailReferenceGeneration = UUID()
         guard route.space == hub.spaceStore.current else { return }
-        if let id = route.artifactVersionID { searchArtifactPresentation = .init(space: route.space, versionID: id); return }
-        if route.showTasks { searchTaskPresentation = .init(space: route.space, jobID: route.runID); return }
+        if let transfer = route.quickCapture, !transfer.claim(for: route.space) { return }
+        mailReferenceGeneration = UUID()
+        if route.page == "search" {
+            pendingSearchRoute = nil; pendingSearchCommand = nil
+            spaceSearchPresentation = .init(space: route.space, initialQuery: route.searchQuery ?? "")
+            return
+        }
+        if route.artifactVersionID != nil {
+            sourceRoute = route
+            selection = .files
+            return
+        }
+        if route.showTasks {
+            searchTaskPresentation = .init(space: route.space, jobID: route.runID, initialGroup: route.initialTaskGroup)
+            return
+        }
+        if route.page == HubNavItem.team.rawValue || route.discussionDraft != nil {
+            // 统一收口到非模态任务中心「协作」分页（支持直达协作任务或圆桌讨论），不再切到无侧栏孤岛页面。
+            searchTaskPresentation = .init(
+                space: route.space,
+                initialTab: .collaboration,
+                initialTeamTaskID: route.taskID,
+                openDiscussions: route.discussionDraft != nil,
+                initialDiscussionSeed: route.discussionDraft
+            )
+            return
+        }
         guard let page = HubNavItem(rawValue: route.page) else { return }
         searchText = route.searchQuery ?? ""
         sourceRoute = route
@@ -642,6 +695,7 @@ public struct RootView: View {
         if page == .chat {
             let model = chatModelCache.model(scope: hub.scope(for: route.space))
             Task {
+                defer { route.quickCapture?.reject() }
                 await model.load()
                 guard route.space == hub.spaceStore.current, sourceRoute?.id == route.id, selection == page else { return }
                 if let id = route.sessionID {
@@ -649,8 +703,52 @@ public struct RootView: View {
                 }
                 guard route.space == hub.spaceStore.current, sourceRoute?.id == route.id, selection == page else { return }
                 if let draft = route.draft {
-                    await model.prepareProductDraft(draft, workspaceID: route.workspaceID, mode: route.draftMode) {
-                        route.space == hub.spaceStore.current && sourceRoute?.id == route.id && selection == page
+                    let prepared: Bool
+                    if route.appendToActiveSession {
+                        prepared = await model.appendToActiveOrPrepareDraft(draft, workspaceID: route.workspaceID, mode: route.draftMode) {
+                            route.space == hub.spaceStore.current && sourceRoute?.id == route.id && selection == page
+                        }
+                    } else {
+                        prepared = await model.prepareProductDraft(draft, workspaceID: route.workspaceID, mode: route.draftMode) {
+                            route.space == hub.spaceStore.current && sourceRoute?.id == route.id && selection == page
+                        }
+                    }
+                    if let transfer = route.quickCapture {
+                        guard prepared, route.space == hub.spaceStore.current, sourceRoute?.id == route.id, selection == page else { return }
+                        transfer.accept(by: model, files: route.attachmentURLs)
+                        return
+                    }
+                    if prepared, !route.attachmentURLs.isEmpty, route.space == hub.spaceStore.current,
+                       sourceRoute?.id == route.id, selection == page {
+                        model.addAttachments(route.attachmentURLs)
+                    }
+                    if prepared, !route.references.isEmpty, route.space == hub.spaceStore.current,
+                       sourceRoute?.id == route.id, selection == page {
+                        model.addReferences(route.references)
+                    }
+                    if prepared, (route.suggestedWorkflow != nil || route.openArrangementEditor), route.space == hub.spaceStore.current,
+                       sourceRoute?.id == route.id, selection == page, let id = model.activeSessionId {
+                        model.arrangementEditor = .init(owner: id, shortcutText: nil, suggestion: route.suggestedWorkflow.map { .workflow($0) })
+                    }
+                    if prepared, route.space == hub.spaceStore.current, sourceRoute?.id == route.id, selection == page {
+                        applyPreselectedArrangement(from: route, to: model)
+                    }
+                } else if !route.attachmentURLs.isEmpty || !route.references.isEmpty || route.openArrangementEditor
+                            || route.preselectedAgentID != nil || route.preselectedSkillSlug != nil {
+                    if !route.appendToActiveSession && (!route.attachmentURLs.isEmpty || !route.references.isEmpty) {
+                        _ = await model.prepareProductDraft("", workspaceID: route.workspaceID, mode: route.draftMode) {
+                            route.space == hub.spaceStore.current && sourceRoute?.id == route.id && selection == page
+                        }
+                    } else if model.activeSessionId == nil {
+                        model.newSession()
+                    }
+                    if route.space == hub.spaceStore.current, sourceRoute?.id == route.id, selection == page {
+                        if !route.attachmentURLs.isEmpty { model.addAttachments(route.attachmentURLs) }
+                        if !route.references.isEmpty { model.addReferences(route.references) }
+                        if route.openArrangementEditor, let id = model.activeSessionId {
+                            model.arrangementEditor = .init(owner: id, shortcutText: nil, suggestion: route.suggestedWorkflow.map { .workflow($0) })
+                        }
+                        applyPreselectedArrangement(from: route, to: model)
                     }
                 }
             }
@@ -661,6 +759,17 @@ public struct RootView: View {
                     route.space == hub.spaceStore.current && sourceRoute?.id == route.id && selection == page
                 }
             }
+        }
+    }
+
+    private func applyPreselectedArrangement(from route: ProductRoute, to model: ChatViewModel) {
+        if let agentID = route.preselectedAgentID {
+            let names: [UUID: String] = route.preselectedAgentName.map { [agentID: $0] } ?? [:]
+            let spec = TurnExecutionSpec.agent(.init(agentID: agentID))
+            guard spec.isValid else { return }
+            model.setArrangement(ComposerArrangement(spec: spec, names: names, pinned: false), for: model.activeSessionId)
+        } else if let slug = route.preselectedSkillSlug, TurnExecutionSpec.skill(slug).isValid {
+            model.setArrangement(ComposerArrangement(spec: .skill(slug), names: [:], pinned: false), for: model.activeSessionId)
         }
     }
 
@@ -686,18 +795,43 @@ public struct RootView: View {
     @ViewBuilder private func spaceSearchSheet(_ context: SpaceSearchPresentation) -> some View {
         if let service = hub.makeSpaceSearchService(for: context.space) {
             let model = chatModelCache.model(scope: hub.scope(for: context.space))
-            SpaceSearchView(model: SpaceSearchModel(service: service, includeHidden: model.showHiddenSessions,
-                isCurrent: { hub.spaceStore.current == context.space }), onOpen: { value in
+            let canAppendCurrent = model.canAppendDraftToActiveSession
+            let makeReference: @MainActor (SpaceSearchPreview) -> ChatMessageReference = { value in
+                ChatMessageReference(
+                    kind: value.hit.kind.rawValue,
+                    title: value.hit.title.isEmpty ? L.string("search.space.untitled") : value.hit.title,
+                    content: value.content,
+                    truncated: value.truncated,
+                    sourceID: value.hit.sourceID
+                )
+            }
+            let quoteNewAction: (@MainActor (SpaceSearchPreview) throws -> Void)? = canAppendCurrent ? { @MainActor value in
+                guard context.space == hub.spaceStore.current else { throw SpaceSearchError.invalidScope }
+                pendingSearchRoute = ProductRoute(space: context.space, page: "chat",
+                    references: [makeReference(value)], appendToActiveSession: false)
+                spaceSearchPresentation = nil
+            } : nil
+            SpaceSearchView(
+                model: SpaceSearchModel(service: service, includeHidden: model.showHiddenSessions,
+                    initialQuery: context.initialQuery,
+                    isCurrent: { hub.spaceStore.current == context.space }),
+                quotePrimaryTitleKey: canAppendCurrent ? "search.space.quote_current" : "search.space.quote",
+                onOpen: { value in
                     guard context.space == hub.spaceStore.current else { return }
                     pendingSearchRoute = SpaceSearchRoutes.source(value); spaceSearchPresentation = nil
-                }, onQuote: { value in
+                },
+                onQuote: { value in
                     guard context.space == hub.spaceStore.current else { throw SpaceSearchError.invalidScope }
-                    pendingSearchRoute = ProductRoute(space: context.space, page: "chat", draft: SearchReferenceDraft.text(value))
+                    pendingSearchRoute = ProductRoute(space: context.space, page: "chat",
+                        references: [makeReference(value)], appendToActiveSession: canAppendCurrent)
                     spaceSearchPresentation = nil
-                }, onAction: { action in
+                },
+                onQuoteNew: quoteNewAction,
+                onAction: { action in
                     guard context.space == hub.spaceStore.current else { return }
                     pendingSearchCommand = (context.space, action); spaceSearchPresentation = nil
-                })
+                }
+            )
         } else { Text(L.string("error.database")).padding() }
     }
 
@@ -709,6 +843,8 @@ public struct RootView: View {
         switch action {
         case .firstTask: Task { await openFirstTaskGuidance() }
         case .taskCenter: searchTaskPresentation = .init(space: space)
+        case .team: searchTaskPresentation = .init(space: space, initialTab: .collaboration)
+        case .artifactLibrary: applyRoute(.init(space: space, page: "files", contentID: "artifacts"))
         case .newChat:
             let model = chatModelCache.model(scope: hub.scope(for: space))
             applyRoute(.init(space: space, page: "chat", draft: "", workspaceID: model.workspace(forSession: model.activeSessionId)?.id))
@@ -720,11 +856,13 @@ public struct RootView: View {
         let space = hub.spaceStore.current
         switch command {
         case .newChat: applyRoute(.init(space: space, page: "chat", draft: ""))
+        case .quickCapture:
+            QuickCapturePanelController.shared.toggle(hub: hub, onOpenMainWindow: {})
         case .search:
             pendingSearchRoute = nil; pendingSearchCommand = nil
             spaceSearchPresentation = .init(space: space)
         case .taskCenter: searchTaskPresentation = .init(space: space)
-        case .artifactLibrary: searchArtifactPresentation = .init(space: space)
+        case .artifactLibrary: applyRoute(.init(space: space, page: "files", contentID: "artifacts"))
         case .toggleSidebar: toggleSidebar()
         case .noteRecording, .notePaste:
             applyRoute(.init(space: space,page: "notes"))
@@ -768,6 +906,22 @@ public struct RootView: View {
                         searchArtifactPresentation = nil
                         ProductRoute.open(space: context.space, page: "chat", sessionID: model.activeSessionId)
                     }
+                }, onSaveToKnowledge: { record, onError in
+                    ArtifactLibraryHandoff.saveToKnowledge(record: record, spaceScope: hub.scope(for: context.space), store: store,
+                        roots: model.taskWorkspace(id: record.workspaceID)?.folderURLs ?? [], onComplete: { id in
+                        searchArtifactPresentation = nil
+                        ProductRoute.post(.init(space: context.space, page: "knowledge", contentID: id.uuidString))
+                    }, onError: onError)
+                }, knowledgeService: {
+                    hub.spaceStore.current == context.space ? hub.makeKnowledgeService(for: context.space) : nil
+                }, onKnowledgeSaved: { id in
+                    searchArtifactPresentation = nil
+                    ProductRoute.post(.init(space: context.space, page: "knowledge", contentID: id.uuidString))
+                }, noteStore: {
+                    hub.spaceStore.current == context.space ? hub.makeNoteStore(for: context.space) : nil
+                }, onDraftMail: { record, onError in
+                    ArtifactLibraryHandoff.draftMail(record: record, spaceScope: hub.scope(for: context.space), store: store,
+                        roots: model.taskWorkspace(id: record.workspaceID)?.folderURLs ?? [], onError: onError)
                 }, initialVersionID: context.versionID)
         } else { Text(L.string("error.database")).padding() }
     }
@@ -882,42 +1036,17 @@ public struct RootView: View {
 
     // MARK: - Sidebar（macOS 系统设置风格行）
 
-    private var sidebar: some View {
-        VStack(spacing: 0) {
-            // 空间切换器在侧栏顶部（默认标题栏样式：交通灯在标题栏，
-            // 无需避让，侧栏内容从顶部自然开始）
-            SpaceSwitcher(spaceStore: hub.spaceStore)
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
-                .padding(.bottom, 10)
+    /// 当前空间对话侧待处理角标总数：聚合本空间的团队写审批与普通对话待确认/待提问，严格不跨空间。
+    private var totalPendingChatAttentionCount: Int {
+        let currentSpace = hub.spaceStore.current
+        let model = chatModelCache.model(scope: hub.scope(for: currentSpace))
+        let chatPending = model.sessions.filter { $0.pendingConfirmation != nil || $0.pendingQuestion != nil }.count
+        return pendingTeamApprovals + chatPending
+    }
 
-            // 不用 List(selection:)：系统高亮（AppKit 层）与行内容（SwiftUI 层）不同帧更新，
-            // 是菜单项切换闪烁的根源。选中态由 SettingsStyleRow 自绘（高亮胶囊与文字同层同动画），
-            // 仅保留 sidebar 样式的原生布局与 hover。
-            List {
-                ForEach(HubNavSection.allCases, id: \.self) { section in
-                    Section(L.string(section.labelKey)) {
-                        ForEach(section.items) { item in
-                            Button { selectNavigationItem(item) } label: {
-                                SettingsStyleRow(
-                                    item: item,
-                                    isSelected: selection == item,
-                                    badgeCount: item == .team ? pendingTeamApprovals : 0
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .listRowSeparator(.hidden)
-                            .accessibilityIdentifier("nav." + item.rawValue)
-                            .accessibilityAddTraits(selection == item ? [.isSelected] : [])
-                        }
-                    }
-                }
-            }
-            .listStyle(.sidebar)
-            // 隐藏 List 自带背景，统一使用 Apple 官方配色
-            .scrollContentBackground(.hidden)
-        }
-        .background(ApplePalette.sidebarBackground)
+    private var sidebar: some View {
+        SidebarNavigationList(spaceStore: hub.spaceStore, selection: selection,
+            pendingTeamApprovals: totalPendingChatAttentionCount, onSelect: selectNavigationItem)
     }
 
     private func observeTeamApprovals(space: AppSpace) async {
@@ -951,28 +1080,33 @@ public struct RootView: View {
         case .scheduled:
             ScheduledTasksView(spaceScope: spaceScope, source: sourceRoute?.page == "scheduled" ? sourceRoute : nil)
         case .files:
-            FilesView(spaceScope: spaceScope)
+            let filesRoute = sourceRoute?.page == "files" || sourceRoute?.artifactVersionID != nil ? sourceRoute : nil
+            FilesView(
+                spaceScope: spaceScope,
+                initialArtifactsTab: filesRoute?.contentID == "artifacts" || filesRoute?.artifactVersionID != nil,
+                initialArtifactVersionID: filesRoute?.artifactVersionID
+            ) { artifact, url, record, store in
+                let space = spaceScope.space
+                let chatModel = chatModelCache.model(scope: spaceScope)
+                Task {
+                    guard await chatModel.prepareArtifactContinuation(
+                        artifact,
+                        sessionID: record.sessionID,
+                        workspaceID: record.workspaceID,
+                        snapshot: url,
+                        store: store
+                    ), hub.spaceStore.current == space else { return }
+                    ProductRoute.open(space: space, page: "chat", sessionID: chatModel.activeSessionId)
+                }
+            }
         case .knowledge:
             KnowledgeView(scope: spaceScope, source: sourceRoute?.page == "knowledge" ? sourceRoute : nil)
         case .memory:
             MemoryView(scope: spaceScope, sourceID: sourceRoute?.page == "memory" ? sourceRoute?.contentID.flatMap(UUID.init(uuidString:)) : nil).id(sourceRoute?.id)
         case .tools:
             SkillsView(spaceScope: spaceScope, sourceID: sourceRoute?.page == "tools" ? sourceRoute?.contentID : nil).id(sourceRoute?.id)
-        case .python:
-            PythonView(spaceScope: spaceScope)
-                .id(hub.spaceStore.current)
         case .database:
             DatabasesView(spaceScope: spaceScope)
-        case .browser:
-            BrowserView(scope: spaceScope)
-        case .ocr:
-            OCRView(scope: spaceScope)
-        case .audio:
-            AudioView(spaceScope: spaceScope)
-        case .images:
-            ImageViewerView(scope: spaceScope)
-        case .markdown:
-            MarkdownEditorView(spaceScope: spaceScope)
         case .usage:
             UsageView(scope: spaceScope)
         case .settings:
@@ -1050,7 +1184,7 @@ struct SidebarNavigationLayout<Sidebar: View, CompactSidebar: View, Detail: View
                 }
                 .frame(width: isCollapsed ? 64 : expandedSidebarWidth, alignment: .leading)
                 .frame(maxHeight: .infinity)
-                .background(ApplePalette.sidebarBackground)
+                .background(SidebarVibrancyBackground())
                 .clipped()
 
                 sidebarDivider
@@ -1078,9 +1212,7 @@ struct SidebarNavigationLayout<Sidebar: View, CompactSidebar: View, Detail: View
                     Color.clear
                         .frame(width: 8)
                         .contentShape(Rectangle())
-                        .onHover { hovering in
-                            (hovering ? NSCursor.resizeLeftRight : NSCursor.arrow).set()
-                        }
+                        .pointerStyle(.columnResize)
                         .gesture(
                             // 分隔条本身会移动，使用固定坐标避免位移被重复抵消。
                             DragGesture(minimumDistance: 1, coordinateSpace: .global)
@@ -1113,11 +1245,66 @@ struct SidebarNavigationLayout<Sidebar: View, CompactSidebar: View, Detail: View
     }
 }
 
+struct SidebarNavigationList: View {
+    let spaceStore: SpaceStore
+    let selection: HubNavItem
+    let pendingTeamApprovals: Int
+    let onSelect: (HubNavItem) -> Void
+
+    static let scrollableSections: [HubNavSection] = [.common, .resources, .abilities]
+    static let pinnedFooterItems: [HubNavItem] = [.help, .usage, .settings]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            SpaceSwitcher(spaceStore: spaceStore)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+
+            // 选中态与行内容在同一层绘制，避免 List(selection:) 的双层高亮闪烁。
+            List {
+                ForEach(Self.scrollableSections, id: \.self) { section in
+                    Section {
+                        ForEach(section.items) { item in
+                            SidebarNavigationButton(item: item, isSelected: selection == item,
+                                badgeCount: item == .chat ? pendingTeamApprovals : 0) { onSelect(item) }
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+                        }
+                    } header: {
+                        Text(L.string(section.labelKey))
+                            .font(MeetTypography.caption.weight(.semibold))
+                            .foregroundStyle(NavigationAppearance.supportingText)
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+
+            Divider()
+                .padding(.horizontal, 12)
+                .accessibilityHidden(true)
+
+            VStack(spacing: 4) {
+                ForEach(Self.pinnedFooterItems) { item in
+                    SidebarNavigationButton(item: item, isSelected: selection == item) { onSelect(item) }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .background(SidebarVibrancyBackground())
+        .accessibilityIdentifier("sidebar.expanded")
+    }
+}
+
 struct CompactSidebar: View {
     let spaceStore: SpaceStore
     let selection: HubNavItem
     let pendingTeamApprovals: Int
     let onSelect: (HubNavItem) -> Void
+
+    static let scrollableSections: [HubNavSection] = [.common, .resources, .abilities]
+    static let pinnedFooterItems: [HubNavItem] = [.help, .usage, .settings]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1127,28 +1314,16 @@ struct CompactSidebar: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 12) {
-                        ForEach(HubNavSection.allCases, id: \.self) { section in
+                        ForEach(Array(Self.scrollableSections.enumerated()), id: \.element) { index, section in
                             VStack(spacing: 4) {
                                 ForEach(section.items) { item in
-                                    Button { onSelect(item) } label: {
-                                        SettingsStyleRow(
-                                            item: item,
-                                            isSelected: selection == item,
-                                            badgeCount: item == .team ? pendingTeamApprovals : 0,
-                                            isCompact: true
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(L.string(item.labelKey))
-                                    .accessibilityLabel(L.string(item.labelKey))
-                                    .accessibilityValue(item == .team && pendingTeamApprovals > 0
-                                        ? String(format: L.string("team.approval.chat.pending_count"), pendingTeamApprovals) : "")
-                                    .accessibilityIdentifier("nav." + item.rawValue)
-                                    .accessibilityAddTraits(selection == item ? [.isSelected] : [])
-                                    .id(item)
+                                    SidebarNavigationButton(item: item, isSelected: selection == item,
+                                        badgeCount: item == .chat ? pendingTeamApprovals : 0,
+                                        isCompact: true) { onSelect(item) }
+                                        .id(item)
                                 }
                             }
-                            if section != .system {
+                            if index < Self.scrollableSections.count - 1 {
                                 Divider()
                                     .padding(.horizontal, 8)
                                     .accessibilityHidden(true)
@@ -1160,11 +1335,27 @@ struct CompactSidebar: View {
                 }
                 .scrollIndicators(.hidden)
                 .onChange(of: selection, initial: true) { _, item in
-                    proxy.scrollTo(item, anchor: .center)
+                    if !Self.pinnedFooterItems.contains(item) {
+                        proxy.scrollTo(item, anchor: .center)
+                    }
                 }
             }
+
+            Divider()
+                .padding(.horizontal, 10)
+                .accessibilityHidden(true)
+
+            VStack(spacing: 4) {
+                ForEach(Self.pinnedFooterItems) { item in
+                    SidebarNavigationButton(item: item, isSelected: selection == item, isCompact: true) {
+                        onSelect(item)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
         }
-        .background(ApplePalette.sidebarBackground)
+        .background(SidebarVibrancyBackground())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("sidebar.compact")
     }
@@ -1177,11 +1368,14 @@ struct CompactSidebar: View {
 private struct DatabaseUnavailableOverlay: View {
     let issue: SpaceStore.DatabaseIssue
     let hub: Hub
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         ZStack {
             Rectangle()
-                .fill(.ultraThinMaterial)
+                .fill(reduceTransparency
+                    ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor))
+                    : AnyShapeStyle(.ultraThinMaterial))
                 .ignoresSafeArea()
             VStack(alignment: .leading, spacing: 14) {
                 Label(L.string("db.unavailable.title"), systemImage: "exclamationmark.triangle.fill")
@@ -1215,7 +1409,9 @@ private struct DatabaseUnavailableOverlay: View {
             }
             .padding(24)
             .frame(maxWidth: 460, alignment: .leading)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(reduceTransparency
+                ? AnyShapeStyle(Color(nsColor: .controlBackgroundColor))
+                : AnyShapeStyle(.regularMaterial), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(Color.secondary.opacity(0.25), lineWidth: 0.5)
@@ -1242,14 +1438,14 @@ struct SpaceSwitcher: View {
             }) {
                 Image(systemName: spaceStore.current.iconName)
                     .symbolRenderingMode(.palette)
-                    .font(.system(size: 17, weight: .medium))
+                    .meetIcon(.navigation, weight: .medium)
                     .foregroundStyle(spaceStore.current.tint)
+                    .frame(width: MeetIcon.railWidth, height: MeetIcon.railHeight)
+                    .background(spaceStore.current.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: MeetIcon.railCornerRadius))
+                    .contentShape(RoundedRectangle(cornerRadius: MeetIcon.railCornerRadius))
             }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .frame(width: 44, height: 34)
-            .background(spaceStore.current.tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
-            .help(L.string(spaceStore.current.nameKey) + " · " + L.string("space.switch"))
+            .buttonStyle(.borderless)
+            .help(L.string(spaceStore.current.nameKey) + " · " + L.string("space.switch") + "\n" + L.string("space.isolation_note"))
             .accessibilityLabel(L.string("space.switch"))
             .accessibilityValue(L.string(spaceStore.current.nameKey))
             .accessibilityIdentifier("space.switch")
@@ -1259,81 +1455,135 @@ struct SpaceSwitcher: View {
     }
 
     private var expandedSwitcher: some View {
-        HStack(spacing: 6) {
-            ForEach(AppSpace.allCases) { space in
-                let isSelected = spaceStore.current == space
-                Button(action: { spaceStore.switchTo(space) }) {
-                    HStack(spacing: MeetSpacing.xs) {
-                        Image(systemName: space.iconName)
-                        Text(L.string(space.nameKey + ".short"))
-                    }
-                        .font(MeetTypography.secondary.weight(isSelected ? .medium : .regular))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, minHeight: 22)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(isSelected ? space.tint.opacity(0.16) : Color.clear)
-                        )
-                        .foregroundColor(isSelected ? space.tint : .secondary)
-                }
-                .buttonStyle(.plain)
-                .help(L.string(space.nameKey))
-                .accessibilityLabel(L.string(space.nameKey))
-            }
-
+        ViewThatFits(in: .horizontal) {
+            spaceOptions(stacked: false)
+            spaceOptions(stacked: true)
         }
         .padding(3)
         .background(Color.secondary.opacity(0.08))
         .cornerRadius(8)
         .help(L.string("space.isolation_note"))
     }
+
+    private func spaceOptions(stacked: Bool) -> some View {
+        HStack(spacing: 6) {
+            ForEach(AppSpace.allCases) { space in
+                let isSelected = spaceStore.current == space
+                let layout = stacked
+                    ? AnyLayout(VStackLayout(spacing: 3))
+                    : AnyLayout(HStackLayout(spacing: MeetSpacing.xs))
+                Button(action: { spaceStore.switchTo(space) }) {
+                    layout {
+                        Image(systemName: space.iconName)
+                            .foregroundStyle(space.tint)
+                        Text(L.string(space.nameKey + ".short"))
+                    }
+                        .font(MeetTypography.control.weight(isSelected ? .semibold : .regular))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .frame(maxWidth: .infinity, minHeight: stacked ? 52 : 32)
+                        .padding(.horizontal, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(isSelected ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(isSelected ? Color(nsColor: .separatorColor) : .clear)
+                        }
+                        .foregroundStyle(isSelected ? Color.primary : NavigationAppearance.supportingText)
+                }
+                .buttonStyle(.borderless)
+                .help(L.string(space.nameKey))
+                .accessibilityLabel(L.string(space.nameKey))
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            }
+        }
+    }
 }
 
 // MARK: - Nav Row
 
 /// 简洁导航行：单色线条图标放在 28pt 对齐区域内，配合 15pt 文本。
-/// 选中态自绘：高亮胶囊与文字同处一层、共用同一动画，杜绝双层不同帧的闪烁
+/// 选中态自绘：高亮与文字同处一层，避免双层不同帧的闪烁。
+private struct SidebarNavigationButton: View {
+    let item: HubNavItem
+    let isSelected: Bool
+    var badgeCount: Int = 0
+    var isCompact = false
+    let action: () -> Void
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            SettingsStyleRow(item: item, isSelected: isSelected, badgeCount: badgeCount,
+                isCompact: isCompact, isHovered: isHovered)
+        }
+        .buttonStyle(SidebarRowButtonStyle())
+        .focused($isFocused)
+        .onHover { isHovered = $0 }
+        .overlay {
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(isFocused ? Color(nsColor: .keyboardFocusIndicatorColor) : .clear, lineWidth: 2)
+                .allowsHitTesting(false)
+        }
+        .help(L.string(item.labelKey))
+        .accessibilityLabel(L.string(item.labelKey))
+        .accessibilityValue(badgeCount > 0 ? L.format("team.approval.chat.pending_count", badgeCount) : "")
+        .accessibilityIdentifier("nav." + item.rawValue)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+}
+
+private struct SidebarRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.65 : 1)
+    }
+}
+
 private struct SettingsStyleRow: View {
     let item: HubNavItem
     let isSelected: Bool
     var badgeCount: Int = 0
     var isCompact = false
+    var isHovered = false
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: item.iconName)
-                .font(.system(size: 18, weight: .regular))
+                .meetIcon(.navigation)
                 .symbolRenderingMode(.monochrome)
-                .foregroundColor(isSelected ? .white : .secondary)
-                .frame(width: 28, height: 28)
+                .foregroundStyle(isSelected ? Color.primary : NavigationAppearance.supportingText)
+                .frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize)
                 .overlay(alignment: .topTrailing) {
                     if badgeCount > 0 {
                         Text(badgeCount > 9 ? "9+" : "\(badgeCount)")
-                            .font(.system(size: 9, weight: .semibold).monospacedDigit())
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 3)
-                            .background(Color.red, in: Capsule())
+                            .font(MeetTypography.caption.bold().monospacedDigit())
+                            .foregroundStyle(Color.primary)
+                            .padding(.horizontal, 4)
+                            .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.red, lineWidth: 1.5))
                             .offset(x: 5, y: -3)
                     }
                 }
             if !isCompact {
                 Text(L.string(item.labelKey))
                     .font(MeetTypography.navigation.weight(isSelected ? .medium : .regular))
-                    .foregroundColor(isSelected ? .white : .primary)
+                    .foregroundStyle(Color.primary)
                     .lineLimit(1)
                     .fixedSize(horizontal: LanguageManager.shared.usesCompactLabels, vertical: false)
                     .help(L.string(item.labelKey))
                 Spacer(minLength: 0)
                 if item.isComingSoon {
                     Text(L.string("common.coming_soon"))
-                        .font(.system(size: 9))
+                        .font(MeetTypography.caption)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(Color.secondary.opacity(0.12))
                         .cornerRadius(4)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(NavigationAppearance.supportingText)
                 }
             }
         }
@@ -1341,11 +1591,19 @@ private struct SettingsStyleRow: View {
         .padding(.vertical, 5)
         .background(
             RoundedRectangle(cornerRadius: 7)
-                .fill(isSelected ? Color.accentColor : Color.clear)
+                .fill(isSelected ? Color(nsColor: .unemphasizedSelectedContentBackgroundColor) : Color.clear)
         )
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(isHovered && !isSelected ? Color.primary.opacity(0.06) : .clear)
+        )
+        .overlay {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(Color.primary.opacity(contrast == .increased ? 0.65 : 0.14), lineWidth: 1)
+            }
+        }
         .contentShape(Rectangle())
-        // 胶囊背景与文字变色同层同步过渡（选中态唯一来源，无可失步的双层）
-        .animation(.easeInOut(duration: 0.15), value: isSelected)
     }
 }
 

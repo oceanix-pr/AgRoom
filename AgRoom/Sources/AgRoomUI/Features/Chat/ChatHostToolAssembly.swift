@@ -11,15 +11,27 @@ import AppKit
 enum AppHostToolFactory {
     static let capabilities = EngineHostCapabilities.foregroundApp
 
-    static func make(spaceScope: SpaceScope, space: AppSpace, sessionID: UUID?) -> [any DispatcherTool] {
-        [
-            BrowserListTool(space: space), BrowserOpenTool(space: space),
+    static func make(spaceScope: SpaceScope, space: AppSpace, sessionID: UUID?,
+                     interactions: ForegroundInteractions? = nil) -> [any DispatcherTool] {
+        let browser: [any DispatcherTool] = [
+            BrowserListTool(space: space), BrowserOpenTool(space: space), BrowserClaimTool(space: space),
             BrowserReadTool(space: space, skillsDirectory: spaceScope.makeSkillStore()?.skillsDirectoryURL), BrowserClickTool(space: space),
             BrowserFillTool(space: space), BrowserScreenshotTool(space: space),
-            BrowserScrollTool(space: space), BrowserEvaluateTool(space: space),
+            BrowserScrollTool(space: space), BrowserEvaluateTool(space: space)
+        ]
+        var tools: [any DispatcherTool] = [
             NativeAppSchemaTool(spaceScope: spaceScope, space: space),
             NativeAppPrepareTool(spaceScope: spaceScope, space: space, sourceSessionID: sessionID)
         ]
+        if let interactions, interactions.run.owner.space == space, interactions.run.owner.sessionID == sessionID,
+           interactions.run.active {
+            if interactions.desktopEnabled {
+                tools.append(ComputerSettingsTool(context: interactions))
+                tools += ComputerPlan.Tool.allCases.map { ComputerTool(kind: $0, context: interactions) }
+            }
+            tools += browser.map { BrowserRunTool(base: $0, context: interactions) }
+        }
+        return tools
     }
 }
 
@@ -27,6 +39,7 @@ enum AppHostToolFactory {
 struct ChatEngineRequest {
     let space: AppSpace
     let settings: DaemonRunSettings
+    var submittedModel: ChatModelChoice? = nil
     let sessionID: UUID
     let runID: UUID
     let workspaceID: UUID?
@@ -43,6 +56,8 @@ extension ChatViewModel {
         let source = sessions[loc.sessionIndex].messages[loc.messageIndex].contextReport ?? RequestContextReport()
         var report = engine.requestReport
         report.mergeHistoryDisplay(from: source)
+        // Preflight may fail before the engine begins its provider loop.
+        report.executionSpec = report.executionSpec ?? source.executionSpec
         report.attachments = source.attachments
         report.attachmentWarnings = source.attachmentWarnings
         report.omittedImages = source.omittedImages
@@ -65,7 +80,7 @@ extension ChatViewModel {
     /// 组装本轮调度引擎：走共享组装层 EngineAssembly（与守护进程同一套逻辑，
     /// 保证退出移交前后工具面/系统提示词/采样参数一致）
     func buildEngine(
-        mode: ChatMode,
+        mode: ChatMode, submittedModel: ChatModelChoice?,
         workspacePath: String,
         permissionMode: PermissionMode,
         sessionID: UUID,
@@ -96,18 +111,46 @@ extension ChatViewModel {
             settings.taskBudget = limits.checkpoint()
         }
         if let makeEngine {
-            let engine = try await makeEngine(ChatEngineRequest(space: space, settings: settings, sessionID: sessionID,
+            let engine = try await makeEngine(ChatEngineRequest(space: space, settings: settings, submittedModel: submittedModel, sessionID: sessionID,
                 runID: runID, workspaceID: workspaceID, taskRequest: taskRequest, routingInput: routingInput, inputArtifactVersionIDs: inputArtifactVersionIDs,
                 goalProgress: goalProgress))
             if let context = settings.resourceContext { engine.setResourceContext(context) }
             return engine
         }
+        guard let submittedModel else { throw LLMError.providerUnavailable }
+        let enabled = permissionMode == .dangerFullAccess
+            ? (try? await spaceScope.makeProductPreferencesService()?.load(Bool.self, key: "computer-use")) == true : false
+        var interactions: ForegroundInteractions?
+        if let run = runState.current(for: sessionID), run.id.value == runID, run.space == space,
+           activeSessionId == sessionID, foregroundChatVisible, spaceScope.isCurrent,
+           settings.dataPolicy == .configuredServices, !run.interactionAccessRevoked, !run.isHandingOff, !Task.isCancelled {
+            if run.interactions == nil {
+                let created = ForegroundInteractions(owner: .init(space: space, sessionID: sessionID, runID: runID),
+                                                     desktopEnabled: enabled,
+                                                     modelSupportsImages: submittedModel.parameters.capabilities?.inputModalities.map { $0.isEmpty || $0.contains("image") } ?? true,
+                                                     isCurrent: { [weak self, weak run] in
+                    guard let self, let run else { return false }
+                    return self.foregroundChatVisible && self.spaceScope.isCurrent
+                        && self.activeSessionId == sessionID && self.isCurrentRun(run)
+                        && !run.interactionAccessRevoked && !run.isHandingOff
+                })
+                created.preview.onObserved = { [weak self, weak run] in
+                    guard let self, let run, self.foregroundChatVisible,
+                          self.activeSessionId == sessionID, self.isCurrentRun(run) else { return }
+                    if self.rightPanelMode == .closed {
+                        self.rightPanelMode = .floating
+                    }
+                }
+                run.interactions = created
+            }
+            interactions = run.interactions
+        }
         let engine = try await EngineAssembly.build(
             scope: spaceScope,
-            settings: settings,
+            settings: settings, submittedModel: submittedModel,
             // 前台声明实际支持的平台能力；WebKit/小应用工具由 UI 层注入。
             hostCapabilities: AppHostToolFactory.capabilities,
-            hostTools: AppHostToolFactory.make(spaceScope: spaceScope, space: space, sessionID: sessionID),
+            hostTools: AppHostToolFactory.make(spaceScope: spaceScope, space: space, sessionID: sessionID, interactions: interactions),
             allowsImageGeneration: true,
             allowsRemoteMCP: true,
             mcpFailureMessages: Dictionary(uniqueKeysWithValues: MCPError.Code.allCases.map {
@@ -160,6 +203,7 @@ extension ChatViewModel {
                 }
             }
         }
+        engine.onImagesUnsupported = { [support = interactions?.imageSupport] in support?.markTextOnly() }
         return engine
     }
 

@@ -21,41 +21,48 @@ extension ChatViewModel {
             // 工作区先于会话载入：会话归属解析与分组依赖注册表快照
             reloadWorkspaces()
             // 摘要加载：列表只取 id/标题/时间，切换会话时再按需加载完整消息
-            sessions = try await sessionService.getSummaries()
+            let summaries = try await sessionService.getSummaries()
+            // 多个入口可能同时跨过首次读取。先完成的加载已经接管会话和草稿。
+            guard !isLoaded else { return }
+            sessions = summaries
             // 草稿按会话归属从旧共享键分流到本空间键（归属未知项留在隔离恢复区）
-            drafts = loadDrafts(sessionIds: Set(sessions.map(\.id)))
+            let sessionIDs = Set(sessions.map(\.id))
+            drafts = loadDrafts(sessionIds: sessionIDs)
+            restoreArrangements(sessionIDs: sessionIDs)
             // 统一候选规则确定选中项：隐藏会话仅在「显示隐藏对话」开启时可选，
             // 不存在候选（全部隐藏或全部归档）时为空态，不回退到不符合规则的会话
             reconcileSelection()
             isLoaded = true
             ChatRunRegistry.shared.scheduleAttachmentSweep(for: self)
+            await reloadChatModels()
         } catch SessionServiceError.recordDecodingFailed {
+            guard !isLoaded else { return }
             errorMessage = L.string("error.chat.records_incompatible")
         } catch {
-            errorMessage = error.localizedDescription
+            guard !isLoaded else { return }
+            errorMessage = L.actionableError(error, fallbackKey: "error.database")
         }
     }
 
     // MARK: - Selection Rule (统一列表与详情的候选规则)
 
-    /// 会话列表与选择的统一候选规则：归档状态符合当前列表模式、隐藏状态符合「显示隐藏对话」设置。
-    /// 排序沿用左侧列表：置顶优先、更新时间倒序（`sort` 非稳定，并列显式比 updatedAt）。
-    /// 纯函数，供列表过滤与选择校验共同使用，并作为选择规则的回归测试入口
+    private static func isEligible(_ session: ChatSession, filter: SessionFilter, showHidden: Bool) -> Bool {
+        session.isArchived == (filter == .archived) && (!session.isHidden || showHidden)
+    }
+
+    private static func precedes(_ lhs: ChatSession, _ rhs: ChatSession) -> Bool {
+        if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+        return lhs.updatedAt > rhs.updatedAt
+    }
+
+    /// 列表与选中项共用筛选和排序规则，置顶优先，更新时间倒序。
     static func eligibleSessions(
         _ sessions: [ChatSession],
         filter: SessionFilter,
         showHidden: Bool
     ) -> [ChatSession] {
-        sessions
-            .filter { session in
-                guard session.isArchived == (filter == .archived) else { return false }
-                guard !session.isHidden || showHidden else { return false }
-                return true
-            }
-            .sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned }
-                return $0.updatedAt > $1.updatedAt
-            }
+        sessions.filter { isEligible($0, filter: filter, showHidden: showHidden) }
+            .sorted { precedes($0, $1) }
     }
 
     /// 在当前候选集合中校验选中项：仍有效则保留；失效则取候选首条；无候选则清空。
@@ -66,9 +73,14 @@ extension ChatViewModel {
         filter: SessionFilter,
         showHidden: Bool
     ) -> UUID? {
-        let candidates = eligibleSessions(sessions, filter: filter, showHidden: showHidden)
-        if let current, candidates.contains(where: { $0.id == current }) { return current }
-        return candidates.first?.id
+        // 只取首选项，无需构造并排序整个候选列表。并列时保留原顺序。
+        var best: ChatSession?
+        for session in sessions where isEligible(session, filter: filter, showHidden: showHidden) {
+            if session.id == current { return current }
+            if let best, !precedes(session, best) { continue }
+            best = session
+        }
+        return best?.id
     }
 
     /// 校验当前选中项：候选集合发生变化（启动 / 删除 / 隐藏 / 归档 / 切换筛选 /

@@ -100,7 +100,7 @@ struct NotesToolsView: View {
             }.formStyle(.grouped)
             if model.busy { HStack { ProgressView().controlSize(.small); Button(L.string("notes.cancel")) { model.cancel() } } }
             if let error = model.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-        }.padding(embedded ? 0 : 20).frame(width: embedded ? nil : 620, height: embedded ? nil : 620)
+        }.padding(embedded ? 0 : 20).resizableSheet(enabled: !embedded, minWidth: 560, idealWidth: 660, minHeight: 460, idealHeight: 620)
         .sheet(isPresented: Binding(get: { archiveMode != nil }, set: { if !$0 { archiveMode = nil } })) { NotesArchivePasswordView(model: model, importing: archiveMode ?? false) }
         .sheet(item: $model.pendingFileImport, onDismiss: {
             if model.pendingFileImport == nil { model.closeFileImport(keepReport: true) }
@@ -139,6 +139,6 @@ struct NoteImportPreview: View {
                 Button(L.string("notes.import.confirm")) { model.confirmImport() }.disabled(model.busy)
             }
             if let error = model.error { Text(error).foregroundStyle(.red) }
-        }.padding(24).frame(width: 680, height: 580)
+        }.padding(24).resizableSheet(minWidth: 560, idealWidth: 680, minHeight: 440, idealHeight: 580)
     }
 }

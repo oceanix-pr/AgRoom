@@ -94,6 +94,54 @@ struct CodingWorkflowTests {
         }
     }
 
+    @Test("Coding publishes managed tools first; a discovered Shell still needs the real approval")
+    func codingShellDiscovery() throws {
+        let f = try Fixture(); defer { try? FileManager.default.removeItem(at: f.base) }
+        let shell = ShellRunTool(defaultWorkingDirectory: f.reader.root.path, workspaceRoot: f.reader.root.path)
+        let tools: [any DispatcherTool] = [shell, ProjectInspectTool(reader: f.reader), RepositorySearchTool(reader: f.reader),
+            FilesReadRangeTool(reader: f.reader), FilesReadTool(service: f.service)]
+        let modules = DispatcherToolFactory.buildToolPromptModules(shellWorkingDirectory: f.reader.root.path,
+            repositoryToolsAvailable: true, availableToolNames: Set(tools.map { $0.definition.name }))
+        let engine = DispatcherEngine(tools: tools, systemPrompt: "fixture", toolDisclosure: .coding, toolPromptModules: modules)
+        let published = Set(engine.effectiveTools().map(\.name))
+        #expect(published == ToolCatalog.navigation.union(["project_inspect", "repo_search", "files_read_range", "files_read"]))
+        #expect(engine.effectiveRegisteredToolNames().contains("shell_run"))
+        let catalog = try #require(engine.toolCatalog)
+        let envelope = ToolCallRaw(id: "command", name: "tools_invoke", argumentsJSON: try CodingJSON.encode([
+            "name": "shell_run", "arguments_json": #"{"program":"sh","arguments":["-c","pwd"]}"#]))
+        #expect(catalog.resolve(envelope).name == "tools_invoke")
+        let result = try catalog.search(argumentsJSON: #"{"query":"shell_run","limit":1}"#)
+        let response = try #require(try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])
+        let guidance = try #require(response["tool_guidance"] as? [[String: String]])
+        let reading = try #require(modules.first { $0.id == "repositoryReading" })
+        #expect(engine.systemPrompt.contains(reading.text))
+        #expect(guidance.contains { $0["id"] == reading.id && $0["text"] == reading.text })
+        #expect(guidance.contains { $0["id"] == "projectChecks" && $0["text"]?.contains("unavailable") == true })
+        let call = catalog.resolve(envelope)
+        #expect(call.name == "shell_run")
+        let pending = try #require(DispatcherEngine.confirmationRequirement(call, toolsByName: ["shell_run": shell], authorizedKeys: []))
+        #expect(pending.kind == .hard && pending.hardReason == .readOnlyUnverified)
+        #expect(pending.availableApprovalDurations == [.once])
+    }
+
+    @Test("Project-check guidance accounts for the task, mode and actual registration")
+    func projectCheckGuidance() throws {
+        let reads: Set<String> = ["repo_search", "files_read_range", "project_inspect"]
+        let withBuild = reads.union(["project_build"])
+        func checks(_ names: Set<String>, _ mode: PermissionMode, host: Bool) throws -> String {
+            let modules = DispatcherToolFactory.buildToolPromptModules(permissionMode: mode, repositoryToolsAvailable: true,
+                availableToolNames: names, taskAllowsHostChecks: host)
+            let reading = try #require(modules.first { $0.id == "repositoryReading" })
+            #expect(!reading.text.contains("files_edit") && !reading.text.contains("shell_run"))
+            return try #require(modules.first { $0.id == "projectChecks" }).text
+        }
+        for text in [try checks(reads, .dangerFullAccess, host: true), try checks(withBuild, .workspaceWrite, host: true),
+                     try checks(withBuild, .dangerFullAccess, host: false)] {
+            #expect(text.contains("unavailable") && text.contains("not run") && !text.contains("Use project_build"))
+        }
+        #expect(try checks(withBuild, .dangerFullAccess, host: true).contains("fresh host approval"))
+    }
+
     @Test("Git changes use a bounded read-only workspace tool and reject outside metadata")
     func repositoryChanges() async throws {
         let f = try Fixture(); defer { try? FileManager.default.removeItem(at: f.base) }
@@ -309,6 +357,23 @@ struct CodingWorkflowTests {
         #expect(TokenEstimator.estimate(messages: history) <= 1500)
         message.content = "small"
         #expect(CodingHistory.messages([message], limit: 0, tokenBudget: 1000).isEmpty)
+    }
+
+    @Test("Empty and error assistant turns preserve the preceding request boundary")
+    func failedTurnHistory() throws {
+        let question = ChatMessage(role: .user, content: "Open Windows App")
+        for answer in [ChatMessage(role: .assistant, content: ""), ChatMessage(role: .error, content: ""),
+                       ChatMessage(role: .error, content: "Target unavailable")] {
+            let history = CodingHistory.messages([question, answer], limit: 8, tokenBudget: 2000)
+            #expect(history.map(\.role) == [.user, .assistant])
+            #expect(history.map(\.chatMessageID) == [question.id, answer.id])
+            #expect(try #require(history.last).text.isEmpty == false)
+            #expect(history.last?.historyTurn == nil && history.last?.historyEvidence == nil)
+            let resolved = ConversationHistory.resolve(history, origin: nil, rules: [], tools: [],
+                tokenBudget: 2000, requiresAssistantReasoning: true)
+            #expect(resolved.map(\.role) == [.user, .assistant])
+        }
+        #expect(CodingHistory.messages([.init(role: .user, content: "")], limit: 8, tokenBudget: 2000).isEmpty)
     }
 
     @Test("Automatic discovery activates engineering state only after an approved source edit")
@@ -782,10 +847,10 @@ struct HarnessProtocolTests {
         let engine = DispatcherEngine(tools: [tool], systemPrompt: "fixture", artifactStore: store)
         let log = ChildCheckpointLog()
         let capture = ToolArtifactCapture(store: store, origin: .init(space: .work, sessionID: nil, runID: UUID(),
-            workspaceID: nil, operationID: "parent", tool: "agent_fixture")) { _, _, snapshot, _ in
+            workspaceID: nil, operationID: "parent", tool: "agent_fixture"), checkpointChild: { _, _, snapshot, _ in
             log.append(snapshot)
             return action != "checkpointFailure" || snapshot.pendingToolCallIds.isEmpty
-        }
+        })
         let run = AgentTool.ChildRun(engine: engine, agentID: UUID(), toolName: "agent_fixture", parentCapture: capture)
         try run.installCheckpoint()
         let start = try await run.advance {
@@ -1068,8 +1133,8 @@ struct HarnessProtocolTests {
     }
 
     @Test("Deferred tools retain their real confirmation, call identity and wire transcript",
-          arguments: [ToolDisclosurePolicy.coding, .intentRouted([]), .goal(ToolCatalog.goalCore)])
-    func deferredToolConfirmation(policy: ToolDisclosurePolicy) async throws {
+          arguments: [ToolDisclosurePolicy.coding, .intentRouted([]), .goal(ToolCatalog.goalCore)], [false, true])
+    func deferredToolConfirmation(policy: ToolDisclosurePolicy, objectArguments: Bool) async throws {
         let host = UUID().uuidString + ".invalid"
         defer { HarnessProtocolStub.remove(host: host) }
         func call(_ id: String, _ name: String, _ arguments: String) throws -> String {
@@ -1077,7 +1142,7 @@ struct HarnessProtocolTests {
                 "function": ["name": name, "arguments": arguments]]]], options: [.sortedKeys])
             return openAI(String(decoding: data, as: UTF8.self), finish: "tool_calls", input: 10, output: 2)
         }
-        let invoke = #"{"name":"probe","arguments_json":"{}"}"#
+        let invoke = objectArguments ? #"{"name":"probe","arguments_json":{}}"# : #"{"name":"probe","arguments_json":"{}"}"#
         let p = provider(host: host, replies: [try call("search", "tools_search", #"{"query":"probe"}"#),
             try call("invoke", "tools_invoke", invoke), openAI(#"{"content":"Done"}"#, finish: "stop", input: 20, output: 3)])
         let guidance = "Host fixture guidance: inspect before using probe."
@@ -1113,6 +1178,62 @@ struct HarnessProtocolTests {
         #expect(messages.contains { $0["tool_call_id"] as? String == "invoke" })
     }
 
+    @Test("A discovered object invocation preserves workspace scope and read-only write denials")
+    func objectInvocationWorkspaceBoundary() async throws {
+        let fixture = try CodingWorkflowTests.Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+        _ = try fixture.file("source.txt", "workspace fixture")
+        let target = fixture.reader.root.appendingPathComponent("blocked.txt")
+        let outside = fixture.base.appendingPathComponent("outside")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let scoped = fixture.service.scoped(to: [fixture.reader.root])
+        let host = UUID().uuidString + ".invalid"
+        defer { HarnessProtocolStub.remove(host: host) }
+        func call(_ id: String, _ name: String, _ arguments: [String: Any]) throws -> String {
+            let argumentsJSON = String(decoding: try JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys]), as: UTF8.self)
+            let frame = String(decoding: try JSONSerialization.data(withJSONObject: ["tool_calls": [["index": 0, "id": id,
+                "function": ["name": name, "arguments": argumentsJSON]]]], options: [.sortedKeys]), as: UTF8.self)
+            return openAI(frame, finish: "tool_calls")
+        }
+        let p = provider(host: host, replies: [
+            try call("search", "tools_search", ["query": "files_list 列出工作区文件", "limit": 1]),
+            try call("read", "tools_invoke", ["name": "files_list", "arguments_json": ["path": fixture.reader.root.path]]),
+            try call("outside", "tools_invoke", ["name": "files_list", "arguments_json": ["path": outside.path]]),
+            try call("write-search", "tools_search", ["query": "files_write", "limit": 1]),
+            try call("write", "tools_invoke", ["name": "files_write", "arguments_json": ["path": target.path, "content": "blocked"]]),
+            openAI(#"{"content":"Read completed; write denied."}"#, finish: "stop")
+        ])
+        let engine = DispatcherEngine(provider: p,
+            tools: [FilesListTool(service: scoped), FilesWriteTool(service: scoped)],
+            systemPrompt: "fixture", permissionPolicy: .init(mode: .readOnly, fileAreaPolicy: nil),
+            toolDisclosure: .intentRouted([]))
+        guard case .finished(_, _, let trace, _, _, _, _) = try await engine.run(userMessage: "List the workspace and try saving a file", history: []) else {
+            Issue.record("Read-only policy should reject the write without requesting approval"); return
+        }
+        #expect(trace.contains { $0.toolName == "files_list" && $0.succeeded && $0.resultFull?.contains("source.txt") == true })
+        #expect(trace.contains { $0.toolName == "files_list" && !$0.succeeded })
+        #expect(trace.contains { $0.toolName == "files_write" && !$0.succeeded })
+        #expect(!trace.contains { $0.toolName == "tools_invoke" })
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+    }
+
+    @Test("A directly published schema supports invocation envelopes and exact-name rediscovery")
+    func publishedToolInvocation() async throws {
+        let host = UUID().uuidString + ".invalid"
+        defer { HarnessProtocolStub.remove(host: host) }
+        let p = provider(host: host, replies: [
+            openAI(#"{"tool_calls":[{"index":0,"id":"invoke","function":{"name":"tools_invoke","arguments":"{\"name\":\"probe\",\"arguments_json\":{}}"}}]}"#, finish: "tool_calls"),
+            openAI(#"{"content":"Done"}"#, finish: "stop")
+        ])
+        let engine = DispatcherEngine(provider: p, tools: [Probe()], systemPrompt: "fixture", toolDisclosure: .intentRouted(["probe"]))
+        _ = try await engine.run(userMessage: "Read the fixture", history: [])
+        #expect(engine.takeSnapshot().trace.contains { $0.toolName == "probe" && $0.succeeded })
+        let catalog = try #require(engine.toolCatalog)
+        let result = try catalog.search(argumentsJSON: #"{"query":"probe 读取 fixture","limit":1}"#)
+        let receipt = try #require(try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])
+        #expect((receipt["tools"] as? [[String: Any]])?.first?["name"] as? String == "probe")
+    }
+
     @Test("Routing co-selects production tool schemas and their prompt modules",
           arguments: [LocalIntentDomain.conversation, .files, .execution, .knowledge, .skills, .web])
     func routedProductionPrompts(domain: LocalIntentDomain) async throws {
@@ -1131,7 +1252,8 @@ struct HarnessProtocolTests {
             shellWorkingDirectory: fixture.reader.root.path, fileAreaService: fixture.service,
             conversationWorkspacePath: fixture.reader.root.path, repositoryToolsAvailable: true,
             availableToolNames: available)
-        let direct = LocalIntentRoute(domains: [domain]).directToolNames(definitions: tools.map(\.definition), query: domain.rawValue)
+        let query = domain == .execution ? "Run this command: pwd" : (domain == .conversation ? "你好" : domain.rawValue)
+        let direct = LocalIntentRoute(domains: [domain]).directToolNames(definitions: tools.map(\.definition), query: query)
         let policy = PermissionPolicy(mode: .workspaceWrite, fileAreaPolicy: nil)
         let base = DispatcherToolFactory.buildSystemPrompt(agents: [], skills: [], memories: [],
             replyLanguageInstruction: "Chinese", personaInstruction: "Be concise.", dispatcherName: "小智",
@@ -1139,7 +1261,7 @@ struct HarnessProtocolTests {
             + "\n" + policy.systemPromptSection(workspacePath: fixture.reader.root.path)
         let engine = DispatcherEngine(provider: p, tools: tools, systemPrompt: base,
             toolDisclosure: .intentRouted(direct), toolPromptModules: modules)
-        _ = try await engine.run(userMessage: domain == .conversation ? "你好" : domain.rawValue, history: [])
+        _ = try await engine.run(userMessage: query, history: [])
         let request = try #require(HarnessProtocolStub.requests(host: host).first)
         let sentTools = try #require(request["tools"] as? [[String: Any]])
         let sentNames = Set(sentTools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
@@ -1379,8 +1501,8 @@ struct HarnessProtocolTests {
         #expect(try HarnessProtocolStub.requests(host: host).count == 2)
     }
 
-    @Test("Signed deferred calls and loaded schemas survive snapshot restore without changing wire tools", arguments: [false, true])
-    func signedDeferredRestore(intentRouting: Bool) async throws {
+    @Test("Signed deferred calls and loaded schemas survive snapshot restore without changing wire tools", arguments: [false, true], [false, true])
+    func signedDeferredRestore(intentRouting: Bool, objectArguments: Bool) async throws {
         let host = UUID().uuidString + ".anthropic.com.invalid"
         defer { HarnessProtocolStub.remove(host: host) }
         func stream(id: String, name: String, arguments: String) throws -> String {
@@ -1393,7 +1515,7 @@ struct HarnessProtocolTests {
             return try events.map { "data: " + String(decoding: try JSONSerialization.data(withJSONObject: $0), as: UTF8.self) + "\n\n" }.joined()
         }
         let final = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Done\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
-        let arguments = #"{"name":"probe","arguments_json":"{}"}"#
+        let arguments = objectArguments ? #"{"name":"probe","arguments_json":{}}"# : #"{"name":"probe","arguments_json":"{}"}"#
         let p = provider(host: host, replies: [try stream(id: "search", name: "tools_search", arguments: #"{"query":"probe"}"#),
             try stream(id: "invoke", name: "tools_invoke", arguments: arguments), final])
         let disclosure: ToolDisclosurePolicy = intentRouting ? .intentRouted(["files_read_range"]) : .coding
@@ -1469,6 +1591,47 @@ struct HarnessProtocolTests {
         compacted[1].text = "[Schema omitted during compaction; retrieve it again]"
         catalog.synchronize(with: compacted)
         #expect(catalog.resolve(call).name == "tools_invoke")
+    }
+
+    @Test("Invocation errors distinguish malformed data, missing tools, unloaded schemas and skill restrictions")
+    func invocationFailureReasons() async throws {
+        let catalog = ToolCatalog(definitions: [Probe().definition])
+        let tool = ToolInvokeTool(catalog: catalog)
+        func failure(_ arguments: String) async -> String {
+            do {
+                _ = try await tool.execute(argumentsJSON: arguments)
+                Issue.record("An unresolved invocation must not execute")
+                return ""
+            } catch let error as ToolExecutionFailure { return error.message }
+            catch { Issue.record("Unexpected invocation error: \(error)"); return "" }
+        }
+        for value in [#"[]"#, #""[]""#, #""{broken}""#, "null", "42"] {
+            let message = await failure("{\"name\":\"probe\",\"arguments_json\":\(value)}")
+            #expect(message.contains("arguments_json") && !message.contains("tools_search"))
+        }
+        let call = #"{"name":"probe","arguments_json":{}}"#
+        #expect(await failure(call).contains("complete schema"))
+        #expect(await failure(#"{"name":"unknown","arguments_json":{}}"#).contains("not registered"))
+        _ = try catalog.search(argumentsJSON: #"{"query":"probe"}"#)
+        #expect(await failure(call).contains("separate tool rounds"))
+        catalog.setRestricted([])
+        #expect(await failure(call).contains("allowed-tools"))
+        #expect(await failure(#"{"name":"tools_search","arguments_json":{}}"#).contains("cannot be wrapped"))
+    }
+
+    @Test("Published schemas must match the registered version before resolving an envelope")
+    func publishedSchemaVersion() throws {
+        let current = Probe().definition
+        let stale = ToolDefinition(name: current.name, description: current.description,
+            parametersSchemaJSON: #"{"type":"object","properties":{"obsolete":{"type":"string"}},"required":["obsolete"]}"#)
+        let catalog = ToolCatalog(definitions: [current], directToolNames: [current.name])
+        let invocation = ToolCallRaw(id: "invoke", name: "tools_invoke", argumentsJSON: #"{"name":"probe","arguments_json":{}}"#)
+        catalog.synchronize(with: [], publishedDefinitions: [stale])
+        #expect(catalog.resolve(invocation).name == "tools_invoke")
+        catalog.synchronize(with: [], publishedDefinitions: [current])
+        #expect(catalog.resolve(invocation).name == current.name)
+        catalog.setRestricted([])
+        #expect(catalog.resolve(invocation).name == "tools_invoke")
     }
 
     @Test("Delegated agents use the same scoped read-only repository tools")
@@ -1642,8 +1805,27 @@ struct HarnessProtocolTests {
         #expect(restored?.latestChecks.count == 3)
     }
 
-    @Test("Completion repair is bounded and its budget survives snapshot restore")
-    func boundedRepair() async throws {
+    private func repairEngine(provider: CloudProvider, fixture f: CodingWorkflowTests.Fixture,
+                              runtime: CodingTaskRuntime, hostChecks: Bool) -> DispatcherEngine {
+        let area = FileAreaPolicy(service: f.service, defaultWriteRoots: [f.reader.root])
+        let policy = PermissionPolicy(mode: .dangerFullAccess, fileAreaPolicy: area)
+        let scope = TaskExecutionScope.make(space: .work, sessionID: runtime.sessionID, runID: runtime.runID,
+            parentRunID: nil, workspaceID: nil, workspacePath: f.reader.root.path, readRoots: [f.reader.root],
+            writeRoots: [f.reader.root], artifactRoots: [], mode: .dangerFullAccess, autoReviewEnabled: false,
+            policyVersion: AutoReviewService.ruleVersion, userRequest: "Repair tests", allowsHostExecution: hostChecks)
+        let context = ExecutionContext(space: .work, runID: runtime.runID, permissionPolicy: policy, taskScope: scope)
+        var build = ProjectBuildTool(service: f.service, space: .work, workspaceRoot: f.reader.root.path,
+            cacheRoot: f.base.appendingPathComponent("cache"), codingTask: runtime, repository: f.reader)
+        build.run = { _ in
+            Issue.record("Repair guidance or a rejected request must not execute a build")
+            return ChildProcessResult(outcome: .exited(1), stdout: "", stderr: "unexpected execution", duration: 0)
+        }
+        return DispatcherEngine(provider: provider, tools: [build], systemPrompt: "fixture", maxSteps: 8,
+            fileAreaPolicy: area, executionContext: context, codingTask: runtime)
+    }
+
+    @Test("Completion repair is bounded when host checks are possible, skipped otherwise, including on restore", arguments: [true, false])
+    func boundedRepair(hostChecks: Bool) async throws {
         let f = try CodingWorkflowTests.Fixture(); defer { try? FileManager.default.removeItem(at: f.base) }
         let runtime = f.runtime()
         try await runtime.begin(request: "Repair tests")
@@ -1654,20 +1836,20 @@ struct HarnessProtocolTests {
         defer { HarnessProtocolStub.remove(host: host) }
         let done = openAI(#"{"content":"Blocked by fixture"}"#, finish: "stop")
         let p = provider(host: host, replies: [done, done, done, done])
-        let engine = DispatcherEngine(provider: p, tools: [Probe()], systemPrompt: "fixture", maxSteps: 8, codingTask: runtime)
+        let engine = repairEngine(provider: p, fixture: f, runtime: runtime, hostChecks: hostChecks)
         _ = try await engine.run(userMessage: "repair", history: [])
-        #expect(try HarnessProtocolStub.requests(host: host).count == 3)
+        #expect(try HarnessProtocolStub.requests(host: host).count == (hostChecks ? 3 : 1))
         let snapshot = try JSONDecoder().decode(EngineRunSnapshot.self, from: JSONEncoder().encode(engine.takeSnapshot()))
-        #expect(snapshot.codingRepairAttempts == 2)
-        let recovered = DispatcherEngine(provider: p, tools: [Probe()], systemPrompt: "fixture", maxSteps: 8, codingTask: runtime)
+        #expect(snapshot.codingRepairAttempts == (hostChecks ? 2 : 0))
+        let recovered = repairEngine(provider: p, fixture: f, runtime: runtime, hostChecks: hostChecks)
         guard case .finished(_, _, _, _, _, _, let assessment) = try await recovered.run(fromSnapshot: snapshot) else {
             Issue.record("Expected bounded failure"); return
         }
         #expect(assessment.code == .codeVerificationFailed)
-        #expect(try HarnessProtocolStub.requests(host: host).count == 4)
+        #expect(try HarnessProtocolStub.requests(host: host).count == (hostChecks ? 4 : 2))
     }
 
-    @Test("A denied operation suppresses completion-driven retries")
+    @Test("A denied build suppresses completion-driven retries")
     func deniedRepairDoesNotRepeat() async throws {
         let f = try CodingWorkflowTests.Fixture(); defer { try? FileManager.default.removeItem(at: f.base) }
         let runtime = f.runtime()
@@ -1676,9 +1858,9 @@ struct HarnessProtocolTests {
             exitCode: 1, succeeded: false, inputRevision: nil, outputRevision: nil, logPath: "test.log", diagnostics: []))
         let host = UUID().uuidString + ".invalid"
         defer { HarnessProtocolStub.remove(host: host) }
-        let call = openAI(#"{"tool_calls":[{"index":0,"id":"t","function":{"name":"probe","arguments":"{}"}}]}"#, finish: "tool_calls")
+        let call = openAI(#"{"tool_calls":[{"index":0,"id":"t","function":{"name":"project_build","arguments":"{\"action\":\"swift_test\"}"}}]}"#, finish: "tool_calls")
         let p = provider(host: host, replies: [call, openAI(#"{"content":"Operation declined"}"#, finish: "stop")])
-        let engine = DispatcherEngine(provider: p, tools: [Probe(confirms: true)], systemPrompt: "fixture", maxSteps: 8, codingTask: runtime)
+        let engine = repairEngine(provider: p, fixture: f, runtime: runtime, hostChecks: true)
         guard case .needsConfirmation = try await engine.run(userMessage: "repair", history: []) else {
             Issue.record("Expected confirmation"); return
         }

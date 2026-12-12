@@ -127,6 +127,10 @@ public struct ConfirmationRequirement: Codable, Sendable, Equatable {
         /// Shell 高风险命令
         case highRiskCommand
         case directoryWrite
+        /// 不能在已授权范围内证明只读；不代表程序一定会改文件。
+        case readOnlyUnverified
+        case outputOverwrite
+        case outputAppend
         /// 显式宿主执行：不受 App Sandbox 保护，不能记住或复用批准。
         case hostExecution
         /// 浏览器页面写脚本
@@ -134,9 +138,25 @@ public struct ConfirmationRequirement: Codable, Sendable, Equatable {
         case arbitraryScript
         /// Browser submission or a page handler whose effects cannot be proven by the host.
         case browserAction
+        case desktopInteraction
         /// 不可逆操作（删除 / 覆盖）
         case irreversible
         case unspecified
+
+        /// Stable audit category, also used to avoid repeating the same reason on the card.
+        public var manualReviewCode: String {
+            switch self {
+            case .hostExecution: "host_execution"
+            case .desktopInteraction: "desktop_interaction"
+            case .directoryWrite: "directory_write"
+            case .readOnlyUnverified: "unverified_shell"
+            case .outputOverwrite: "output_overwrite"
+            case .outputAppend: "output_append"
+            case .highRiskCommand: "high_risk_command"
+            case .irreversible: "irreversible"
+            default: "hard_confirmation"
+            }
+        }
     }
 
     /// 授权有效期选项：确认卡按该顺序展示互斥选择。
@@ -245,8 +265,9 @@ public protocol DispatcherTool: Sendable {
     /// 按参数动态判定是否需要确认（默认沿用静态属性；如 SQL 读免确认/写需确认）
     /// 必须是协议要求才能在 existential 调用上动态派发（否则实现会被扩展默认值遮蔽）
     func requiresConfirmation(argumentsJSON: String) -> Bool
-    /// 硬确认：命中即无视本轮授权与任何授权池，逐次必问用户。
-    /// 用于按脚本内容分级的高风险操作（如 browser_evaluate 的页面写脚本）
+    /// 即使权限模式允许读取，也保留工具声明的人工确认与有限本轮授权。
+    func requiresReadConfirmation(argumentsJSON: String) -> Bool
+    /// 硬确认优先于所有授权池，必须逐次由用户批准。
     func requiresHardConfirmation(argumentsJSON: String) -> Bool
     /// 审批路由：明确声明该调用只能人工、可由确定性规则批准，还是可交给模型审核。
     /// 默认 `.manualOnly`；新增工具必须显式接入。
@@ -319,6 +340,7 @@ extension DispatcherTool {
         requiresConfirmation
     }
 
+    public func requiresReadConfirmation(argumentsJSON: String) -> Bool { false }
     public func requiresHardConfirmation(argumentsJSON: String) -> Bool { false }
 
     public func approvalRoute(argumentsJSON: String) -> ApprovalRoute { .manualOnly }

@@ -162,7 +162,8 @@ extension DispatcherEngine {
         // 有权限模式时，只读能力本身不需要用户确认；高风险只读调用已在上方硬确认处截住。
         // 旧装配（无模式策略）仍按工具自身确认要求处理。
         if permissionPolicy != nil,
-           tool.permissionClass(argumentsJSON: argumentsJSON) == .readOnly {
+           tool.permissionClass(argumentsJSON: argumentsJSON) == .readOnly,
+           !tool.requiresReadConfirmation(argumentsJSON: argumentsJSON) {
             return nil
         }
         let roundKey = tool.roundAuthorizationKey(argumentsJSON: call.argumentsJSON)

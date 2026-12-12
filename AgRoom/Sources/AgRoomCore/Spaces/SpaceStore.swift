@@ -129,12 +129,12 @@ public final class SpaceStore {
         self.init(current: stored.flatMap(AppSpace.init(rawValue:)) ?? .work, persistsSelection: true, open: Self.openDatabase)
     }
 
-    /// 切换空间（持久化选择；UI 侧依据 current 变化重建页面）
+    /// 切换展示空间，不停止原空间中仍在执行的对话与工具任务。
     public func switchTo(_ space: AppSpace) {
         guard space != current else { return }
         DuckDuckGoSearchChannel.clear(space: current)
-        ScopedHTTPTransportPool.shared.invalidate(space: current)
-        SourceKitLSPTransport.invalidate(current)
+        // HTTP 与 SourceKit 传输已按空间隔离；任务沿用原空间依赖直到正常收尾。
+        // 不在这里 invalidate（包括正在构建的连接），取消由任务或显式清理负责。
         selectionGeneration &+= 1
         current = space
         if persistsSelection { UserDefaults.standard.set(space.rawValue, forKey: StorageKeys.currentSpace) }

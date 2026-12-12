@@ -31,6 +31,24 @@ extension Int {
     }
 }
 
+/// The host app supplies the updater. Other UI hosts never start a network check.
+public struct AppUpdateActions: Sendable {
+    public static let releasesURL = URL(string: "https://github.com/oceanix-pr/AgRoom/releases")
+    public let canCheck: Bool
+    let automaticChecks: Binding<Bool>
+    public let check: @MainActor @Sendable () -> Void
+
+    public init(canCheck: Bool, automaticChecks: Binding<Bool>, check: @escaping @MainActor @Sendable () -> Void) {
+        self.canCheck = canCheck
+        self.automaticChecks = automaticChecks
+        self.check = check
+    }
+}
+
+extension EnvironmentValues {
+    @Entry public var appUpdateActions: AppUpdateActions? = nil
+}
+
 // MARK: - Settings View
 
 /// 设置分类：固定名称与顺序，不随助手昵称变化。
@@ -83,6 +101,7 @@ public struct SettingsView: View {
     @State private var selectedTab: SettingsTab = .general
     @State private var showingPythonEnvironment = false
     @State private var mcpSettingsSpace: AppSpace?
+    @Environment(\.appUpdateActions) private var updates
     @Environment(\.scenePhase) private var scenePhase
     /// 调度 Agent 回复语言（默认 system：跟随系统语言；@AppStorage 持久化）
     @AppStorage("agroom.agentReplyLanguage") private var agentReplyLanguage: AppLanguage = .system
@@ -90,7 +109,7 @@ public struct SettingsView: View {
     @AppStorage(DispatcherSettings.nicknameKey) private var dispatcherNickname = ""
     /// Application capability switches; model generation parameters live in the global database.
     @AppStorage(DispatcherSettings.teamTasksEnabledKey) private var teamTasksEnabled = false
-    @AppStorage(DispatcherSettings.teamWritesEnabledKey) private var teamWritesEnabled = false
+    @AppStorage(DispatcherSettings.teamWritesEnabledKey) private var teamWritesEnabled = true
     @AppStorage(DispatcherSettings.scheduledTasksEnabledKey) private var scheduledTasksEnabled = false
     /// 调度 Agent 人设（预设 + 自定义描述）
     @AppStorage(DispatcherSettings.personaKey) private var dispatcherPersona: DispatcherPersona = .standard
@@ -107,6 +126,7 @@ public struct SettingsView: View {
     /// 当前空间的智体摘要
     @State private var agents: [Agent] = []
     @State private var providers: [LLMProviderConfig] = []
+    @State private var auxiliaryProviderID: UUID? = ProviderConfigService.auxiliaryProviderID
     @State private var movingProviderID: UUID?
     @State private var providerLoadID = UUID()
     @State private var editingProvider: LLMProviderConfig?
@@ -119,6 +139,7 @@ public struct SettingsView: View {
     @State private var quickPromptSaveTask: Task<Void, Never>?
     @State private var hasLegacyQuickPrompts = false
     @State private var showingLegacyPromptMigration = false
+    @State private var showingSnippetManager = false
     /// 脚本与权限完整页面（仅当前空间）
     @State private var showingScriptPermissions = false
     @State private var showingGlobalLegacyRecovery = false
@@ -170,7 +191,11 @@ public struct SettingsView: View {
 
     public init(spaceScope: SpaceScope, initialTab: SettingsTab? = nil) {
         let space = spaceScope.space
-        self.init(spaceScope: spaceScope, notesModel: NotesLifecycle.retained(space: space, spaceScope: spaceScope) ?? NotesModel(spaceScope: spaceScope), initialTab: initialTab)
+        self.init(
+            spaceScope: spaceScope,
+            notesModel: NotesLifecycle.retained(space: space, spaceScope: spaceScope) ?? NotesModel(spaceScope: spaceScope),
+            initialTab: initialTab
+        )
     }
 
     init(spaceScope: SpaceScope, notesModel: NotesModel, initialTab: SettingsTab? = nil) {
@@ -186,16 +211,24 @@ public struct SettingsView: View {
             categoryList
             Divider()
             VStack(alignment: .leading, spacing: 0) {
-                Text(L.string(selectedTab.titleKey))
-                    .font(MeetTypography.pageTitle)
-                    .padding(20)
+                HStack(spacing: MeetSpacing.sm) {
+                    Text(L.string(selectedTab.titleKey))
+                        .font(MeetTypography.pageTitle)
+                    SpaceIdentityTag(space: space, compact: true)
+                    Spacer()
+                }
+                .padding(.horizontal, MeetSpacing.md)
+                .columnHeader()
                 Divider()
                 selectedContent
                     .id(selectedTab)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .windowBackgroundColor))
         }
+        .font(MeetTypography.control)
+        .dynamicTypeSize(interfaceTypography.isLarge ? .xxLarge : .large)
         .sheet(isPresented: Binding(get: { notePanel != nil }, set: { if !$0 { notePanel = nil } })) {
             VStack(spacing: 0) {
                 HStack {
@@ -205,7 +238,7 @@ public struct SettingsView: View {
                 }.padding(16)
                 if notePanel == "privacy" { NotesLocalModelsView(model: notesModel, page: .privacy, embedded: true) }
                 else { NotesToolsView(model: notesModel, page: notePanel == "mcp" ? .mcp : .data, embedded: true) }
-            }.frame(width: 680, height: 680)
+            }.resizableSheet(minWidth: 600, idealWidth: 720, minHeight: 480, idealHeight: 680)
         }
         .onChange(of: spaceScope.selectedSpace) { _, _ in notePanel = nil }
         .task { await load() }
@@ -238,7 +271,7 @@ public struct SettingsView: View {
                 PythonEnvironmentTab(spaceScope: spaceScope)
                     .id(spaceScope.selectedSpace)
             }
-            .frame(minWidth: 680, idealWidth: 760, minHeight: 560, idealHeight: 680)
+            .resizableSheet(minWidth: 640, idealWidth: 760, minHeight: 520, idealHeight: 680)
         }
         .sheet(item: $mcpSettingsSpace) { space in
             MCPSettingsView(service: spaceScope.makeMCPServerConfigService(), space: space)
@@ -292,35 +325,59 @@ public struct SettingsView: View {
         L.format("settings.scope.space", L.string(spaceScope.space.nameKey))
     }
 
+    private static let globalSettingsTabs: [SettingsTab] = [.general, .providers]
+    private static let spaceSettingsTabs: [SettingsTab] = [.assistant, .notes, .knowledge, .tools, .security, .data]
+
     private var categoryList: some View {
         ScrollView {
-            VStack(spacing: 4) {
-                ForEach(SettingsTab.allCases, id: \.self) { tab in
-                    Button {
-                        selectedTab = tab
-                    } label: {
-                        Label(L.string(tab.titleKey), systemImage: tab.symbol)
-                            .font(.body)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 11)
-                            .contentShape(Rectangle())
-                            .background(
-                                selectedTab == tab ? Color.accentColor.opacity(0.12) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 8)
-                            )
-                            .foregroundStyle(selectedTab == tab ? Color.accentColor : Color.primary)
+            VStack(alignment: .leading, spacing: SecondarySidebarMetrics.sectionSpacing) {
+                VStack(alignment: .leading, spacing: SecondarySidebarMetrics.itemSpacing) {
+                    Text(L.string("settings.section.global"))
+                        .font(MeetTypography.caption.weight(.semibold))
+                        .foregroundStyle(NavigationAppearance.supportingText)
+                        .padding(.horizontal, SecondarySidebarMetrics.rowHorizontalPadding)
+                        .padding(.bottom, 2)
+                    ForEach(Self.globalSettingsTabs, id: \.self) { tab in
+                        SecondarySidebarNavButton(
+                            title: L.string(tab.titleKey),
+                            systemImage: tab.symbol,
+                            isSelected: selectedTab == tab
+                        ) {
+                            selectedTab = tab
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .help(L.string(tab.titleKey))
-                    .accessibilityAddTraits(selectedTab == tab ? [.isSelected] : [])
+                }
+
+                VStack(alignment: .leading, spacing: SecondarySidebarMetrics.itemSpacing) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(space.tint)
+                            .frame(width: 7, height: 7)
+                        Text(L.format("settings.section.current_space", L.string(space.nameKey)))
+                            .font(MeetTypography.caption.weight(.semibold))
+                            .foregroundStyle(NavigationAppearance.supportingText)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, SecondarySidebarMetrics.rowHorizontalPadding)
+                    .padding(.bottom, 2)
+                    ForEach(Self.spaceSettingsTabs, id: \.self) { tab in
+                        SecondarySidebarNavButton(
+                            title: L.string(tab.titleKey),
+                            systemImage: tab.symbol,
+                            isSelected: selectedTab == tab
+                        ) {
+                            selectedTab = tab
+                        }
+                    }
                 }
             }
-            .padding(12)
+            .padding(.horizontal, SecondarySidebarMetrics.horizontalPadding)
+            .padding(.vertical, SecondarySidebarMetrics.verticalPadding)
         }
+        .scrollIndicators(.hidden)
         .frame(width: languageManager.usesCompactLabels ? 180 : 250)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(Color(nsColor: .windowBackgroundColor))
+        .accessibilityElement(children: .contain)
         .accessibilityLabel(L.string("settings.categories"))
     }
 
@@ -447,6 +504,14 @@ public struct SettingsView: View {
             // 关于
             Section(L.string("settings.about")) {
                 LabeledContent(L.string("settings.version"), value: appVersion)
+                if let updates {
+                    Button(L.string("updates.check"), action: updates.check)
+                        .disabled(!updates.canCheck)
+                    Toggle(L.string("updates.automatic"), isOn: updates.automaticChecks)
+                    Text(L.string("updates.hint")).font(.caption).foregroundStyle(.secondary)
+                } else if let url = AppUpdateActions.releasesURL {
+                    Link(L.string("updates.releases"), destination: url)
+                }
                 if Bundle.main.object(forInfoDictionaryKey: "AgRoomDistribution") as? String == "unnotarized-test" {
                     Text(L.string("settings.distribution.unnotarized"))
                         .font(.caption)
@@ -799,6 +864,21 @@ public struct SettingsView: View {
             if hasLegacyQuickPrompts {
                 Button(L.string("product.prompts.legacy.import")) { showingLegacyPromptMigration = true }
             }
+            Button {
+                showingSnippetManager = true
+            } label: {
+                Label(L.string("chat.snippets.manage"), systemImage: "text.badge.star")
+            }
+            .sheet(isPresented: $showingSnippetManager) {
+                ChatPromptSnippetManagerSheet(
+                    space: space,
+                    preferencesService: productPreferences,
+                    onUse: nil,
+                    onChanged: {
+                        NotificationCenter.default.post(name: ProductPreferencesService.didChange, object: nil)
+                    }
+                )
+            }
         } header: {
             Text(L.string("settings.quickprompts.title"))
         } footer: {
@@ -920,13 +1000,12 @@ public struct SettingsView: View {
 
     private var toolsTab: some View {
         Form {
-            Section(L.string("notes.mcp")) {
-                Button(L.string("notes.settings.mcp.manage")) { notePanel = "mcp" }
-                Text(L.string("notes.mcp.hint")).font(.caption).foregroundStyle(.secondary)
-            }
             Section {
                 Button(L.string("mcp.manage")) { mcpSettingsSpace = spaceScope.space }
                 Text(L.string("mcp.description")).font(.caption).foregroundStyle(.secondary)
+                Divider()
+                Button(L.string("notes.settings.mcp.manage")) { notePanel = "mcp" }
+                Text(L.string("notes.mcp.hint")).font(.caption).foregroundStyle(.secondary)
             } header: {
                 Text(L.string("mcp.title"))
             } footer: {
@@ -1023,6 +1102,7 @@ public struct SettingsView: View {
             }
 
             scriptPermissionsSection
+            ComputerSettings(scope: spaceScope).id(space)
             // 桥层权限状态（只读展示；授权操作在对应功能首次使用时触发）
             Section {
                 LabeledContent(L.string("settings.permissions.reminders")) {
@@ -1168,7 +1248,26 @@ public struct SettingsView: View {
                 providerListSection
             } else {
                 providerListSection
+                auxiliaryProviderSection
                 modelParametersSection
+                Section {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L.string("settings.provider.pricing.title"))
+                                .font(.callout.weight(.medium))
+                            Text(L.string("settings.provider.pricing.desc"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Button(L.string("settings.provider.pricing.open")) {
+                            ProductRoute.open(space: space, page: "usage")
+                        }
+                        .controlSize(.small)
+                    }
+                } header: {
+                    Text(L.string("nav.usage"))
+                }
                 Section {
                     DisclosureGroup(L.string("settings.provider.quickaccess")) {
                         ForEach(quickAccessPresets, id: \.self) { preset in
@@ -1181,6 +1280,34 @@ public struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var auxiliaryProviderSection: some View {
+        let enabledProviders = providers.filter(\.isEnabled)
+        return Section {
+            Picker(L.string("settings.provider.auxiliary.label"), selection: Binding(
+                get: {
+                    guard let id = auxiliaryProviderID,
+                          enabledProviders.contains(where: { $0.id == id }) else { return UUID?.none }
+                    return id
+                },
+                set: { newValue in
+                    auxiliaryProviderID = newValue
+                    ProviderConfigService.setAuxiliaryProviderID(newValue)
+                }
+            )) {
+                Text(L.string("settings.provider.auxiliary.follow_primary")).tag(UUID?.none)
+                ForEach(enabledProviders) { provider in
+                    Text(provider.chatDisplayName).tag(Optional(provider.id))
+                }
+            }
+            .pickerStyle(.menu)
+            .accessibilityIdentifier("settings.provider.auxiliary")
+        } header: {
+            Text(L.string("settings.provider.auxiliary.title"))
+        } footer: {
+            Text(L.string("settings.provider.auxiliary.desc"))
+        }
     }
 
     private var modelParametersSection: some View {
@@ -1358,7 +1485,7 @@ public struct SettingsView: View {
         Task { @MainActor in
             defer { isExpandingPersona = false }
             do {
-                guard let provider = try await spaceScope.makeActiveProvider(source: "settings-assist") else {
+                guard let provider = try await spaceScope.makeAuxiliaryProvider(source: "settings-assist") else {
                     throw LLMError.providerUnavailable
                 }
                 let expanded = try await AIAssistGenerator(provider: provider).text(
@@ -1388,7 +1515,7 @@ public struct SettingsView: View {
         Task { @MainActor in
             defer { isGeneratingPrompts = false }
             do {
-                guard let provider = try await spaceScope.makeActiveProvider(source: "settings-assist") else {
+                guard let provider = try await spaceScope.makeAuxiliaryProvider(source: "settings-assist") else {
                     throw LLMError.providerUnavailable
                 }
                 // 近期会话 user 消息采样（最多 60 条、每条截 80 字，控制注入体积）
@@ -1626,6 +1753,36 @@ struct ProviderFormSheet: View {
                 .padding(.bottom, 8)
 
             Form {
+                if provider == nil {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L.string("provider.preset.quick_pick"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(ProviderPreset.allCases.filter { $0 != .none }, id: \.self) { preset in
+                                    let active = selectedPreset == preset
+                                    Button {
+                                        selectedPreset = preset
+                                        endpoint = preset.endpoint
+                                        model = preset.defaultModel
+                                        if name.isEmpty || ProviderPreset.allCases.contains(where: { $0.displayName == name }) {
+                                            name = preset.displayName
+                                        }
+                                    } label: {
+                                        Text(preset.displayName)
+                                            .font(.caption.weight(active ? .semibold : .regular))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                            .background(Capsule().fill(active ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.09)))
+                                            .foregroundStyle(active ? Color.accentColor : Color.primary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
                 // 预设快捷填充：选择后自动写入完整端点（含 API 路径）与默认模型
                 Picker(L.string("settings.provider.preset"), selection: Binding(
                     get: { selectedPreset },

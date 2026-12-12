@@ -7,7 +7,7 @@ import GRDB
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("HTML mail navigation boundary")
+@Suite("HTML mail navigation boundary", .appKitHost)
 struct MailHTMLNavigationTests {
     @MainActor @Test("Native body find works with JavaScript disabled and refreshes its result for the next query")
     func nativeBodyFind() async throws {

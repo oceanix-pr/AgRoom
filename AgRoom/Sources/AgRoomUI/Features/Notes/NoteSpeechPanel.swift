@@ -40,7 +40,7 @@ struct NoteSpeechPanel: View {
                 Button(L.string("notes.speech.export")) { generate(preview: false) }.disabled(working || text.isEmpty).buttonStyle(.borderedProminent)
             }
             Text(L.string("notes.speech.local.hint")).font(.caption).foregroundStyle(.secondary)
-        }.padding(24).frame(width: 680,height: 660)
+        }.padding(24).resizableSheet(minWidth: 560, idealWidth: 700, minHeight: 480, idealHeight: 640)
             .onDisappear { stop() }
             .onChange(of: source) { stop() }
             .onChange(of: format) { stop() }

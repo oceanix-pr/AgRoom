@@ -1,8 +1,78 @@
 import AppKit
 import Carbon.HIToolbox
 import Testing
+import Vision
+@testable import AgRoomUI
+import AgRoomCore
+
+/// AppKit has one key window, tracking loop and event queue per process. Hold this
+/// lease across awaits in a host test. Other suites and independent work stay parallel.
+struct AppKitHostTrait: TestTrait, SuiteTrait, TestScoping {
+    private static let gate = AsyncFairGate()
+    let wholeSuite: Bool
+    var isRecursive: Bool { !wholeSuite }
+
+    func scopeProvider(for test: Test, testCase: Test.Case?) -> Self? {
+        if wholeSuite { return test.isSuite ? self : nil }
+        return testCase == nil ? nil : self
+    }
+
+    func provideScope(for test: Test, testCase: Test.Case?,
+                      performing body: @Sendable () async throws -> Void) async throws {
+        let lease = try await Self.gate.acquire()
+        defer { lease.release() }
+        try await body()
+    }
+}
+
+extension Trait where Self == AppKitHostTrait {
+    static var appKitHost: Self { Self(wholeSuite: false) }
+    // Use with .serialized to acquire the window before per-case time limits begin.
+    static var appKitSuite: Self { Self(wholeSuite: true) }
+}
 
 extension NSWindow {
+    // SwiftUI can render a control without exposing an NSButton or an accessibility
+    // child in a test host. Match its label in this window and use its real action.
+    func clickRenderedText(_ title: String) async throws {
+        let view = try #require(contentView), data = try renderedTestImage()
+        let language = LanguageManager.shared.activeLanguageCode
+        let point = try await Task.detached { () throws -> CGPoint in
+            try autoreleasepool {
+                let request = VNRecognizeTextRequest(); request.recognitionLevel = .accurate; request.customWords = [title]
+                request.recognitionLanguages = language == "en" ? ["en-US"] : [language, "en-US"]
+                try VNImageRequestHandler(data: data).perform([request])
+                for observation in (request.results ?? []).sorted(by: { $0.boundingBox.midY > $1.boundingBox.midY }) {
+                    guard let candidate = observation.topCandidates(1).first else { continue }
+                    let indices = candidate.string.indices.filter { !candidate.string[$0].isWhitespace }
+                    let compact = String(indices.map { candidate.string[$0] }), target = String(title.filter { !$0.isWhitespace })
+                    guard let match = compact.range(of: target, options: [.caseInsensitive, .widthInsensitive]), !match.isEmpty else { continue }
+                    let start = compact.distance(from: compact.startIndex, to: match.lowerBound), end = compact.distance(from: compact.startIndex, to: match.upperBound)
+                    let range = indices[start]..<candidate.string.index(after: indices[end - 1])
+                    if let box = try candidate.boundingBox(for: range) { return .init(x: box.boundingBox.midX, y: box.boundingBox.midY) }
+                }
+                throw NativeControlFailure(title: title, visible: (request.results ?? []).compactMap { $0.topCandidates(1).first?.string })
+            }
+        }.value
+        try sendTestClick(at: view.convert(NSPoint(x: point.x * view.bounds.width, y: (view.isFlipped ? 1 - point.y : point.y) * view.bounds.height), to: nil), matching: title)
+    }
+    private struct NativeControlFailure: Error { let title: String; let visible: [String] }
+
+    func renderedTestImage() throws -> Data {
+        let view = try #require(contentView)
+        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let surface = NSImage(size: bitmap.size), foreground = NSImage(size: bitmap.size)
+        foreground.addRepresentation(bitmap); surface.lockFocus()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            NSColor.windowBackgroundColor.setFill(); NSRect(origin: .zero, size: bitmap.size).fill()
+            foreground.draw(in: NSRect(origin: .zero, size: bitmap.size), from: .zero, operation: .sourceOver, fraction: 1)
+        }
+        surface.unlockFocus()
+        let tiff = try #require(surface.tiffRepresentation), opaque = try #require(NSBitmapImageRep(data: tiff))
+        return try #require(opaque.representation(using: .png, properties: [:]))
+    }
+
     /// Activate a control only at the point located in this test window.
     @MainActor
     func sendTestClick(at point: NSPoint, matching title: String? = nil,
@@ -71,7 +141,7 @@ extension NSWindow {
 }
 
 @MainActor
-@Suite("Native window click delivery", .serialized)
+@Suite("Native window click delivery", .serialized, .appKitHost)
 struct NativeWindowClickTests {
     private final class Probe: NSView {
         var received: [NSEvent.EventType] = []

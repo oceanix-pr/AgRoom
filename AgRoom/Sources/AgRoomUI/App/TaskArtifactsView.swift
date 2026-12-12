@@ -291,7 +291,7 @@ struct TaskArtifactsView: View {
 
     private func artifactIdentity(_ artifact: TaskArtifact, group: TaskArtifactGroup, showParentPath: Bool) -> some View {
         HStack(alignment: .top, spacing: MeetSpacing.sm) {
-            Image(systemName: "doc.text").font(.title3).foregroundStyle(.secondary)
+            Image(systemName: "doc.text").meetIcon(.navigation).foregroundStyle(.secondary)
                 .padding(.top, MeetSpacing.xs)
             VStack(alignment: .leading, spacing: MeetSpacing.xs) {
                 Text(artifact.name).font(MeetTypography.listTitle).lineLimit(1).truncationMode(.middle)

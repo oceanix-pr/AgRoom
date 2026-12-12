@@ -2,11 +2,12 @@ import SwiftUI
 import AgRoomCore
 
 public enum AppMenuCommand: String, CaseIterable, Sendable {
-    case newChat, search, taskCenter, artifactLibrary, toggleSidebar, noteScreenshot, noteRecording, notePaste
+    case newChat, quickCapture, search, taskCenter, artifactLibrary, toggleSidebar, noteScreenshot, noteRecording, notePaste
 
     public var labelKey: String {
         switch self {
         case .newChat: "chat.new"
+        case .quickCapture: "menu.quick_capture"
         case .search: "search.space.title"
         case .taskCenter: "menu.task_center"
         case .artifactLibrary: "menu.artifact_library"
@@ -94,64 +95,91 @@ public struct AppMenuCommands: Commands {
                 .disabled((mail != nil && mail?.compose == nil) || notes?.enabled == false)
         }
         CommandMenu(L.string("menu.navigate")) {
+            Button(L.string("menu.quick_capture")) { perform(.quickCapture) }.keyboardShortcut("k", modifiers: [.command, .shift])
             Button(L.string("search.space.title")) { perform(.search) }.keyboardShortcut("k", modifiers: .command)
             Button(L.string("menu.task_center")) { perform(.taskCenter) }.keyboardShortcut("j", modifiers: [.command, .shift])
             Button(L.string("menu.artifact_library")) { perform(.artifactLibrary) }.keyboardShortcut("o", modifiers: [.command, .shift])
             ForEach(HubNavSection.allCases, id: \.self) { section in
-                Divider()
-                ForEach(section.items.filter { $0 != .settings && $0 != .help }) { page in
-                    Button(L.string(page.labelKey)) { openPage(page) }
+                let items = section.items.filter { $0 != .settings && $0 != .help }
+                if !items.isEmpty {
+                    Divider()
+                    ForEach(items) { page in
+                        navMenuButton(for: page)
+                    }
                 }
             }
         }
-        CommandMenu(L.string("nav.notes")) {
-            Button(L.string("nav.notes")) { openPage(.notes) }
+        // 将对话 / 邮箱 / 笔记的上下文操作收敛到单一「操作」菜单，避免 12 个顶层菜单撞入 MacBook 刘海。
+        CommandMenu(L.string("menu.actions")) {
+            if mail != nil {
+                Button(L.string("mail.import.title")) { mail?.importMail?() }
+                    .keyboardShortcut("i", modifiers: [.command, .shift]).disabled(mail?.importMail == nil)
+                Button(L.string("mail.export.title")) { mail?.export?() }
+                    .keyboardShortcut("e", modifiers: [.command, .shift]).disabled(mail?.export == nil)
+                Button(L.string("mail.folder.edit.manage")) { mail?.manageFolders?() }.disabled(mail?.manageFolders == nil)
+                Divider()
+                Button(L.string("mail.action.reply")) { mail?.reply?() }
+                    .keyboardShortcut("r", modifiers: .command).disabled(mail?.reply == nil)
+                Button(L.string("mail.action.replyAll")) { mail?.replyAll?() }
+                    .keyboardShortcut("r", modifiers: [.command, .shift]).disabled(mail?.replyAll == nil)
+                Button(L.string("mail.action.forward")) { mail?.forward?() }
+                    .keyboardShortcut("f", modifiers: [.command, .shift]).disabled(mail?.forward == nil)
+                Divider()
+                Button(L.string("mail.action.archive")) { mail?.archive?() }
+                    .keyboardShortcut("a", modifiers: [.command, .control]).disabled(mail?.archive == nil)
+                if let reason = mail?.archiveUnavailableReason { Text(reason).font(.caption) }
+                Button(L.string("mail.move.title")) { mail?.move?() }
+                    .keyboardShortcut("m", modifiers: [.command, .shift]).disabled(mail?.move == nil)
+                if let reason = mail?.moveUnavailableReason { Text(reason).font(.caption) }
+                Button(L.string(mail?.trashTitleKey ?? "mail.action.trash")) { mail?.trash?() }.disabled(mail?.trash == nil)
+                if let reason = mail?.trashUnavailableReason { Text(reason).font(.caption) }
+                Button(L.string("mail.sync.refresh")) { mail?.sync?() }
+                    .keyboardShortcut("r", modifiers: [.command, .control]).disabled(mail?.sync == nil)
+            } else if notes != nil {
+                Button(L.string("notes.new")) { notes?.create() }.disabled(notes?.enabled != true)
+                Button(L.string("notes.save")) { notes?.save() }
+                    .keyboardShortcut("s", modifiers: .command).disabled(notes?.enabled != true)
+                Button(L.string("notes.import")) { notes?.importFile() }.disabled(notes?.enabled != true)
+                Button(L.string("notes.export")) { notes?.export() }.disabled(notes?.enabled != true)
+                Divider()
+            } else {
+                Button(L.string("chat.search.placeholder")) { chat?.find() }
+                    .keyboardShortcut("f", modifiers: .command).disabled(chat == nil)
+                Button(L.string("chat.session.export")) { chat?.export?() }
+                    .keyboardShortcut("e", modifiers: [.command, .shift]).disabled(chat?.export == nil)
+                Divider()
+                Button(L.string("chat.stop")) { chat?.stop?() }
+                    .keyboardShortcut(".", modifiers: .command).disabled(chat?.stop == nil)
+                Divider()
+            }
+            // 全局随手采集动作始终可达，不依赖当前是否停留在笔记页。
             Button(L.string("notes.screenshot.selection")) { perform(.noteScreenshot) }
             Button(L.string(currentSpace().map { NotesRecordingStatus.shared.isRecording(space: $0) } == true ? "notes.stop" : "notes.record")) { perform(.noteRecording) }
             Button(L.string("notes.paste.new")) { perform(.notePaste) }
-            Divider()
-            Button(L.string("notes.new")) { notes?.create() }.disabled(notes?.enabled != true)
-            Button(L.string("notes.save")) { notes?.save() }.disabled(notes?.enabled != true)
-            Button(L.string("notes.import")) { notes?.importFile() }.disabled(notes?.enabled != true)
-            Button(L.string("notes.export")) { notes?.export() }.disabled(notes?.enabled != true)
-        }
-        CommandMenu(L.string("nav.chat")) {
-            Button(L.string("chat.search.placeholder")) { chat?.find() }
-                .keyboardShortcut("f", modifiers: .command).disabled(chat == nil)
-            Button(L.string("chat.session.export")) { chat?.export?() }
-                .keyboardShortcut("e", modifiers: [.command, .shift]).disabled(chat?.export == nil)
-            Divider()
-            Button(L.string("chat.stop")) { chat?.stop?() }
-                .keyboardShortcut(".", modifiers: .command).disabled(chat?.stop == nil)
-        }
-        CommandMenu(L.string("nav.mail")) {
-            Button(L.string("mail.import.title")) { mail?.importMail?() }
-                .keyboardShortcut("i", modifiers: [.command, .shift]).disabled(mail?.importMail == nil)
-            Button(L.string("mail.export.title")) { mail?.export?() }
-                .keyboardShortcut("e", modifiers: [.command, .shift]).disabled(mail?.export == nil)
-            Button(L.string("mail.folder.edit.manage")) { mail?.manageFolders?() }.disabled(mail?.manageFolders == nil)
-            Divider()
-            Button(L.string("mail.action.reply")) { mail?.reply?() }
-                .keyboardShortcut("r", modifiers: .command).disabled(mail?.reply == nil)
-            Button(L.string("mail.action.replyAll")) { mail?.replyAll?() }
-                .keyboardShortcut("r", modifiers: [.command, .shift]).disabled(mail?.replyAll == nil)
-            Button(L.string("mail.action.forward")) { mail?.forward?() }
-                .keyboardShortcut("f", modifiers: [.command, .shift]).disabled(mail?.forward == nil)
-            Divider()
-            Button(L.string("mail.action.archive")) { mail?.archive?() }
-                .keyboardShortcut("a", modifiers: [.command, .control]).disabled(mail?.archive == nil)
-            if let reason = mail?.archiveUnavailableReason { Text(reason).font(.caption) }
-            Button(L.string("mail.move.title")) { mail?.move?() }
-                .keyboardShortcut("m", modifiers: [.command, .shift]).disabled(mail?.move == nil)
-            if let reason = mail?.moveUnavailableReason { Text(reason).font(.caption) }
-            Button(L.string(mail?.trashTitleKey ?? "mail.action.trash")) { mail?.trash?() }.disabled(mail?.trash == nil)
-            if let reason = mail?.trashUnavailableReason { Text(reason).font(.caption) }
-            Button(L.string("mail.sync.refresh")) { mail?.sync?() }
-                .keyboardShortcut("r", modifiers: [.command, .control]).disabled(mail?.sync == nil)
         }
         CommandGroup(replacing: .sidebar) {
             Button(L.string("menu.toggle_sidebar")) { perform(.toggleSidebar) }
                 .keyboardShortcut("s", modifiers: [.command, .option])
+        }
+    }
+
+    @ViewBuilder
+    private func navMenuButton(for page: HubNavItem) -> some View {
+        switch page {
+        case .chat:
+            Button(L.string(page.labelKey)) { openPage(page) }.keyboardShortcut("1", modifiers: .command)
+        case .mail:
+            Button(L.string(page.labelKey)) { openPage(page) }.keyboardShortcut("2", modifiers: .command)
+        case .notes:
+            Button(L.string(page.labelKey)) { openPage(page) }.keyboardShortcut("3", modifiers: .command)
+        case .apps:
+            Button(L.string(page.labelKey)) { openPage(page) }.keyboardShortcut("4", modifiers: .command)
+        case .files:
+            Button(L.string(page.labelKey)) { openPage(page) }.keyboardShortcut("5", modifiers: .command)
+        case .knowledge:
+            Button(L.string(page.labelKey)) { openPage(page) }.keyboardShortcut("6", modifiers: .command)
+        default:
+            Button(L.string(page.labelKey)) { openPage(page) }
         }
     }
 }

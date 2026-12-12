@@ -144,6 +144,7 @@ public struct ToolApprovalPresentation: Codable, Sendable, Equatable {
     /// 可审阅事实：程序、argv、cwd、技能、超时、环境身份等，逐行展示
     public let executionDetails: [String]
     public let rulePreview: RulePreview?
+    public let interaction: InteractionApproval?
     public let browserAction: BrowserAction?
     public let documentation: Documentation?
 
@@ -159,6 +160,7 @@ public struct ToolApprovalPresentation: Codable, Sendable, Equatable {
         executionDetails: [String],
         rulePreview: RulePreview? = nil,
         browserAction: BrowserAction? = nil,
+        interaction: InteractionApproval? = nil,
         documentation: Documentation? = nil
     ) {
         self.schemaVersion = schemaVersion
@@ -171,6 +173,7 @@ public struct ToolApprovalPresentation: Codable, Sendable, Equatable {
         self.constraintSources = constraintSources
         self.executionDetails = executionDetails
         self.rulePreview = rulePreview
+        self.interaction = interaction
         self.browserAction = browserAction
         self.documentation = documentation
     }

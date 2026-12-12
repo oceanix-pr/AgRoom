@@ -7,6 +7,106 @@ import Testing
 
 @Suite("Runtime ownership and resource lifetimes")
 struct ArchitectureLifecycleTests {
+    @MainActor @Test("Space switching preserves transport identity and keeps spaces isolated")
+    func spaceSwitchTransport() throws {
+        let store = SpaceStore(space: .work, databaseQueue: try DatabaseQueue())
+        let pool = ScopedHTTPTransportPool.shared
+        let url = URL(string: "https://\(UUID().uuidString.lowercased()).invalid/stream")!
+        for policy in [ScopedHTTPTransportPool.TLSPolicy.cloud, .mcp(timeout: 30), .publicWeb(timeout: 30)] {
+            let work = ScopedHTTPTransportPool.Key(space: .work, url: url, policy: policy)
+            let personal = ScopedHTTPTransportPool.Key(space: .personal, url: url, policy: policy)
+            let original = try pool.session(for: work)
+            let other = try pool.session(for: personal)
+            #expect(original !== other)
+            for _ in 0..<3 {
+                store.switchTo(.personal)
+                #expect(try pool.session(for: work) === original)
+                #expect(try pool.session(for: personal) === other)
+                store.switchTo(.work)
+                #expect(try pool.session(for: work) === original)
+                #expect(try pool.session(for: personal) === other)
+            }
+        }
+        #expect(store.selectionGeneration == 18)
+    }
+
+    @MainActor @Test("An in-flight chat finishes in its own space after switching; explicit stop still cancels",
+                     arguments: AppSpace.allCases, [false, true])
+    func spaceSwitchChat(origin: AppSpace, stop: Bool) async throws {
+        let destination: AppSpace = origin == .work ? .personal : .work
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("space-switch-" + UUID().uuidString)
+        let ownerDB = try DatabaseQueue(), otherDB = try DatabaseQueue(), globalDB = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(ownerDB)
+        try DatabaseBootstrap.prepareSpace(otherDB)
+        try DatabaseBootstrap.prepareGlobal(globalDB)
+        let mounts: [String: SpaceStore.MountedDatabase] = [
+            origin.databaseFileName: .init(queue: ownerDB, cipher: .plaintext),
+            destination.databaseFileName: .init(queue: otherDB, cipher: .plaintext),
+            SpaceStore.globalDatabaseFileName: .init(queue: globalDB, cipher: .plaintext)
+        ]
+        let store = SpaceStore(current: origin) { file in .success(mounts[file]!) }
+        _ = await store.prepare(origin)
+        _ = await store.prepare(destination)
+        let gate = SpaceSwitchReplyGate()
+        let listener = NoteMCPLoopbackListener()
+        let port = try await listener.start(port: 0) { _ in
+            await gate.wait()
+            let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Background reply\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n"
+            return .init(status: 200, headers: ["Content-Type": "text/event-stream"], body: Data(body.utf8))
+        }
+        defer {
+            gate.release()
+            Task { try? await listener.stop() }
+            try? FileManager.default.removeItem(at: root)
+        }
+        let config = LLMProviderConfig(name: "Space switch fixture", endpoint: "http://127.0.0.1:\(port)/v1", model: "fixture")
+        let registry = WorkspaceRegistry(fileURL: root.appendingPathComponent("registry.json"),
+            fileAreaService: FileAreaService(baseDirectory: root.appendingPathComponent("files")))
+        let model = ChatViewModel(hub: Hub(spaceStore: store, skillDirectoryRoot: root.appendingPathComponent("skills")),
+            space: origin, workspaceRegistry: registry, observeHostServices: false,
+            handoffStore: DaemonHandoffStore(baseDirectory: root.appendingPathComponent("handoffs")), draftDefaults: nil,
+            makeEngine: { _ in
+                // Do not inject a URLSession: exercise the same scoped pool as production chats.
+                DispatcherEngine(provider: CloudProvider(config: config, apiKey: "synthetic", space: origin),
+                    tools: [], systemPrompt: "Disposable space-switch fixture", config: LLMConfig(modelName: "fixture"), maxSteps: 3)
+            }, generateTitle: { _, _ in "Fixture" })
+        defer { model.stop() }
+        await model.load()
+        model.preferredAutoReview = false
+        model.newSession()
+        let sessionID = try #require(model.activeSessionId)
+        model.inputText = "Finish this request in its original space."
+        model.send()
+        let startDeadline = ContinuousClock.now + .seconds(10)
+        while !gate.started && ContinuousClock.now < startDeadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(gate.started)
+        for _ in 0..<3 {
+            store.switchTo(destination)
+            model.suspendInactiveSpaceMemory()
+            #expect(model.isSessionRunning(sessionID))
+            #expect(model.session(id: sessionID)?.isMessagesLoaded == true)
+            store.switchTo(origin)
+        }
+        store.switchTo(destination)
+        model.suspendInactiveSpaceMemory()
+        #expect(!model.spaceScope.isCurrent)
+        if stop { model.stop() }
+        gate.release()
+        let finishDeadline = ContinuousClock.now + .seconds(10)
+        while (model.isAnyRunning || model.savingCounts[sessionID, default: 0] > 0) && ContinuousClock.now < finishDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(!model.isAnyRunning && model.savingCounts[sessionID, default: 0] == 0)
+        let saved = try #require(try await SessionService(databaseQueue: ownerDB).fetch(id: sessionID))
+        #expect(saved.messages.last?.runStatus == (stop ? .cancelled : .succeeded))
+        if !stop { #expect(saved.messages.last?.content == "Background reply") }
+        #expect(try await SessionService(databaseQueue: otherDB).fetch(id: sessionID) == nil)
+        #expect(store.current == destination)
+        store.switchTo(origin)
+        #expect(model.session(id: sessionID)?.messages.last?.runStatus == saved.messages.last?.runStatus)
+        try await listener.stop()
+    }
+
     @Test("A loopback listener can repeatedly bind and release the same port")
     func listenerLifetime() async throws {
         let listener = NoteMCPLoopbackListener()
@@ -77,6 +177,67 @@ struct ArchitectureLifecycleTests {
         #expect(buffer.snapshot(base) == base)
     }
 
+    @MainActor @Test("Replacing or clearing a run discards pending deltas even if the old context is still alive",
+                     arguments: [false, true])
+    func pendingStreamLifetime(replace: Bool) async throws {
+        let hub = Hub(spaceStore: SpaceStore(space: .work, databaseQueue: try DatabaseQueue()))
+        let model = ChatViewModel(hub: hub, space: .work, observeHostServices: false)
+        var session = ChatSession()
+        let message = ChatMessage(role: .assistant, content: "base")
+        session.messages = [message]
+        model.sessions = [session]
+        let old = ChatRunContext(space: .work, sessionID: session.id, messageID: message.id)
+        model.runState.begin(old)
+        model.handleReasoningDelta("stale", runID: old.id)
+        #expect(old.reasoningBuffer == "stale")
+        let pending = try #require(old.reasoningFlushTask)
+        if replace {
+            let next = ChatRunContext(space: .work, sessionID: session.id, messageID: message.id)
+            model.runState.begin(next)
+            model.handleReasoningDelta("current", runID: next.id)
+            model.commitStreaming(next)
+            #expect(model.sessions[0].messages[0].thoughts == "current")
+        } else {
+            model.runState.clear(for: session.id)
+        }
+        #expect(old.reasoningBuffer.isEmpty)
+        #expect(pending.isCancelled && old.reasoningFlushTask == nil)
+        await pending.value
+        #expect(old.streaming.thoughts == nil)
+        #expect(old.lastStreamPersist == nil)
+    }
+
+    @MainActor @Test("Manual streaming commits cancel both timers and leave the next batch intact")
+    func manualStreamFlush() async throws {
+        let hub = Hub(spaceStore: SpaceStore(space: .work, databaseQueue: try DatabaseQueue()))
+        let model = ChatViewModel(hub: hub, space: .work, observeHostServices: false)
+        var session = ChatSession()
+        let message = ChatMessage(role: .assistant, content: "base")
+        session.messages = [message]
+        model.sessions = [session]
+        let run = ChatRunContext(space: .work, sessionID: session.id, messageID: message.id)
+        model.runState.begin(run)
+        run.lastStreamPersist = .now
+        run.lastDeltaFlush = .now
+        model.handleStreamDelta(" one", runID: run.id)
+        model.handleReasoningDelta("first", runID: run.id)
+        let text = try #require(run.deltaFlushTask)
+        let thought = try #require(run.reasoningFlushTask)
+        model.commitStreaming(run)
+        #expect(text.isCancelled && thought.isCancelled)
+        #expect(model.sessions[0].messages[0].content == "base one")
+        #expect(model.sessions[0].messages[0].thoughts == "first")
+        model.handleReasoningDelta(" second", runID: run.id)
+        let newTask = try #require(run.reasoningFlushTask)
+        await text.value
+        await thought.value
+        await newTask.value
+        #expect(run.streaming.thoughts == "first second")
+        #expect(run.deltaFlushTask == nil && run.reasoningFlushTask == nil)
+        model.commitStreaming(run)
+        #expect(model.sessions[0].messages[0].thoughts == "first second")
+    }
+
     @MainActor @Test("A failed pin after repeated toggles and a reorder only rolls back the requested session")
     func pinRollback() async throws {
         let db = try DatabaseQueue()
@@ -117,5 +278,25 @@ struct ArchitectureLifecycleTests {
         #expect(TurnReferenceContext.originalRequest(in: old) == user)
         #expect(TurnReferenceContext.matches(old, user: user))
         #expect(!TurnReferenceContext.matches(user, user: user))
+    }
+}
+
+@MainActor
+private final class SpaceSwitchReplyGate {
+    private(set) var started = false
+    private var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        started = true
+        guard !released else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
     }
 }

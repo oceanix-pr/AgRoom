@@ -78,7 +78,7 @@ struct PythonEnvironmentTab: View {
         Section {
             HStack(spacing: 10) {
                 Image(systemName: statusIcon)
-                    .font(.title3)
+                    .meetIcon(.navigation)
                     .foregroundStyle(statusColor)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(statusTitle)
@@ -218,7 +218,7 @@ struct PythonEnvironmentTab: View {
                             packagePendingRemoval = package
                         } label: {
                             Image(systemName: "trash")
-                                .font(.caption)
+                                .meetIcon(.inline)
                         }
                         .buttonStyle(.plain)
                         .disabled(pipBusy)
@@ -282,6 +282,10 @@ struct PythonEnvironmentTab: View {
                 }
                 refreshStatus()
                 await loadPackages()
+            } catch PythonRuntimeManager.RuntimeError.recoveryRequired(let backup, _, _) {
+                refreshStatus()
+                errorMessage = L.format("python.runtime.recovery", backup)
+                showErrorAlert = true
             } catch {
                 errorMessage = L.errorDescription(error)
                 showErrorAlert = true

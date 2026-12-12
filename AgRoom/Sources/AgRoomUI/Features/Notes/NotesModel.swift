@@ -37,6 +37,12 @@ final class NotesModel {
     var store: NoteStore? { spaceScope.makeNoteStore() }
     let jobs: JobCenter
     var notes: [WorkNote] = []
+    var categoryTree = LogicalCategoryTree()
+    var listPresentation = NotesListPresentation()
+    /// Exact ID universe for the current `archived` view so category counts stay accurate across pagination.
+    var allNoteIDsForView = Set<UUID>()
+    /// Currently selected category in category tree mode (used to auto-assign newly created notes/meetings).
+    var activeCategoryIDForNewNote: UUID?
     private var lastSavedDraft: WorkNote? { didSet { refreshLifecycleOwnership() } }
     var draft: WorkNote? {
         didSet {
@@ -73,6 +79,8 @@ final class NotesModel {
     private var nextPage: NoteStore.PageCursor?
     private var pageTask: Task<Void, Never>?
     private var savingDraft: Task<Bool, Never>?
+    private var autoSaveTask: Task<Void, Never>?
+    var hasUnsavedDraft: Bool { draft != nil && draft != lastSavedDraft }
     var busy = false { didSet { refreshLifecycleOwnership() } }
     var error: String?
     private let recordingOwner = UUID()
@@ -264,6 +272,9 @@ final class NotesModel {
             defer { if pageGeneration == generation { pageTask = nil } }
             do {
                 let page = try await store.page(search: search, archived: archived, after: after)
+                let viewIDs = (try? await store.allIDs(archived: archived)) ?? []
+                let loadedTree = (try? await store.categoryTree()) ?? categoryTree
+                let loadedPresentation = (try? await spaceScope.makeProductPreferencesService()?.notesListPresentation()) ?? listPresentation
                 guard !Task.isCancelled, pageGeneration == generation else { return }
                 if more {
                     var seen = Set(notes.map(\.id))
@@ -271,16 +282,145 @@ final class NotesModel {
                     listMedia.merge(page.media) { _, new in new }
                     leasedNoteIDs.formUnion(page.processing)
                 } else { notes = page.notes; listMedia = page.media; leasedNoteIDs = page.processing }
+                allNoteIDsForView = viewIDs.union(notes.map(\.id))
+                categoryTree = loadedTree
+                listPresentation = loadedPresentation
                 nextPage = page.next
                 hasMore = page.next != nil
+                if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !loadedTree.categories.isEmpty {
+                    await hydrateCategoriesMatchingSearch(search)
+                }
             } catch { if !Task.isCancelled && pageGeneration == generation { report(error) } }
         }
         pageTask = task
         await task.value
     }
 
+    func reloadCategoryPreferences() async {
+        guard spaceScope.isCurrent, spaceScope.space == space else { return }
+        if let store, let tree = try? await store.categoryTree() {
+            categoryTree = tree
+        }
+        if let prefs = spaceScope.makeProductPreferencesService(),
+           let presentation = try? await prefs.notesListPresentation() {
+            listPresentation = presentation
+        }
+    }
+
+    func saveListPresentation(_ presentation: NotesListPresentation) async {
+        listPresentation = presentation
+        do {
+            try await spaceScope.makeProductPreferencesService()?.saveNotesListPresentation(presentation)
+        } catch {
+            report(error, stage: "notes-presentation")
+        }
+    }
+
+    @discardableResult
+    func mutateCategoryTree(_ mutate: @Sendable (inout LogicalCategoryTree) throws -> Void) async throws -> LogicalCategoryTree {
+        guard let store else { throw NoteStoreError.missing }
+        let updated = try await store.mutateCategoryTree(mutate)
+        categoryTree = updated
+        return updated
+    }
+
+    func assignNotes(_ ids: [UUID], to categoryID: UUID?, reportErrors: Bool = true) async {
+        let keys = ids.map(\.uuidString)
+        guard !keys.isEmpty else { return }
+        do {
+            _ = try await mutateCategoryTree { tree in
+                try tree.assignMany(keys, to: categoryID, for: .notes)
+            }
+        } catch {
+            if reportErrors { report(error, stage: "notes-category-assign") }
+        }
+    }
+
+    /// Hydrates any notes in `categoryID` (or uncategorized when `nil`) that belong to the current `archived` view
+    /// but have not been paged into `notes` yet.
+    func hydrateCategory(_ categoryID: UUID?) async {
+        guard let store, search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let universe = Set(allNoteIDsForView.map(\.uuidString))
+        let targetKeys: Set<String> = if let categoryID {
+            categoryTree.itemKeys(in: categoryID, from: universe, recursive: false)
+        } else {
+            categoryTree.uncategorizedKeys(from: universe)
+        }
+        let loadedKeys = Set(notes.map { $0.id.uuidString })
+        let missing = targetKeys.subtracting(loadedKeys).compactMap(UUID.init(uuidString:))
+        guard !missing.isEmpty else { return }
+        do {
+            let hydrated = try await store.notes(ids: missing, archived: archived)
+            guard spaceScope.isCurrent, spaceScope.space == space else { return }
+            mergeHydratedPage(hydrated)
+        } catch {
+            HubLogger.shared.error("Failed to hydrate note category: " + HubLogger.safeErrorSummary(error))
+        }
+    }
+
+    /// Hydrates all notes whose category breadcrumb matches the active search query so older notes surface.
+    func hydrateCategoriesMatchingSearch(_ rawQuery: String) async {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, let store else { return }
+        let matchingCategoryIDs = categoryTree.categories
+            .filter { categoryTree.breadcrumb(of: $0.id).localizedCaseInsensitiveContains(query) }
+            .flatMap { categoryTree.descendantIDs(of: $0.id) }
+        let targetSet = Set(matchingCategoryIDs)
+        guard !targetSet.isEmpty else { return }
+        let loadedIDs = Set(notes.map(\.id))
+        let missing = allNoteIDsForView.filter { id in
+            guard !loadedIDs.contains(id), let assigned = categoryTree.categoryID(for: id) else { return false }
+            return targetSet.contains(assigned)
+        }
+        guard !missing.isEmpty else { return }
+        do {
+            let hydrated = try await store.notes(ids: Array(missing), archived: archived)
+            guard spaceScope.isCurrent, spaceScope.space == space else { return }
+            mergeHydratedPage(hydrated)
+        } catch {
+            HubLogger.shared.error("Failed to hydrate searched note categories: " + HubLogger.safeErrorSummary(error))
+        }
+    }
+
+    private func mergeHydratedPage(_ page: NoteStore.Page) {
+        var seen = Set(notes.map(\.id))
+        let additions = page.notes.filter { seen.insert($0.id).inserted }
+        if !additions.isEmpty {
+            notes.append(contentsOf: additions)
+        }
+        listMedia.merge(page.media) { _, new in new }
+        leasedNoteIDs.formUnion(page.processing)
+    }
+
+    func categoryCountsForCurrentView() -> (categories: [UUID: Int], uncategorized: Int) {
+        let universe = Set(allNoteIDsForView.map(\.uuidString))
+        var counts: [UUID: Int] = [:]
+        for category in categoryTree.categories {
+            counts[category.id] = categoryTree.itemCount(in: category.id, itemKeys: universe, recursive: true)
+        }
+        let uncategorized = categoryTree.uncategorizedKeys(from: universe).count
+        return (counts, uncategorized)
+    }
+
+    func scheduleDraftSave(immediate: Bool = false) {
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+        guard hasUnsavedDraft, !busy, !recording else { return }
+        let targetID = draft?.id
+        autoSaveTask = Task { [weak self] in
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(600))
+            }
+            guard !Task.isCancelled, let self, self.draft?.id == targetID,
+                  self.hasUnsavedDraft, !self.busy, !self.recording else { return }
+            _ = await self.save()
+        }
+    }
+
     @discardableResult
     func save() async -> Bool {
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
         if let savingDraft { return await savingDraft.value }
         guard let id = draft?.id, draft != lastSavedDraft else { return true }
         guard let store else { report(NoteStoreError.missing); return false }
@@ -331,7 +471,8 @@ final class NotesModel {
     @discardableResult
     func saveCurrentEdits() async -> Bool {
         guard let edit = bodyEdit else { return await save() }
-        guard !busy, !recording, !edit.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let hasText = !edit.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard !busy, !recording, hasText || !media.isEmpty else { return false }
         busy = true; defer { busy = false }
         guard await save(), let store, var note = draft, note.id == edit.noteID else { return false }
         do {
@@ -353,6 +494,9 @@ final class NotesModel {
             let note = try await store.createQuickNote(text: capture.text, image: capture.image, imageName: capture.imageName,
                                                        imageTitle: L.format("notes.capture.imageTitle", Date.now.formatted(date: .abbreviated, time: .shortened)))
             guard spaceScope.isCurrent && spaceScope.space == space else { return false }
+            if let targetCategory = activeCategoryIDForNewNote {
+                await assignNotes([note.id], to: targetCategory, reportErrors: false)
+            }
             stopPlayback(); frames = []; speakerResult = nil
             lastSavedDraft = note; draft = note; archived = false
             media = try await store.media(noteID: note.id)
@@ -370,6 +514,9 @@ final class NotesModel {
         do {
             guard spaceScope.isCurrent && spaceScope.space == space else { busy = false; return }
             let note = try await store.save(WorkNote(title: L.string("notes.untitled"), entryType: mode == .screen ? .video : .audio))
+            if let targetCategory = activeCategoryIDForNewNote {
+                await assignNotes([note.id], to: targetCategory, reportErrors: false)
+            }
             stopPlayback(); frames = []; speakerResult = nil; archived = false
             lastSavedDraft = note; draft = note; media = []
             captureMode = mode
@@ -381,11 +528,13 @@ final class NotesModel {
 
     func remove(_ note: WorkNote) async {
         guard !busy, !recording, let store else { return }
+        autoSaveTask?.cancel(); autoSaveTask = nil
         busy = true; defer { busy = false }
         do {
             // The editor may contain unsaved changes; keep its current version check.
             let target = draft?.id == note.id ? draft! : note
             try await store.delete(target)
+            _ = try? await mutateCategoryTree { _ = $0.removeAssignment(note.id.uuidString) }
             if draft?.id == note.id {
                 stopPlayback()
                 synthesizer.stopSpeaking(at: .immediate)
@@ -1269,9 +1418,13 @@ final class NotesModel {
     }
     func confirmMerge() {
         guard let plan = pendingMerge else { return }; pendingMerge = nil
+        let inheritedCategory = plan.items.compactMap { categoryTree.categoryID(for: $0.note.id) }.first
         run { [self] in
             guard let store else { throw NoteStoreError.missing }
             let note = try await store.applyRecordingMerge(plan)
+            if let inheritedCategory, categoryTree.categoryID(for: note.id) == nil {
+                await assignNotes([note.id], to: inheritedCategory, reportErrors: false)
+            }
             stopPlayback(); speakerResult = nil; frames = []
             lastSavedDraft = note; draft = note; archived = note.archived; media = try await store.media(noteID: note.id); batchSelection = []
             await refreshList(); await loadFrames()
@@ -1502,12 +1655,14 @@ final class NotesModel {
     }
 
     func leave() {
+        autoSaveTask?.cancel(); autoSaveTask = nil
         captureDraft = nil; bodyEdit = nil
         stopPlayback(); synthesizer.stopSpeaking(at: .immediate)
         if !busy && !recording { Task { _ = await save() } }
     }
 
     func prepareForTermination(timeout: Duration = .seconds(120)) async -> Bool {
+        autoSaveTask?.cancel(); autoSaveTask = nil
         terminating = true
         let resume = ([activeWorkflowID].compactMap { $0 } + batchQueue)
         batchQueue = []

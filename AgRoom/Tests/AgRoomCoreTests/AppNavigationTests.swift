@@ -8,7 +8,7 @@ import AppKit
 @testable import AgRoomUI
 
 /// 帮助页与菜单跳转：跨层跳转通道、导航项与三语文案覆盖
-@Suite("App navigation and help")
+@Suite("App navigation and help", .appKitHost)
 @MainActor
 struct AppNavigationTests {
     @Test("Composer slash suggestions never reinterpret ordinary message text")
@@ -76,12 +76,44 @@ struct AppNavigationTests {
         #expect(received.count == 1)
     }
 
-    @Test("帮助页是侧栏可见的独立导航项")
-    func helpNavItem() async throws {
+    @Test("帮助、用量与设置固定在左侧栏底部（帮助在上、用量居中、设置在下）")
+    func helpAndSettingsNavItems() async throws {
         #expect(HubNavItem.help.rawValue == "help")
         #expect(HubNavItem.help.labelKey == "nav.help")
         #expect(HubNavItem.help.isVisibleInSidebar)
+        #expect(HubNavItem.usage.isVisibleInSidebar)
+        #expect(HubNavItem.settings.isVisibleInSidebar)
         #expect(HubNavItem.allCases.contains(.help))
+        #expect(HubNavItem.allCases.contains(.settings))
+        #expect(HubNavSection.system.items == [.help, .usage, .settings])
+        #expect(SidebarNavigationList.pinnedFooterItems == [.help, .usage, .settings])
+        #expect(CompactSidebar.pinnedFooterItems == [.help, .usage, .settings])
+    }
+
+    @Test("AppNavigation.open(.settings) 路由到主窗口内设置页")
+    func settingsOpensInMainWindow() async throws {
+        let navigation = AppNavigation()
+        var received: [ProductRoute] = []
+        let token = NotificationCenter.default.addObserver(
+            forName: ProductRoute.notification, object: nil, queue: nil
+        ) { notification in
+            if let route = notification.object as? ProductRoute { received.append(route) }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        navigation.registerSpaceProvider { .work }
+        navigation.open(page: .settings)
+        #expect(received.count == 1)
+        let route = try #require(received.first)
+        #expect(route.page == HubNavItem.settings.rawValue)
+        #expect(route.space == .work)
+    }
+
+    @Test("全局热键格式化随用户配置动态变化")
+    func hotkeyFormattingMatchesModifiersAndKey() {
+        #expect(GlobalHotkeyPreferences.formattedShortcut(keyCode: 49, modifiers: GlobalHotkeyPreferences.commandOption) == "⌥⌘Space")
+        #expect(GlobalHotkeyPreferences.formattedShortcut(keyCode: 1, modifiers: GlobalHotkeyPreferences.commandControlOption) == "⌃⌥⌘S")
+        #expect(GlobalHotkeyPreferences.formattedShortcut(keyCode: 40, modifiers: GlobalHotkeyPreferences.commandShift) == "⇧⌘K")
     }
 
     @Test("三语资源都提供 nav.help 与全部 help.* 文案")
@@ -147,7 +179,11 @@ struct AppNavigationTests {
     /// 帮助页用到的全部文案键（与 HelpView 一一对应）
     private static var helpKeys: [String] {
         var keys = [
-            "nav.help", "help.open_settings", "help.categories",
+            "nav.help", "nav.more", "menu.actions", "onboarding.step.edit",
+            "chat.search.prev", "chat.search.next", "chat.browser.close_tab",
+            "help.shortcut.nav_pages", "help.shortcut.reading_size",
+            "notes.metadata.title", "mail.toolbar.more", "common.copied",
+            "help.open_settings", "help.categories",
             "help.quickstart", "help.tour", "help.shortcuts", "help.privacy", "help.faq"
         ]
         for index in 1...4 {
@@ -184,7 +220,297 @@ struct AppNavigationTests {
     }
 }
 
-@Suite("Sidebar navigation host", .serialized)
+@Suite("Resource library interaction", .serialized, .appKitHost)
+@MainActor
+struct ResourceLibraryHostTests {
+    @Observable final class SearchState { var text = "" }
+    private final class ControlViews { var views: [Int: NSView] = [:] }
+    private struct ControlProbe: NSViewRepresentable {
+        let index: Int
+        let controls: ControlViews
+        func makeNSView(context: Context) -> NSView {
+            let view = NSView()
+            controls.views[index] = view
+            return view
+        }
+        func updateNSView(_ nsView: NSView, context: Context) {}
+    }
+
+    @Test("Wrapped controls stay within the window and follow the system reading direction", arguments: [false, true])
+    func wrappingControlDirection(rightToLeft: Bool) async throws {
+        let controls = ControlViews()
+        let host = NSHostingView(rootView: AnyView(WrappingControlsLayout {
+            ForEach(0..<5) { index in
+                ControlProbe(index: index, controls: controls).frame(width: 110, height: 28)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .environment(\.layoutDirection, rightToLeft ? .rightToLeft : .leftToRight)))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 240, height: 180),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { host.rootView = AnyView(EmptyView()); window.contentView = nil; window.close() }
+        func frames() -> [CGRect] {
+            (0..<5).compactMap { controls.views[$0].map { $0.convert($0.bounds, to: host) } }
+        }
+        try await settle(window) { frames().count == 5 && frames().allSatisfy { !$0.isEmpty } }
+        let narrow = frames()
+        #expect(narrow.allSatisfy { host.bounds.contains($0) })
+        #expect(rightToLeft ? narrow[0].minX > narrow[1].minX : narrow[0].minX < narrow[1].minX)
+        #expect(abs(narrow[0].minY - narrow[2].minY) > 1)
+        for first in 0..<5 {
+            for second in (first + 1)..<5 { #expect(!narrow[first].intersects(narrow[second])) }
+        }
+        window.setContentSize(.init(width: 700, height: 180))
+        try await settle(window) { frames().allSatisfy { abs($0.minY - frames()[0].minY) < 1 } }
+        #expect(frames().allSatisfy { host.bounds.contains($0) })
+    }
+
+    @Test("Composer toolbar reflows without overlap or recreating controls",
+          arguments: [false, true], [CGFloat(28), CGFloat(64)])
+    func composerToolbarReflows(rightToLeft: Bool, sendWidth: CGFloat) async throws {
+        let controls = ControlViews()
+        let host = NSHostingView(rootView: AnyView(ComposerToolbarLayout {
+            ControlProbe(index: 0, controls: controls).frame(width: 72, height: 32)
+            WrappingControlsLayout {
+                ForEach(3..<9) { index in
+                    ControlProbe(index: index, controls: controls).frame(width: 100, height: 28)
+                }
+            }
+            .background(ControlProbe(index: 1, controls: controls))
+            // 主动作始终为 28pt 图标点击区；立即发送出现时为两个点击区加 8pt 间隔。
+            ControlProbe(index: 2, controls: controls).frame(width: sendWidth, height: 28)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .environment(\.layoutDirection, rightToLeft ? .rightToLeft : .leftToRight)))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1200, height: 300),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { host.rootView = AnyView(EmptyView()); window.contentView = nil; window.close() }
+        func frames() -> [CGRect] {
+            (0..<9).compactMap { controls.views[$0].map { $0.convert($0.bounds, to: host) } }
+        }
+        try await settle(window) { frames().count == 9 && frames().allSatisfy { !$0.isEmpty } }
+        let originalControls = controls.views
+        // 六个设置控件各 100pt，加五个间隔；临界值按实际控件宽度计算。
+        let inlineWidth: CGFloat = 72 + 640 + sendWidth + 16
+        for width in [CGFloat(1200), inlineWidth, inlineWidth - 1, 280, 320, inlineWidth, 1200] {
+            window.setContentSize(.init(width: width, height: 300))
+            let inline = width >= inlineWidth
+            try await settle(window) {
+                let current = frames()
+                guard current.count == 9, abs(host.bounds.width - width) < 1 else { return false }
+                let expectedSettingsWidth: CGFloat = inline ? 640 : width
+                return abs(current[1].width - expectedSettingsWidth) < 1
+                    && ((abs(current[0].midY - current[1].midY) < 1) == inline)
+            }
+            let current = frames()
+            #expect(current.allSatisfy { host.bounds.contains($0) })
+            #expect(abs(current[0].midY - current[2].midY) < 1)
+            #expect(abs(current[2].width - sendWidth) < 1)
+            #expect(abs(current[2].height - 28) < 1)
+            #expect(rightToLeft ? current[0].minX > current[2].minX : current[0].minX < current[2].minX)
+            for first in 0..<3 {
+                for second in (first + 1)..<3 { #expect(!current[first].intersects(current[second])) }
+            }
+            for index in 3..<9 {
+                #expect(current[1].contains(current[index]))
+                for second in (index + 1)..<9 { #expect(!current[index].intersects(current[second])) }
+            }
+            if !inline {
+                #expect(host.isFlipped ? current[1].maxY <= current[0].minY : current[1].minY >= current[0].maxY)
+            }
+            for index in 0..<9 { #expect(controls.views[index] === originalControls[index]) }
+        }
+    }
+
+    private struct ComposerInputHost: View {
+        let state: SearchState
+        let controls: ControlViews
+        @FocusState private var focused: Bool
+
+        var body: some View {
+            VStack(spacing: 8) {
+                TextField("", text: Binding(get: { state.text }, set: { state.text = $0 }), axis: .vertical)
+                    .modifier(ComposerTextInputStyle())
+                    .focused($focused)
+                    .background(ControlProbe(index: 0, controls: controls))
+                Color.clear.frame(height: 32) // 下方工具栏不参与文字区的增长。
+                Spacer(minLength: 0)
+            }
+            .padding(6)
+            .onAppear { focused = true }
+        }
+    }
+
+    @Test("Composer grows from one to three lines, then scrolls without losing text",
+          arguments: [CGFloat(280), CGFloat(600)])
+    func composerInputHeightAndScrolling(width: CGFloat) async throws {
+        let state = SearchState()
+        let controls = ControlViews()
+        let host = NSHostingView(rootView: AnyView(ComposerInputHost(state: state, controls: controls)))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: width, height: 400),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { host.rootView = AnyView(EmptyView()); window.contentView = nil; window.close() }
+
+        func inputHeight() -> CGFloat { controls.views[0]?.bounds.height ?? 0 }
+        func editor() -> NSTextView? {
+            (window.firstResponder as? NSTextView)
+                ?? descendants(host, of: NSTextView.self).first { $0.isEditable }
+        }
+        try await settle(window) { inputHeight() > 0 && editor() != nil }
+        let singleLineHeight = inputHeight()
+        state.text = "第一行\n第二行\n第三行"
+        try await settle(window) { editor()?.string == state.text && inputHeight() > singleLineHeight + 1 }
+        let threeLineHeight = inputHeight()
+        #expect(threeLineHeight < singleLineHeight * 3 + 4)
+
+        state.text = (1...8).map { "第\($0)行" }.joined(separator: "\n")
+        try await settle(window) { editor()?.string == state.text && inputHeight() > threeLineHeight + 1 }
+        let eightLineHeight = inputHeight()
+        #expect(eightLineHeight < singleLineHeight * 8 + 8)
+
+        state.text = (1...20).map { "第\($0)行：保留完整草稿" }.joined(separator: "\n")
+        try await settle(window) {
+            editor()?.string == state.text && abs(inputHeight() - eightLineHeight) < 1
+        }
+        let textView = try #require(editor())
+        // 检查原生编辑器确实可滚动，而不是仅把第八行之后裁掉。
+        textView.scrollRangeToVisible(NSRange(location: (state.text as NSString).length, length: 0))
+        try await settle(window) { textView.visibleRect.minY > 1 }
+        let bottomOffset = textView.visibleRect.minY
+        textView.scrollRangeToVisible(NSRange(location: 0, length: 0))
+        try await settle(window) { textView.visibleRect.minY < bottomOffset - 1 }
+        #expect(textView.string == state.text)
+        #expect(abs(inputHeight() - eightLineHeight) < 1)
+
+        // 无显式换行的中文长段落也应自动换行并在八行封顶。
+        state.text = String(repeating: "这是一段用于检查自动换行的长文本。", count: 160)
+        try await settle(window) {
+            editor()?.string == state.text && abs(inputHeight() - eightLineHeight) < 1
+        }
+        state.text = ""
+        try await settle(window) { editor()?.string == "" && abs(inputHeight() - singleLineHeight) < 1 }
+    }
+
+    private struct Host: View {
+        let scope: SpaceScope
+        let kind: String
+        let source: String
+        let search: SearchState
+        var body: some View {
+            Group {
+                if kind == "agents" { AgentsView(spaceScope: scope, sourceID: UUID(uuidString: source)) }
+                else { SkillsView(spaceScope: scope, sourceID: source) }
+            }
+            .environment(\.globalSearchText, search.text)
+            .environment(\.clearGlobalSearch) { search.text = "" }
+        }
+    }
+
+    @Test("Native library selection works with arrow keys and filtering preserves unsaved content",
+          arguments: ["agents", "skills"], AppLanguage.allCases.filter { $0 != .system })
+    func keyboardSelectionAndSearch(kind: String, language: AppLanguage) async throws {
+        _ = NSApplication.shared
+        let oldLanguage = LanguageManager.shared.currentLanguage
+        let oldLargeText = InterfaceTypographyPreferences.shared.isLarge
+        defer {
+            LanguageManager.shared.currentLanguage = oldLanguage
+            InterfaceTypographyPreferences.shared.isLarge = oldLargeText
+        }
+        LanguageManager.shared.currentLanguage = language
+        InterfaceTypographyPreferences.shared.isLarge = language != .english
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("library-host-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let queue = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(queue)
+        let hub = Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue), skillDirectoryRoot: directory)
+        let scope = hub.scope(for: .work)
+        let agentService = try #require(scope.makeAgentService())
+        for name in ["Alpha", "Beta"] {
+            var agent = Agent(name: name, isEnabled: false)
+            agent.description = name + " specialist"
+            agent.systemPrompt = name + " LIBRARY CONTENT"
+            try await agentService.save(agent)
+        }
+        let agents = try await agentService.getAll()
+        let skillStore = try #require(scope.makeSkillStore())
+        for name in ["alpha", "beta"] {
+            try skillStore.save(Skill(name: name, description: name + " workflow", content: name + " LIBRARY CONTENT"))
+        }
+        let source = kind == "agents" ? try #require(agents.first).id.uuidString : "alpha"
+        let expected = kind == "agents" ? agents[1].name + " LIBRARY CONTENT" : "beta LIBRARY CONTENT"
+        let search = SearchState()
+        let dark = language != .english && language != .traditionalChinese
+        let host = NSHostingView(rootView: AnyView(Host(scope: scope, kind: kind, source: source, search: search)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .environment(\.locale, Locale(identifier: language.rawValue))
+            .environment(\.layoutDirection, LanguageManager.shared.layoutDirection)
+            .environment(\.colorScheme, dark ? .dark : .light)))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 900, height: 980),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { host.rootView = AnyView(EmptyView()); window.contentView = nil; window.close() }
+        var table: NSTableView?
+        try await settle(window) {
+            table = descendants(host, of: NSTableView.self).first { $0.numberOfRows == 2 }
+            return table?.selectedRow == 0
+        }
+        let list = try #require(table)
+        #expect(window.makeFirstResponder(list))
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, characters: "\u{F701}", charactersIgnoringModifiers: "\u{F701}", isARepeat: false, keyCode: 125))
+        list.keyDown(with: event)
+        var editor: NSTextView?
+        try await settle(window) {
+            editor = descendants(host, of: NSTextView.self).first { $0.isEditable && $0.string.contains(expected) }
+            return list.selectedRow == 1 && editor != nil
+        }
+        let draft = try #require(editor)
+        draft.string += "\nUNSAVED LIBRARY DRAFT"
+        draft.didChangeText()
+        search.text = "no-library-item-matches-this"
+        try await settle(window) { list.numberOfRows == 0 }
+        #expect(descendants(host, of: NSTextView.self).contains { $0 === draft && $0.string.contains("UNSAVED LIBRARY DRAFT") })
+        try snapshot(host, name: "\(kind)-\(language.rawValue)-search-empty")
+        search.text = ""
+        try await settle(window) { list.numberOfRows == 2 && list.selectedRow == 1 }
+        #expect(draft.string.contains("UNSAVED LIBRARY DRAFT"))
+        try snapshot(host, name: "\(kind)-\(language.rawValue)-selected")
+    }
+
+    private func descendants<T: NSView>(_ view: NSView, of type: T.Type) -> [T] {
+        (view as? T).map { [$0] } ?? view.subviews.flatMap { descendants($0, of: type) }
+    }
+
+    private func settle(_ window: NSWindow, until condition: () -> Bool) async throws {
+        for _ in 0..<150 {
+            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(condition(), "Native resource library did not settle")
+    }
+
+    private func snapshot(_ host: NSView, name: String) throws {
+        guard let directory = ProcessInfo.processInfo.environment["AGROOM_RESOURCE_SNAPSHOT_DIR"] else { return }
+        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        try #require(bitmap.representation(using: .png, properties: [:]))
+            .write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))
+    }
+}
+
+@Suite("Sidebar navigation host", .serialized, .appKitHost)
 @MainActor
 struct SidebarNavigationHostTests {
     @Test("Sidebar preference restores both collapsed and expanded states after recreation")
@@ -310,7 +636,7 @@ struct SidebarNavigationHostTests {
 
     private struct ChatColumnsHost: View {
         @State private var sessionWidth = 220.0
-        @State private var panelWidth = 300.0
+        @State private var panelWidth: Double? = 300.0
         let key: String
         let docked: Bool
         let views: Views
@@ -517,31 +843,42 @@ struct SidebarNavigationHostTests {
         #expect(buttons.count == 1, "Expected exactly one custom sidebar button")
     }
 
-    @Test("Compact navigation renders in three languages and both appearances",
+    @Test("Navigation renders in all supported languages and both appearances",
           .enabled(if: ProcessInfo.processInfo.environment["AGROOM_SIDEBAR_SNAPSHOT_DIR"] != nil))
     func compactNavigationRendering() async throws {
         let directory = try #require(ProcessInfo.processInfo.environment["AGROOM_SIDEBAR_SNAPSHOT_DIR"])
         let previousLanguage = LanguageManager.shared.currentLanguage
         defer { LanguageManager.shared.currentLanguage = previousLanguage }
-        for language in [AppLanguage.simplifiedChinese, .traditionalChinese, .english] {
+        for language in AppLanguage.allCases where language != .system {
             LanguageManager.shared.currentLanguage = language
             for dark in [false, true] {
                 let store = SpaceStore(space: dark ? .personal : .work, databaseQueue: try DatabaseQueue())
+                let sidebarWidth: CGFloat = LanguageManager.shared.usesCompactLabels ? 140 : 190
                 let content = HStack(spacing: 0) {
                     CompactSidebar(spaceStore: store, selection: dark ? .help : .files, pendingTeamApprovals: 12, onSelect: { _ in })
                         .frame(width: 64)
+                    Divider()
+                    SidebarNavigationList(spaceStore: store, selection: dark ? .help : .files,
+                        pendingTeamApprovals: 12, onSelect: { _ in })
+                        .frame(width: sidebarWidth)
                     Divider()
                     Text(L.string("nav.files")).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .background(Color(nsColor: .windowBackgroundColor))
                 .environment(\.colorScheme, dark ? .dark : .light)
-                let host = NSHostingView(rootView: content)
+                .environment(\.layoutDirection, LanguageManager.shared.layoutDirection)
+                .environment(\.locale, Locale(identifier: language.rawValue))
+                let host = NSHostingView(rootView: AnyView(content))
                 let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: dark ? 640 : 880),
                     styleMask: [.borderless], backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false
                 window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
                 window.contentView = host
-                defer { window.close() }
+                defer {
+                    host.rootView = AnyView(EmptyView())
+                    window.contentView = nil
+                    window.close()
+                }
                 try await Task.sleep(for: .milliseconds(100))
                 host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
                 let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))

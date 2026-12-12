@@ -151,6 +151,7 @@ public enum L {
     /// error description, which may contain a path, server response, or secret.
     @MainActor
     public static func actionableError(_ error: Error, fallbackKey: String) -> String {
+        if error is TurnArrangementError { return errorDescription(error) }
         if let discussion = error as? TeamDiscussionError { return string("team.discussion.error.\(discussion.rawValue)") }
         if let assignment = error as? TeamAssignmentError { return string("team.error.assignment.\(assignment.rawValue)") }
         if error is TeamReverificationError { return string("team.verify.unavailable") }
@@ -210,7 +211,7 @@ public enum L {
                 case 500...599: return string("error.actionable.provider_server")
                 default: return string("error.actionable.provider_connection")
                 }
-            case .responseTooLarge, .contextBudgetExceeded, .invalidToolSchema, .unsupportedParameter:
+            case .responseTooLarge, .contextBudgetExceeded, .invalidToolSchema, .unsupportedParameter, .requestRecordingFailed:
                 return errorDescription(error)
             case .imageUnsupported: return string("error.actionable.image_unsupported")
             case .streamStalled, .streamIncomplete: return string("error.actionable.network")
@@ -257,6 +258,10 @@ public enum L {
 
     @MainActor
     public static func errorDescription(_ error: Error) -> String {
+        if let arrangement = error as? TurnArrangementError { return string("chat.arrange.error." + arrangement.rawValue) }
+        if let attachment = error as? AttachmentService.ImportError {
+            return string("chat.attach.error." + attachment.rawValue)
+        }
         if let contract = error as? SkillContractError {
             switch contract {
             case .invalidSchema(let field): return format("skills.error.contract.schema", field)
@@ -387,6 +392,7 @@ public enum L {
         }
         if let llm = error as? LLMError, case .responseTooLarge = llm { return string("error.response_too_large") }
         if let llm = error as? LLMError, case .contextBudgetExceeded = llm { return string("error.context_budget_exceeded") }
+        if let llm = error as? LLMError, case .requestRecordingFailed = llm { return string("usage.request.capture_failed") }
         if let llm = error as? LLMError, case .invalidToolSchema(let toolName, let field) = llm {
             return String(format: string("error.invalid_tool_schema"), toolName, field)
         }

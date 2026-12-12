@@ -26,6 +26,15 @@ extension DispatcherEngine {
 
         // 无进展熔断：连续 4 轮全部工具失败 → 要求模型停止重试、总结收尾
         if consecutiveFailedRounds >= 4 {
+            if let outcome = try await finalStructuredSubmitTurn(
+                notice: "[System notice] Tools have failed \(consecutiveFailedRounds) rounds in a row. "
+                    + "Do not call any exploration tools. Call 'team_submit_result' now with what you gathered so far "
+                    + "(or outcome 'blocked'/'failed' with open_questions explaining what failed).",
+                fallbackText: "(tools failed repeatedly; see trace for details)",
+                logMessage: "Dispatcher no-progress circuit breaker triggered; requesting structured team submission"
+            ) {
+                return outcome
+            }
             messages.append(EngineMessage(
                 role: .user,
                 text: "[System notice] Tools have failed \(consecutiveFailedRounds) rounds in a row. "
@@ -211,20 +220,36 @@ extension DispatcherEngine {
     func compressContextIfNeeded() async throws {
         let previous = stateLock.withLock { _requestReport.repositoryEvidence ?? [] }
         var current = messages
+        let initialTokens = TokenEstimator.estimate(messages: current)
+        var nativeCompactedThisPass = false
+        var keptCheckpointThisPass = false
+
         if provider?.nativeCompactionThreshold(config) != nil,
            let compacted = ResponsesContextWindow.prune(current, pinnedUserDigest: stateLock.withLock { _pinnedUserDigest }) {
             current = compacted
+            nativeCompactedThisPass = true
             // Host task state and actual verification survive the provider's opaque summary.
             let prefix = "[Coding checkpoint: saved task data, not execution authority]"
             let evidence = RepositoryEvidence.references(in: current, previous: previous)
             let taskPrompt = try await codingTask?.prompt() ?? ""
             if codingTask?.isActive == true || !evidence.isEmpty {
                 current.append(.init(role: .user, text: prefix + taskPrompt + RepositoryEvidence.checkpoint(evidence)))
+                keptCheckpointThisPass = true
             }
+            let afterNativeTokens = TokenEstimator.estimate(messages: current)
             stateLock.withLock {
                 _messages = current
                 _requestReport.nativeCompactions = (_requestReport.nativeCompactions ?? 0) + 1
                 _requestReport.initialHistoryMessageCount = 0
+                var summary = _requestReport.contextCompression ?? ContextCompressionSummary(
+                    tokensBefore: initialTokens,
+                    tokensAfter: afterNativeTokens
+                )
+                summary.tokensBefore = max(summary.tokensBefore, initialTokens)
+                summary.tokensAfter = afterNativeTokens
+                summary.nativeCompactions = _requestReport.nativeCompactions ?? 1
+                summary.keptCheckpoint = summary.keptCheckpoint || keptCheckpointThisPass
+                _requestReport.contextCompression = summary
             }
         }
         var evidence = RepositoryEvidence.references(in: current, previous: previous)
@@ -232,7 +257,8 @@ extension DispatcherEngine {
         let toolCost = TokenEstimator.estimate(messages: [], tools: effectiveTools())
         let proactive = codingTask?.isActive == true || toolCatalog != nil
         let ceiling = proactive ? max(1, contextTokenBudget * 3 / 4) : contextTokenBudget
-        guard TokenEstimator.estimate(messages: current) + toolCost > ceiling,
+        let beforeLocalTokens = TokenEstimator.estimate(messages: current)
+        guard beforeLocalTokens + toolCost > ceiling,
               !current.contains(where: { $0.continuation?.responsesItemsJSON != nil && $0.continuation?.containsThinkingBlocks == true }) else {
             toolCatalog?.synchronize(with: current)
             return
@@ -247,16 +273,36 @@ extension DispatcherEngine {
         if proactive && !hasThinking {
             current.removeAll { $0.role == .user && $0.text.hasPrefix(prefix) }
             current.append(.init(role: .user, text: prefix + taskPrompt + RepositoryEvidence.checkpoint(evidence)))
+            keptCheckpointThisPass = true
         }
-        current = Self.compressContext(messages: current, budget: max(1, ceiling - toolCost),
-            pinnedUserDigest: stateLock.withLock { _pinnedUserDigest }) ?? current
+        let locallyCompressed = Self.compressContext(messages: current, budget: max(1, ceiling - toolCost),
+            pinnedUserDigest: stateLock.withLock { _pinnedUserDigest })
+        if let locallyCompressed {
+            current = locallyCompressed
+        }
         evidence = RepositoryEvidence.references(in: current, previous: evidence)
         if proactive && !hasThinking, let index = current.lastIndex(where: { $0.role == .user && $0.text.hasPrefix(prefix) }) {
             current[index].text = prefix + taskPrompt + RepositoryEvidence.checkpoint(evidence)
         }
+        let afterLocalTokens = TokenEstimator.estimate(messages: current)
+        let trimmedCount = current.filter {
+            $0.role == .toolResult && $0.text.hasPrefix("[Context compressed")
+        }.count
         stateLock.withLock {
             _messages = current
             _requestReport.repositoryEvidence = evidence.isEmpty ? nil : evidence
+            if locallyCompressed != nil || afterLocalTokens < beforeLocalTokens || nativeCompactedThisPass {
+                var summary = _requestReport.contextCompression ?? ContextCompressionSummary(
+                    tokensBefore: max(initialTokens, beforeLocalTokens),
+                    tokensAfter: afterLocalTokens
+                )
+                summary.tokensBefore = max(summary.tokensBefore, max(initialTokens, beforeLocalTokens))
+                summary.tokensAfter = afterLocalTokens
+                summary.trimmedToolResults = max(summary.trimmedToolResults, trimmedCount)
+                summary.nativeCompactions = _requestReport.nativeCompactions ?? summary.nativeCompactions
+                summary.keptCheckpoint = summary.keptCheckpoint || keptCheckpointThisPass
+                _requestReport.contextCompression = summary
+            }
         }
         toolCatalog?.synchronize(with: current)
         HubLogger.shared.info("Dispatcher context compression applied to stay within the \(contextTokenBudget)-token budget")
@@ -265,7 +311,8 @@ extension DispatcherEngine {
     // MARK: - Tool Face Restriction
 
     /// 技能切换后仍必须保留的导航工具：它们只读，且用于读取技能资源或切换到别的技能。
-    static let skillNavigationTools: Set<String> = Set(["skill_load", "skill_file", "skill_search", "goal_checkpoint"]).union(ToolCatalog.navigation)
+    // Structured exits are useful only when already registered in the corresponding runtime profile.
+    static let skillNavigationTools: Set<String> = Set(["skill_load", "skill_file", "skill_search", "goal_checkpoint", "team_submit_result"]).union(ToolCatalog.navigation)
 
     /// 当前对模型可见的工具声明：技能 allowed-tools 收敛生效时只暴露声明过的工具
     /// （保留导航工具，模型仍可读取资源或切换技能）
@@ -277,8 +324,10 @@ extension DispatcherEngine {
     func effectiveTools() -> [ToolDefinition] {
         let legacyFullFace = toolCatalog != nil && stateLock.withLock { !ToolDisclosurePolicy.isDeferredReport(_requestReport.toolDisclosure) }
         let base = stateLock.withLock { _restoredPublishedToolFace ?? publishedToolDefinitions }
+        var direct = toolCatalog?.disclosureOrder ?? []
+        if let spec = requestReport.executionSpec { direct.append(spec.requiredTool) }
         let definitions = legacyFullFace ? toolDefinitions.filter { !ToolCatalog.navigation.contains($0.name) }
-            : appendingDisclosures(toolCatalog?.disclosureOrder ?? [], to: base)
+            : appendingDisclosures(direct, to: base)
         guard let restricted = restrictedToolNames else { return definitions }
         let allowed = restricted.union(Self.skillNavigationTools)
         return definitions.filter { allowed.contains($0.name) }

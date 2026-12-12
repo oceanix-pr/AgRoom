@@ -37,6 +37,7 @@ struct TeamWriteTool: DispatcherTool {
     let leases: TeamLeaseCenter
     let writeStore: TeamWriteStore?
     let writeLog: TeamWriteLog
+    let sessionID: UUID?
 
     private static let maxContentBytes = 1_000_000
     private static let maxPathLength = 1_024
@@ -54,7 +55,8 @@ struct TeamWriteTool: DispatcherTool {
         approvals: TeamApprovalCenter,
         leases: TeamLeaseCenter,
         writeStore: TeamWriteStore? = nil,
-        writeLog: TeamWriteLog = TeamWriteLog()
+        writeLog: TeamWriteLog = TeamWriteLog(),
+        sessionID: UUID? = nil
     ) {
         self.taskID = taskID
         self.taskGoal = taskGoal
@@ -67,6 +69,7 @@ struct TeamWriteTool: DispatcherTool {
         self.leases = leases
         self.writeStore = writeStore
         self.writeLog = writeLog
+        self.sessionID = sessionID
     }
 
     var definition: ToolDefinition {
@@ -128,7 +131,8 @@ struct TeamWriteTool: DispatcherTool {
             oldContent: oldContent,
             newContent: content,
             expiresAt: Date().addingTimeInterval(600),
-            policyVersion: Self.policyVersion
+            policyVersion: Self.policyVersion,
+            sessionID: sessionID
         )
         let decision = await approvals.request(request, timeout: 600)
         let auditDecision: String
@@ -313,5 +317,81 @@ enum TeamWriteError: LocalizedError, Equatable {
         case .policyChanged:
             return "The approval was issued under an older write policy; request a fresh approval."
         }
+    }
+}
+
+// MARK: - Team Edit Tool
+
+/// 协作 Worker 的局部精准编辑工具：基于 `old_string` -> `new_string` 替换，
+/// 复用与 `TeamWriteTool` 相同的中央审批、路径写租约、快照回滚与原子写机制，
+/// 避免每次改动都要整文件覆写。
+struct TeamEditTool: DispatcherTool {
+    let writer: TeamWriteTool
+
+    init(writer: TeamWriteTool) {
+        self.writer = writer
+    }
+
+    var definition: ToolDefinition {
+        ToolDefinition(
+            name: "team_edit",
+            description: "Apply a targeted search-and-replace edit to an existing UTF-8 text file inside this task's conversation workspace. "
+                + "Prefer this over team_write when modifying part of an existing file. "
+                + "Every edit is shown as a diff in the team approval inbox and waits for explicit user approval with snapshot rollback.",
+            parametersSchemaJSON: #"""
+            {"type":"object","properties":{"path":{"type":"string","description":"Absolute path inside the conversation workspace, or a path relative to it"},"old_string":{"type":"string","description":"Exact existing text snippet to replace; must match uniquely unless replace_all is true"},"new_string":{"type":"string","description":"Replacement text"},"replace_all":{"type":"boolean","description":"Replace every occurrence of old_string (default false)"}},"required":["path","old_string","new_string"]}
+            """#
+        )
+    }
+
+    let requiresConfirmation = false
+    var sideEffectClass: ToolSideEffectClass { .nonIdempotentWrite }
+    var permissionClass: PermissionClass { .workspaceMutation }
+    func writeTargets(argumentsJSON: String) -> [String] { writer.writeTargets(argumentsJSON: argumentsJSON) }
+
+    func execute(argumentsJSON: String) async throws -> String {
+        let args = ToolArguments.parse(argumentsJSON)
+        let rawPath = ToolArguments.string(args, "path").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPath.isEmpty else { throw TeamWriteError.invalidPath }
+        guard let oldString = args["old_string"] as? String, !oldString.isEmpty,
+              let newString = args["new_string"] as? String else {
+            throw ToolExecutionFailure(message: "team_edit requires non-empty 'old_string' and 'new_string' arguments.")
+        }
+        guard oldString != newString else {
+            throw ToolExecutionFailure(message: "team_edit 'new_string' must differ from 'old_string'.")
+        }
+        let replaceAll = (args["replace_all"] as? Bool) ?? false
+
+        let rootIdentity = try TaskDirectoryIdentity.capture(writer.root)
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let rootResolved = writer.root.standardizedFileURL.resolvingSymlinksInPath()
+        let candidate = expanded.hasPrefix("/")
+            ? URL(fileURLWithPath: expanded, isDirectory: false)
+            : rootResolved.appendingPathComponent(expanded, isDirectory: false)
+        let target = candidate.standardizedFileURL.resolvingSymlinksInPath()
+        guard FileAreaService.isInside(target, root: URL(fileURLWithPath: rootIdentity.canonicalPath)),
+              rootIdentity.matches(writer.root),
+              FileManager.default.fileExists(atPath: target.path) else {
+            throw ToolExecutionFailure(message: "team_edit target file does not exist inside the conversation workspace.")
+        }
+
+        var existing = ""
+        _ = try WorkspaceTextReader.scan(target, root: URL(fileURLWithPath: rootIdentity.canonicalPath),
+            limit: 1_000_000, expectedRoot: rootIdentity) { line in
+            existing += line.text
+            if line.terminated { existing += "\n" }
+        }
+
+        let occurrences = existing.components(separatedBy: oldString).count - 1
+        guard occurrences > 0 else {
+            throw ToolExecutionFailure(message: "team_edit could not find 'old_string' in \(target.path).")
+        }
+        guard replaceAll || occurrences == 1 else {
+            throw ToolExecutionFailure(message: "team_edit found \(occurrences) occurrences of 'old_string' in \(target.path); provide more surrounding context or set replace_all: true.")
+        }
+        let updated = existing.replacingOccurrences(of: oldString, with: newString)
+        let payload: [String: Any] = ["path": rawPath, "content": updated]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return try await writer.execute(argumentsJSON: String(decoding: data, as: UTF8.self))
     }
 }

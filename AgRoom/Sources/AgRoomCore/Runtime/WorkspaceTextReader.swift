@@ -267,10 +267,13 @@ struct WorkspaceTextReader {
     }
 
     /// Encodes the legacy files_read cursor shape. `offset` counts Swift Characters, not bytes.
+    static func cursorPathHash(_ url: URL) -> String {
+        SHA256.hash(data: Data(physicalURL(url).path.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     static func cursor(url: URL, sha256: String, offset: Int) throws -> String {
         guard offset >= 0 else { throw failure("Invalid read cursor offset.") }
-        let pathHash = SHA256.hash(data: Data(physicalURL(url).path.utf8))
-            .map { String(format: "%02x", $0) }.joined()
+        let pathHash = cursorPathHash(url)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(Cursor(pathHash: pathHash, sha256: sha256, offset: offset))
@@ -376,6 +379,103 @@ struct WorkspaceTextReader {
             throw failure("The file metadata or a text character exceeds the page budget.")
         }
         return String(decoding: bestPage, as: UTF8.self)
+    }
+
+    struct BinarySnapshot: Sendable {
+        let path: String
+        let data: Data
+        let sha256: String
+    }
+
+    /// TOCTOU-safe, descriptor-verified binary read within the current FileAreaService readable scope.
+    /// Rejects symlinks, hardlinks (st_nlink != 1), non-regular files, and files exceeding `limit`.
+    static func readBinary(path: String, service: FileAreaService, limit: Int) throws -> BinarySnapshot {
+        guard (1...WorkspaceTextLimits.maximumReadBytes).contains(limit) else {
+            throw failure("The binary read limit is invalid.")
+        }
+        let url = try service.resolveReadable(path)
+        guard let supplied = FileAreaService.expandHome(path),
+              physicalURL(supplied.standardizedFileURL).path
+                == physicalURL(url.standardizedFileURL).path else {
+            throw FileAreaService.AreaError.unsafePath
+        }
+        let root = service.readableRoots
+            .map { $0.standardizedFileURL.resolvingSymlinksInPath() }
+            .filter { url.path.hasPrefix($0.path == "/" ? "/" : $0.path + "/") }
+            .max { $0.path.count < $1.path.count }
+        guard let root else { throw FileAreaService.AreaError.unsafePath }
+
+        let fileParts = try components(of: physicalURL(url))
+        let rootParts = try components(of: physicalURL(root))
+        guard fileParts.count > rootParts.count,
+              fileParts.prefix(rootParts.count).elementsEqual(rootParts) else {
+            throw FileAreaService.AreaError.unsafePath
+        }
+
+        let absoluteFD = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard absoluteFD >= 0 else { throw failure("The file cannot be opened safely.") }
+        var directoryFDs = [absoluteFD]
+        defer { for fd in directoryFDs.reversed() { _ = Darwin.close(fd) } }
+        for part in fileParts.dropLast() {
+            try Task<Never, Never>.checkCancellation()
+            let next = Darwin.openat(directoryFDs[directoryFDs.count - 1], part,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard next >= 0 else { throw failure("The file's directory changed or is unavailable.") }
+            directoryFDs.append(next)
+        }
+
+        let name = fileParts[fileParts.count - 1]
+        let parentFD = directoryFDs[directoryFDs.count - 1]
+        let fileFD = Darwin.openat(parentFD, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fileFD >= 0 else { throw failure("The file changed or is unavailable.") }
+        defer { _ = Darwin.close(fileFD) }
+
+        var before = stat()
+        guard Darwin.fstat(fileFD, &before) == 0,
+              (before.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              before.st_nlink == 1,
+              before.st_size > 0,
+              before.st_size <= limit,
+              entryMatches(fileFD, in: parentFD, name: name) else {
+            throw failure("The file is empty, unsafe, changed, or exceeds the read limit.")
+        }
+
+        var hasher = SHA256()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        var collected = Data()
+        collected.reserveCapacity(Int(before.st_size))
+        var bytesRead = 0
+
+        while true {
+            try Task<Never, Never>.checkCancellation()
+            let count = buffer.withUnsafeMutableBytes { raw in
+                Darwin.read(fileFD, raw.baseAddress, raw.count)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw failure("The file changed or could not be read.")
+            }
+            if count == 0 { break }
+            guard count <= limit - bytesRead else {
+                throw failure("The file exceeds the read limit.")
+            }
+            bytesRead += count
+            let chunk = Data(buffer[0..<count])
+            hasher.update(data: chunk)
+            collected.append(chunk)
+        }
+        try Task<Never, Never>.checkCancellation()
+
+        var after = stat()
+        guard Darwin.fstat(fileFD, &after) == 0,
+              sameFileVersion(before, after),
+              after.st_size == bytesRead,
+              entryMatches(fileFD, in: parentFD, name: name),
+              directoryChainMatches(parts: Array(fileParts.dropLast()), fds: directoryFDs) else {
+            throw failure("The file changed during reading.")
+        }
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return BinarySnapshot(path: url.path, data: collected, sha256: digest)
     }
 
     private static func components(of url: URL) throws -> [String] {

@@ -28,6 +28,6 @@ struct NoteFileImportPreview: View {
                 Button(L.string("notes.import.confirm")) { model.confirmFileImport(all: false) }.disabled(model.busy).buttonStyle(.borderedProminent)
             }
             if let error = model.error { Text(error).foregroundStyle(.red) }
-        }.padding(24).frame(width: 700,height: 640).interactiveDismissDisabled(model.busy)
+        }.padding(24).resizableSheet(minWidth: 560, idealWidth: 700, minHeight: 460, idealHeight: 640).interactiveDismissDisabled(model.busy)
     }
 }

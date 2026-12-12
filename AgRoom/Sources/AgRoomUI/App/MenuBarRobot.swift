@@ -105,6 +105,25 @@ public enum MenuBarRobotDrawing {
         return image
     }
 
+    /// 按目标尺寸等比缩放绘制小机器人模板图，供悬浮球等非菜单栏入口复用。
+    public static func image(state: MenuBarRobotState, frame: Int = 0, targetSize: NSSize) -> NSImage {
+        let image = NSImage(size: targetSize, flipped: false) { _ in
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            let scale = min(targetSize.width / size.width, targetSize.height / size.height)
+            let offsetX = (targetSize.width - size.width * scale) / 2
+            let offsetY = (targetSize.height - size.height * scale) / 2
+            let transform = NSAffineTransform()
+            transform.translateX(by: offsetX, yBy: offsetY)
+            transform.scale(by: scale)
+            transform.concat()
+            draw(state: state, frame: max(0, frame))
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
     private static func draw(state: MenuBarRobotState, frame: Int) {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }

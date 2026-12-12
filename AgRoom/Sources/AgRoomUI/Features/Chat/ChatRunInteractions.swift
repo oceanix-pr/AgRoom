@@ -184,18 +184,18 @@ extension ChatViewModel {
 
     private enum InterruptedInteraction { case confirmation, question }
 
-    func endInterruptedConfirmation() async {
-        await endInterruptedInteraction(.confirmation)
+    func endInterruptedConfirmation(prepareContinueDraft: Bool = false) async {
+        await endInterruptedInteraction(.confirmation, prepareContinueDraft: prepareContinueDraft)
     }
 
-    func endInterruptedQuestion() async {
-        await endInterruptedInteraction(.question)
+    func endInterruptedQuestion(prepareContinueDraft: Bool = false) async {
+        await endInterruptedInteraction(.question, prepareContinueDraft: prepareContinueDraft)
     }
 
     /// Only a database commit may dismiss a restored card. The display snapshot
     /// has no executable approval or answer identity, so this records manual
     /// recovery without sending a new model request or granting permission.
-    private func endInterruptedInteraction(_ kind: InterruptedInteraction) async {
+    private func endInterruptedInteraction(_ kind: InterruptedInteraction, prepareContinueDraft: Bool) async {
         guard let sessionID = activeSessionId,
               !endingInterruptedSessionIds.contains(sessionID),
               !isSessionRunning(sessionID), runState.current(for: sessionID) == nil,
@@ -273,6 +273,22 @@ extension ChatViewModel {
         sessions[current.sessionIndex].messages[current.messageIndex].runStatus = .recoveryRequired
         syncActiveVariationSnapshot(messageId: messageID)
         sessions[current.sessionIndex].updatedAt = updated.updatedAt
+        if prepareContinueDraft, activeSessionId == sessionID {
+            let trace = savedTrace(messageID: messageID)
+            let steps = trace.filter(\.succeeded).map { entry in
+                let preview = entry.resultPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+                return preview.isEmpty ? entry.toolName : "\(entry.toolName): \(preview)"
+            }.joined(separator: "\n")
+            if !steps.isEmpty {
+                let draft = L.format("product.task.retry.prompt", steps)
+                if inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    inputText = draft
+                } else {
+                    inputText += "\n\n" + draft
+                }
+                saveDraftForActive()
+            }
+        }
     }
 
     func stop() {
@@ -282,6 +298,7 @@ extension ChatViewModel {
     }
 
     func requestStop(run: ChatRunContext) {
+        run.endInteractions()
         let sessionId = run.sessionID
         guard isCurrentRun(run), !run.hasFinalResponse, !run.isFinishing else { return }
         if run.goalID != nil, run.goalRequestedStop == nil {
@@ -362,11 +379,76 @@ extension ChatViewModel {
         run.hasFinalResponse = true
         refreshContextReport(run: run)
         refreshReasoningUsage(run: run)
-        replaceAssistantWithError(id: run.messageID, error: error)
+        let errorMessage: String
+        if let arrangement = error as? TurnArrangementError, arrangement == .missingReceipt,
+           let detail = Self.arrangementFailureDetail(
+               spec: run.engine?.requestReport.executionSpec,
+               trace: run.engine?.traceEntries ?? []
+           ) {
+            errorMessage = L.errorDescription(error) + "\n" + detail
+        } else {
+            errorMessage = L.errorDescription(error)
+        }
+        replaceAssistantWithError(id: run.messageID, message: errorMessage)
         syncActiveVariationSnapshot(messageId: run.messageID)
         let saved = await persistSession(containing: run.messageID)
         await finishGoalRun(run, reason: Self.goalFailureReason(error), sessionSaved: saved)
         completeRun(run, saved: saved, resumeQueue: false)
+    }
+
+    static func arrangementFailureDetail(spec: TurnExecutionSpec?, trace: [DispatcherTraceEntry]) -> String? {
+        let required = spec?.requiredTool
+        guard let failed = trace.last(where: { !$0.succeeded && (required == nil || $0.toolName == required) }) else {
+            return nil
+        }
+        if let reasons = failed.evidence?.teamRun?.failure?.reasons, !reasons.isEmpty {
+            return reasons.prefix(4).joined(separator: "\n")
+        }
+        // Legacy traces have no structured reason; keep the older bounded display fallback.
+        let raw = (failed.resultFull ?? failed.resultPreview).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        let lines = raw.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+
+        func firstBullet(under header: String) -> String? {
+            guard let index = lines.firstIndex(of: header) else { return nil }
+            for line in lines[(index + 1)...] {
+                if line.isEmpty { continue }
+                if line.hasPrefix("- ") {
+                    return String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                }
+                break
+            }
+            return nil
+        }
+
+        var picked = firstBullet(under: "Errors:")
+            ?? firstBullet(under: "Verification issues:")
+        if picked == nil, let failedVerification = lines.first(where: { $0.hasPrefix("Verification: failed") }) {
+            picked = failedVerification
+        }
+        if picked == nil {
+            for prefix in ["- [failed] ", "- [blocked] ", "- [needsInput] "] {
+                if let match = lines.first(where: { $0.hasPrefix(prefix) }) {
+                    picked = String(match.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                    break
+                }
+            }
+        }
+        if picked == nil {
+            picked = firstBullet(under: "Open questions:")
+        }
+        if picked == nil {
+            let ignoredPrefixes = ["Team task:", "Task ID:", "Estimated:"]
+            picked = lines.first { line in
+                !line.isEmpty && !ignoredPrefixes.contains(where: { line.hasPrefix($0) })
+            } ?? lines.first { !$0.isEmpty }
+        }
+        let candidate = (picked ?? "")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return nil }
+        if candidate.count <= 240 { return candidate }
+        return String(candidate.prefix(239)) + "…"
     }
 
     /// 普通停止/失败冻结原队列；只有显式立即发送或正常完成才触发后续派发。

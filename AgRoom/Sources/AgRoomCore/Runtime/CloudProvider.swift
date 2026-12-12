@@ -21,6 +21,10 @@ public final class CloudProvider: @unchecked Sendable {
     var promptCachingEnabled: Bool { providerConfiguration.promptCachingEnabled }
     private let providerConfiguration: LLMProviderConfig
 
+    func turnModelSnapshot(requestedModel: String) -> TurnModelSnapshot {
+        TurnModelSnapshot(provider: providerConfiguration, requestedModel: requestedModel, isResolved: true)
+    }
+
     public var displayDestination: String {
         guard let host = URL(string: endpoint)?.host else { return providerName }
         return "\(providerName) (\(host))"
@@ -56,9 +60,10 @@ public final class CloudProvider: @unchecked Sendable {
         self.dataPolicy = dataPolicy
     }
 
-    /// One receipt per actual HTTP attempt, including adaptation retries. No request body is retained.
-    func withUsage<Value: Sendable>(model requestedModel: String = "", progress: ProviderUsageProgress? = nil, _ operation: () async throws -> (Value, Int?, Int?)) async throws -> Value {
-        let id = await usageRecorder?.begin(providerID: providerID, model: requestedModel.isEmpty ? model : requestedModel, providerName: providerName)
+    /// Retain the final, credential-free input before each attempt, including adaptation retries.
+    func withUsage<Value: Sendable>(request: URLRequest, model requestedModel: String = "", progress: ProviderUsageProgress? = nil, _ operation: () async throws -> (Value, Int?, Int?)) async throws -> Value {
+        let id = try await usageRecorder?.beginAttempt(providerID: providerID, model: requestedModel.isEmpty ? model : requestedModel,
+            providerName: providerName, request: request, credential: apiKey, transportSpace: transportSpace)
         do {
             let (value, input, output) = try await operation()
             if let id { await usageRecorder?.finish(id: id, input: progress?.snapshot.input ?? input, output: progress?.snapshot.output ?? output, status: "succeeded", details: progress?.snapshot ?? .init()) }
@@ -97,7 +102,7 @@ public final class CloudProvider: @unchecked Sendable {
         defer { Task { await ProviderConcurrencyGate.shared.release(ticket) } }
         let request = try buildRequest(prompt: prompt, config: config, stream: false, omitTemperature: omitTemperature)
         let progress = ProviderUsageProgress()
-        return try await withUsage(model: config.modelName, progress: progress) {
+        return try await withUsage(request: request, model: config.modelName, progress: progress) {
             let (data, response) = try await boundedData(for: request)
 
             guard let httpResponse = response as? HTTPURLResponse else {
@@ -167,13 +172,14 @@ public final class CloudProvider: @unchecked Sendable {
         let response: URLResponse
         var handedOffToStream = false
         let progress = ProviderUsageProgress()
-        let usageID = await usageRecorder?.begin(providerID: providerID, model: config.modelName.isEmpty ? model : config.modelName, providerName: providerName)
+        var usageID: UUID?
         defer {
             if !handedOffToStream {
                 let cancelled = Task.isCancelled
+                let pendingUsageID = usageID
                 Task {
                     await ProviderConcurrencyGate.shared.release(ticket)
-                    if let usageID {
+                    if let usageID = pendingUsageID {
                         let observed = progress.snapshot
                         await usageRecorder?.finish(id: usageID, input: observed.input, output: observed.output,
                             status: cancelled ? "cancelled" : "failed", details: observed)
@@ -185,11 +191,14 @@ public final class CloudProvider: @unchecked Sendable {
             request = try buildRequest(
                 prompt: prompt, config: config, stream: true, omitTemperature: omitTemperature
             )
+            usageID = try await usageRecorder?.beginAttempt(providerID: providerID, model: config.modelName.isEmpty ? model : config.modelName,
+                providerName: providerName, request: request, credential: apiKey, transportSpace: transportSpace)
             (bytes, response) = try await responseBytes(for: request)
         } catch {
-            await ProviderConcurrencyGate.shared.release(ticket)
             throw error
         }
+
+        let streamUsageID = usageID
 
         // Ownership moves to the producer only after the stream has been constructed.
         defer { if !handedOffToStream { bytes.task.cancel() } }
@@ -231,7 +240,8 @@ public final class CloudProvider: @unchecked Sendable {
                                 progress.observe(json, anthropic: isAnthropic)
                                 if let errorObject = json["error"] as? [String: Any] {
                                     let message = (errorObject["message"] as? String) ?? "stream returned an error event"
-                                    throw LLMError.networkError(statusCode: -1, message: message)
+                                    let status = Self.streamErrorStatusCode(errorObject: errorObject, message: message)
+                                    throw LLMError.networkError(statusCode: status, message: message)
                                 }
                                 if let delta = json["delta"] as? [String: Any] {
                                     if let stop = delta["stop_reason"] as? String, !stop.isEmpty {
@@ -257,7 +267,8 @@ public final class CloudProvider: @unchecked Sendable {
                                 progress.observe(json, anthropic: isAnthropic)
                                 if let errorObject = json["error"] as? [String: Any] {
                                     let message = (errorObject["message"] as? String) ?? "stream returned an error event"
-                                    throw LLMError.networkError(statusCode: -1, message: message)
+                                    let status = Self.streamErrorStatusCode(errorObject: errorObject, message: message)
+                                    throw LLMError.networkError(statusCode: status, message: message)
                                 }
                                 if let choices = json["choices"] as? [[String: Any]], let choice = choices.first {
                                     if let reason = choice["finish_reason"] as? String, !reason.isEmpty {
@@ -275,20 +286,20 @@ public final class CloudProvider: @unchecked Sendable {
                         }
                     }
                     try Task.checkCancellation()
-                    if let usageID {
+                    if let usageID = streamUsageID {
                         let observed = progress.snapshot
                         await usageRecorder?.finish(id: usageID, input: observed.input, output: observed.output, status: "succeeded", details: observed)
                     }
                     await ProviderConcurrencyGate.shared.recordSuccess(providerKey)
                     continuation.finish()
                 } catch where error is CancellationError || Task.isCancelled || (error as? URLError)?.code == .cancelled {
-                    if let usageID {
+                    if let usageID = streamUsageID {
                         let observed = progress.snapshot
                         await usageRecorder?.finish(id: usageID, input: observed.input, output: observed.output, status: "cancelled", details: observed)
                     }
                     continuation.finish(throwing: CancellationError())
                 } catch {
-                    if let usageID {
+                    if let usageID = streamUsageID {
                         let observed = progress.snapshot
                         await usageRecorder?.finish(id: usageID, input: observed.input, output: observed.output, status: "failed", details: observed)
                     }
@@ -388,11 +399,11 @@ public final class CloudProvider: @unchecked Sendable {
                       parameterService: parameterService, parameterMode: mode, dataPolicy: dataPolicy, space: space ?? transportSpace)
     }
 
-    public func modelParameters(mode: ChatMode, modelName: String = "", refreshIfNeeded: Bool = false) async throws -> ResolvedModelParameters {
+    public func modelParameters(mode: ChatMode, modelName: String = "", refreshIfNeeded: Bool = false, submitted: ModelParameterService.Snapshot? = nil) async throws -> ResolvedModelParameters {
         var target = providerConfiguration
         if !modelName.isEmpty { target.model = modelName }
         if let parameterService {
-            var resolved = try await parameterService.resolve(provider: target, mode: mode, refreshIfNeeded: refreshIfNeeded && dataPolicy == .configuredServices)
+            var resolved = try await parameterService.resolve(provider: target, mode: mode, refreshIfNeeded: refreshIfNeeded && dataPolicy == .configuredServices, submitted: submitted)
             resolved.config.modelName = target.model
             return resolved
         }

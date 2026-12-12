@@ -5,7 +5,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@MainActor @Suite("Advanced native DSL", .serialized)
+@MainActor @Suite("Advanced native DSL", .serialized, .appKitHost)
 struct NativeAppAdvancedTests {
     private func changed(_ app: NativeAppDefinition, node id: String, _ update: (inout NativeAppDefinition.Node) -> Void) -> NativeAppDefinition {
         var app = app

@@ -312,7 +312,7 @@ struct MailFolderManagerView: View {
                 }
             }
             if let error = model.error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
-        }.padding(20).frame(width: 740, height: 650).background(Color(nsColor: .windowBackgroundColor))
+        }.padding(20).resizableSheet(minWidth: 600, idealWidth: 740, minHeight: 460, idealHeight: 620).background(Color(nsColor: .windowBackgroundColor))
             .task { await model.load() }.onDisappear { model.cancelPendingWork() }
     }
 

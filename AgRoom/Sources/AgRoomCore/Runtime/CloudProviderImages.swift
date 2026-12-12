@@ -88,7 +88,7 @@ extension CloudProvider {
         let ticket = try await ProviderConcurrencyGate.shared.acquire(endpoint)
         defer { Task { await ProviderConcurrencyGate.shared.release(ticket) } }
         let progress = ProviderUsageProgress()
-        return try await withUsage(model: requestModel(config), progress: progress) {
+        return try await withUsage(request: request, model: requestModel(config), progress: progress) {
             let (data, response) = try await boundedData(for: request)
             guard let http = response as? HTTPURLResponse else {
                 throw LLMError.networkError(statusCode: -1, message: "Invalid image response")

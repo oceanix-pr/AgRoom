@@ -8,7 +8,7 @@ import Vision
 @testable import AgRoomUI
 
 @MainActor
-@Suite("Mail contextual action groups")
+@Suite("Mail contextual action groups", .appKitHost)
 struct MailMessageMenuTests {
     private struct Fixture {
         let mail: MailService

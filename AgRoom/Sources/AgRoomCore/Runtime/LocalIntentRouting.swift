@@ -110,6 +110,10 @@ enum LocalIntentDomain: String, CaseIterable, Decodable, Hashable, Sendable {
 /// Advisory schema hints from the current request. These never register tools or grant execution.
 enum ToolRoutingHints {
     static let browserEntries: Set<String> = ["browser_list", "browser_open", "browser_read"]
+    static func desktopInteraction(_ request: String) -> Bool {
+        let text = String(routingDirective(request).prefix(4_000)).lowercased()
+        return text.range(of: #"(?:打开|打開|启动|啟動|操作|点击|點擊|连接|連接).{0,48}(?:应用|應用|软件|軟體|客户端|客戶端|桌面|windows app)|\b(?:open|launch|start|operate|click|connect)\b.{0,48}\b(?:app|application|client|desktop)\b|(?:桌面|desktop|computer use|computeruse).{0,24}(?:操控|控制|操作|点击|點擊|control|click)"#, options: .regularExpression) != nil
+    }
     static let executionTools: Set<String> = ["shell_run", "python_execute", "skill_run_script"]
 
     enum AttachmentReference { case image, file, previousResult }
@@ -229,6 +233,16 @@ enum ToolRoutingHints {
         return context && action
     }
 
+    /// Only a disclosure hint for the current directive, not a parser or an execution grant.
+    /// Ambiguous phrasing (including a mere mention of a command) falls back to discovery.
+    static func requestsShellExecution(_ query: String) -> Bool {
+        let text = String(query.prefix(4_000)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let english = #"^(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:run|execute|invoke)\s+(?:(?:the following|this|that|the)\s+)?"#
+        let chinese = #"^(?:请|請|麻烦|麻煩)?(?:帮我|幫我)?\s*(?:运行|運行|执行|執行|调用|調用)\s*(?:一下\s*)?(?:这条|這條|这个|這個|这段|這段|以下|下面的?)?\s*"#
+        let target = #"(?:`|[^\s`]+\.(?:sh|bash|zsh)\b|(?:shell_run|(?:shell\s*)?(?:command|script|命令|指令|脚本|腳本))(?=\s*(?:$|[:：.!！。`]|\n)))"#
+        return [english, chinese].contains { text.range(of: $0 + target, options: .regularExpression) != nil }
+    }
+
     static func explicitExecution(_ query: String) -> Bool {
         let text = String(query.prefix(4_000)).lowercased()
         return ["脚本", "腳本", "命令行", "执行代码", "執行程式"].contains { text.contains($0) }
@@ -274,7 +288,7 @@ struct LocalIntentRoute: Sendable, Equatable {
         guard !ToolRoutingHints.dependsOnHistory(text), !ToolRoutingHints.currentDateQuestion(text),
               ToolRoutingHints.readSource(text) == nil,
               !ToolRoutingHints.relativeDate(text) || translation,
-              !ToolRoutingHints.browserInteraction(text), !ToolCatalog.hasAction(in: text),
+              !ToolRoutingHints.browserInteraction(text), !ToolRoutingHints.desktopInteraction(text), !ToolCatalog.hasAction(in: text),
               !matches(#"https?://|搜索|搜尋|查找|查一下|读取|讀取|打开|打開|保存|写入|寫入|运行|運行|执行|執行|发送|發送|\b(?:search|look up|read from|open|save|send|execute|run)\b"#) else { return nil }
         // An unqualified "translate"/"翻译一下" can be a continuation. Quoted source
         // material, stripped by TaskInstructions, is still present in the actual request.
@@ -290,7 +304,7 @@ struct LocalIntentRoute: Sendable, Equatable {
 
     static func fallback(query: String, hasAudio: Bool = false) -> Self? {
         if !hasAudio, let question = textQuestion(query) { return question }
-        return ToolCatalog.hasAction(in: query) || hasAudio || ToolRoutingHints.browserInteraction(query) || ToolRoutingHints.vagueReference(query)
+        return ToolCatalog.hasAction(in: query) || ToolRoutingHints.desktopInteraction(query) || hasAudio || ToolRoutingHints.browserInteraction(query) || ToolRoutingHints.vagueReference(query)
             ? Self(domains: [.unknown]) : nil
     }
 
@@ -304,21 +318,29 @@ struct LocalIntentRoute: Sendable, Equatable {
 
     /// Caps direct schema cost while keeping every other registered tool discoverable.
     func directToolNames(definitions: [ToolDefinition], query: String, companions: Set<String> = [],
-                         schemaBudget: Int = 4_096) -> Set<String> {
-        if companions.isEmpty, ToolRoutingHints.vagueReference(query) {
+                         recommendedAgentToolNames: [String] = [], schemaBudget: Int = 4_096) -> Set<String> {
+        // Recommendations cannot add capabilities: resolve only registered agent definitions.
+        let registeredNames = Set(definitions.map(\.name))
+        let recommended = ToolCatalog.orderedNames([], recommendedAgentToolNames.filter {
+            $0.hasPrefix("agent_") && registeredNames.contains($0)
+        }).prefix(2)
+        if companions.isEmpty, recommended.isEmpty, ToolRoutingHints.vagueReference(query) {
             guard let ask = definitions.first(where: { $0.name == "ask_user" }),
                   TokenEstimator.estimate(messages: [], tools: [ask, ToolSearchTool.schema, ToolInvokeTool().definition]) <= schemaBudget else { return [] }
             return ["ask_user"]
         }
         let browser = ToolRoutingHints.browserInteraction(query)
         let recommendsExecution = !browser || ToolRoutingHints.explicitExecution(query)
+        let requestsShell = ToolRoutingHints.requestsShellExecution(query)
         let dateQuestion = ToolRoutingHints.currentDateQuestion(query)
         let request = String(query.prefix(4_000)).lowercased()
         let words = KnowledgeRanker.tokenize(request)
         let matching = definitions.compactMap { tool -> (String, Int)? in
+            // General Shell is selected below from the directive, never from a domain score.
+            guard tool.name != "shell_run" else { return nil }
             guard recommendsExecution || !ToolRoutingHints.executionTools.contains(tool.name) else { return nil }
             let alias = ToolCatalog.aliasScore(name: tool.name, query: request)
-            guard alias > 0 || domains.contains(where: { $0.matches(tool: tool.name) }) else { return nil }
+            guard alias > 0 || recommended.contains(tool.name) || domains.contains(where: { $0.matches(tool: tool.name) }) else { return nil }
             let text = (tool.name + " " + tool.description).lowercased()
             let score = words.reduce(Self.starters.contains(tool.name) ? 20 : 0) {
                 $0 + (text.contains($1) ? min(12, $1.count) : 0)
@@ -330,6 +352,12 @@ struct LocalIntentRoute: Sendable, Equatable {
             || (!chatOnly && ToolRoutingHints.relativeDate(query)) || dateQuestion
         var priority = (chatOnly ? [] : Self.coreTools).union(browser ? ToolRoutingHints.browserEntries : [])
             .union(time ? ["get_current_time"] : []).union(companions)
+        if ToolRoutingHints.desktopInteraction(query) || ToolCatalog.aliasScore(name: "computer_launch", query: request) > 0 ||
+            ToolCatalog.aliasScore(name: "computer_observe", query: request) > 0 ||
+            ToolCatalog.aliasScore(name: "computer_settings", query: request) > 0 {
+            priority.formUnion(EngineHostCapabilities.computerToolNames)
+        }
+        if requestsShell { priority.insert("shell_run") } else { priority.remove("shell_run") }
         if domains.contains(.files), ToolRoutingHints.attachmentReference(query) == .image {
             priority.insert("ocr_recognize")
         }
@@ -337,7 +365,7 @@ struct LocalIntentRoute: Sendable, Equatable {
         var names = Set<String>()
         var remaining = schemaBudget - TokenEstimator.estimate(messages: [], tools: [ToolSearchTool.schema, ToolInvokeTool().definition])
         var domainCount = 0
-        for name in priority.sorted() + matching.map(\.0) where !names.contains(name) {
+        for name in priority.sorted() + Array(recommended) + matching.map(\.0) where !names.contains(name) {
             guard let definition = byName[name], priority.contains(name) || domainCount < 12 else { continue }
             let cost = TokenEstimator.estimate(messages: [], tools: [definition])
             guard cost <= remaining else { continue }

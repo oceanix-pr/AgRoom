@@ -212,10 +212,13 @@ public final class ScheduledTaskStore: @unchecked Sendable {
             HubLogger.shared.warning("Scheduled task row skipped: invalid id or schedule JSON")
             return nil
         }
-        let policy = row.notificationJSON
+        guard let policy = row.notificationJSON
             .data(using: .utf8)
-            .flatMap { try? JSONDecoder().decode(ScheduledNotificationPolicy.self, from: $0) }
-            ?? .default
+            .flatMap({ try? JSONDecoder().decode(ScheduledNotificationPolicy.self, from: $0) }) else {
+            // A damaged conditional policy must never silently become an unconditional alert.
+            HubLogger.shared.warning("Scheduled task row skipped: invalid notification policy")
+            return nil
+        }
         let options: ScheduledTaskOptions?
         if let text = row.optionsJSON {
             guard let value = try? JSONDecoder().decode(ScheduledTaskOptions.self, from: Data(text.utf8)), value.isValid else {

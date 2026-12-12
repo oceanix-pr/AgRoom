@@ -27,8 +27,13 @@ struct GoalEditorPresentation: Identifiable {
 
 struct GoalComposerNotice: View {
     let hasAttachments: Bool
+    var hasReferences: Bool = false
+    var hasArrangement: Bool = false
     let objectiveIsTooLong: Bool
     let submitting: Bool
+    var taskBudgetEnabled = false
+    var onOpenAdvancedSettings: (() -> Void)? = nil
+    var onClearReferences: (() -> Void)? = nil
     let onCancel: () -> Void
 
     var body: some View {
@@ -37,13 +42,51 @@ struct GoalComposerNotice: View {
                 Label(L.string("goal.composer.mode"), systemImage: "target").font(.caption.bold())
                 Text(L.string("goal.composer.help")).font(.caption).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
+                if let onOpenAdvancedSettings {
+                    Button(L.string("goal.composer.settings"), action: onOpenAdvancedSettings)
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .disabled(submitting)
+                        .accessibilityIdentifier("chat.goal.setup")
+                }
                 if submitting { ProgressView().controlSize(.small) }
                 Button(action: onCancel) { Image(systemName: "xmark") }
                     .buttonStyle(.plain).disabled(submitting)
                     .accessibilityLabel(L.string("goal.composer.cancel"))
             }
+            if taskBudgetEnabled {
+                Label(L.string("goal.budget.uncapped_notice"), systemImage: "exclamationmark.circle")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+            if hasArrangement {
+                Label(L.string("goal.composer.arrangement_paused"), systemImage: "person.3")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
             if hasAttachments {
-                Text(L.string("goal.composer.attachments")).font(.caption).foregroundStyle(.orange)
+                HStack(spacing: 8) {
+                    Text(L.string("goal.composer.attachments")).font(.caption).foregroundStyle(.orange)
+                    Button(L.string("goal.composer.switch_to_chat"), action: onCancel)
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .disabled(submitting)
+                }
+            }
+            if hasReferences {
+                HStack(spacing: 8) {
+                    Text(L.string("goal.composer.references")).font(.caption).foregroundStyle(.orange)
+                    if let onClearReferences {
+                        Button(L.string("goal.composer.clear_references"), action: onClearReferences)
+                            .buttonStyle(.link)
+                            .font(.caption)
+                            .disabled(submitting)
+                    }
+                    Button(L.string("goal.composer.switch_to_chat"), action: onCancel)
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .disabled(submitting)
+                }
             }
             if objectiveIsTooLong {
                 Text(L.string("goal.composer.tooLong")).font(.caption).foregroundStyle(.orange)
@@ -59,6 +102,7 @@ struct GoalSetupSheet: View {
     let space: AppSpace
     let workspaceName: String
     let permissionMode: PermissionMode
+    var taskBudgetEnabled = false
     let onCommit: @MainActor (GoalDefinition) async -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var title: String
@@ -71,9 +115,10 @@ struct GoalSetupSheet: View {
     @FocusState private var objectiveFocused: Bool
 
     init(context: GoalEditorPresentation, space: AppSpace, workspaceName: String, permissionMode: PermissionMode,
+         taskBudgetEnabled: Bool = false,
          onCommit: @escaping @MainActor (GoalDefinition) async -> Bool) {
         self.context = context; self.space = space; self.workspaceName = workspaceName
-        self.permissionMode = permissionMode; self.onCommit = onCommit
+        self.permissionMode = permissionMode; self.taskBudgetEnabled = taskBudgetEnabled; self.onCommit = onCommit
         let value = context.definition
         _title = State(initialValue: value.title); _objective = State(initialValue: value.objective)
         _criteria = State(initialValue: value.criteria.filter { $0.kind == .manual }.map(\.text).joined(separator: "\n"))
@@ -128,6 +173,11 @@ struct GoalSetupSheet: View {
                 }
             }.disabled(saving)
             Text(L.string("goal.start.help")).font(.caption).foregroundStyle(.secondary)
+            if taskBudgetEnabled {
+                Label(L.string("goal.budget.uncapped_notice"), systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             if !definition.isValid && !objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Text(L.string("goal.error.invalid")).font(.caption).foregroundStyle(.secondary)
             }
@@ -143,8 +193,18 @@ struct GoalSetupSheet: View {
                     .disabled(saving || !definition.isValid)
                     .accessibilityIdentifier("goal.setup.commit")
             }
-        }.padding(20).frame(width: 620, height: 560).interactiveDismissDisabled(saving)
+        }.padding(20).resizableSheet(minWidth: 540, idealWidth: 660, minHeight: 460, idealHeight: 580).interactiveDismissDisabled(saving)
             .task { objectiveFocused = context.existing == nil }
+    }
+}
+
+private func goalStatusColor(_ status: GoalStatus) -> Color {
+    switch status {
+    case .running: return Color.accentColor
+    case .awaitingReview, .waitingForConfirmation, .waitingForInput: return .orange
+    case .succeeded: return MeetStatusColor.positive
+    case .blocked, .recoveryRequired: return MeetStatusColor.negative
+    case .ready, .paused, .cancelled: return .secondary
     }
 }
 
@@ -152,6 +212,7 @@ struct GoalProgressCard: View {
     let goal: ExecutionGoal
     let busy: Bool
     let savePending: Bool
+    var estimatedCostText: String? = nil
     let onPause: () -> Void
     let onCancel: () -> Void
     let onResume: () -> Void
@@ -160,19 +221,42 @@ struct GoalProgressCard: View {
     var onOpenResult: () -> Void = {}
     @State private var expanded = false
     @State private var passed: Set<UUID> = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
+        let tint = goalStatusColor(goal.status)
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: 8) {
                 Label(goal.definition.title, systemImage: "target").font(.headline).lineLimit(1)
-                Text(L.string("goal.status." + goal.status.rawValue)).font(.caption).foregroundStyle(.secondary)
+                StatusBadge(text: L.string("goal.status." + goal.status.rawValue), color: tint)
                 Spacer()
-                Text(L.format("goal.progress", goal.passedCount, goal.definition.criteria.count)).font(.caption)
+                Text(L.format("goal.progress", goal.passedCount, goal.definition.criteria.count))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
                 Button { expanded.toggle() } label: { Image(systemName: expanded ? "chevron.up" : "chevron.down") }
                     .buttonStyle(.plain).accessibilityLabel(L.string("goal.details"))
             }
-            Text(L.format("goal.usage", goal.spentTokens, goal.toolCalls, goal.attemptCount))
-                .font(.caption).foregroundStyle(.secondary)
+            if !goal.definition.criteria.isEmpty {
+                ProgressView(
+                    value: Double(min(goal.passedCount, goal.definition.criteria.count)),
+                    total: Double(max(1, goal.definition.criteria.count))
+                )
+                .progressViewStyle(.linear)
+                .tint(tint)
+            }
+            HStack(spacing: 8) {
+                Text(L.format("goal.usage", goal.spentTokens, goal.toolCalls, goal.attemptCount))
+                if let estimatedCostText {
+                    Text("· \(estimatedCostText)")
+                        .monospacedDigit()
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
             if goal.usageIsIncomplete == true { Text(L.string("goal.usage.incomplete")).font(.caption).foregroundStyle(.secondary) }
+            if goal.status == .running {
+                Label(L.string("goal.foreground_only_notice"), systemImage: "macwindow")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
             if savePending { Text(L.string("goal.save_pending")).font(.caption).foregroundStyle(.orange) }
             else if let reason = goal.stopReason, reason != .modelFinished {
                 Text(L.string("goal.reason." + reason.rawValue)).font(.caption).foregroundStyle(.secondary)
@@ -215,6 +299,18 @@ struct GoalProgressCard: View {
             else {
                 if expanded && goal.latestRunID != nil {
                     Button(L.string("goal.review")) { onReview(passed) }.buttonStyle(.borderedProminent)
+                } else if !expanded && goal.latestRunID != nil {
+                    if goal.status == .awaitingReview {
+                        Button(L.string("goal.review.expand")) {
+                            withAccessibleAnimation(.easeOut(duration: 0.16), reduceMotion: reduceMotion) { expanded = true }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button(L.string("goal.review.expand")) {
+                            withAccessibleAnimation(.easeOut(duration: 0.16), reduceMotion: reduceMotion) { expanded = true }
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
                 Button(L.string("goal.resume"), action: onResume)
             }
@@ -225,45 +321,115 @@ struct GoalProgressCard: View {
 }
 
 struct GoalsPanel: View {
+    enum StatusFilter: String, CaseIterable, Identifiable {
+        case all, active, awaitingReview, finished
+        var id: String { rawValue }
+        var titleKey: String { "goal.filter." + rawValue }
+
+        func matches(_ status: GoalStatus) -> Bool {
+            switch self {
+            case .all: return true
+            case .active:
+                return status == .ready || status == .running || status == .paused
+                    || status == .waitingForConfirmation || status == .waitingForInput
+                    || status == .blocked || status == .recoveryRequired
+            case .awaitingReview: return status == .awaitingReview
+            case .finished: return status.isTerminal
+            }
+        }
+    }
+
     let store: GoalStore
     var includeHidden = false
+    var embedded = false
     let onOpen: (ExecutionGoal) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var goals: [ExecutionGoal] = []
+    @State private var statusFilter: StatusFilter = .all
     @State private var loading = false
     @State private var more = false
     @State private var error: String?
+
+    private var visibleGoals: [ExecutionGoal] {
+        let filtered = goals.filter { statusFilter.matches($0.status) }
+        guard statusFilter == .all else { return filtered }
+        return filtered.sorted { lhs, rhs in
+            let lReview = lhs.status == .awaitingReview
+            let rReview = rhs.status == .awaitingReview
+            if lReview != rReview { return lReview }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(L.string("goal.library")).font(.title2.bold())
-                Text(L.string(store.space.nameKey)).foregroundStyle(store.space.tint)
-                Spacer()
-                Button(L.string("common.refresh")) { Task { await load(reset: true) } }.disabled(loading)
-                Button(L.string("common.close")) { dismiss() }.keyboardShortcut(.cancelAction)
+            if !embedded {
+                HStack {
+                    Text(L.string("goal.library")).font(.title2.bold())
+                    Text(L.string(store.space.nameKey)).foregroundStyle(store.space.tint)
+                    Spacer()
+                    Button(L.string("common.refresh")) { Task { await load(reset: true) } }.disabled(loading)
+                    Button(L.string("common.close")) { dismiss() }.keyboardShortcut(.cancelAction)
+                }
             }
             Text(L.string("goal.library.help")).font(.caption).foregroundStyle(.secondary)
+            if !goals.isEmpty {
+                Picker(L.string("goal.filter.label"), selection: $statusFilter) {
+                    ForEach(StatusFilter.allCases) { filter in
+                        Text(L.string(filter.titleKey)).tag(filter)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+            }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(goals) { goal in
+                    ForEach(visibleGoals) { goal in
+                        let tint = goalStatusColor(goal.status)
                         VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Label(goal.definition.title, systemImage: "target").font(.headline)
+                            HStack(spacing: 8) {
+                                Label(goal.definition.title, systemImage: "target").font(.headline).lineLimit(1)
                                 Spacer()
-                                Text(L.string("goal.status." + goal.status.rawValue)).font(.caption)
+                                StatusBadge(text: L.string("goal.status." + goal.status.rawValue), color: tint)
                             }
-                            Text(L.format("goal.progress", goal.passedCount, goal.definition.criteria.count)).font(.caption)
-                            Button(L.string("goal.open")) { onOpen(goal) }
+                            if !goal.definition.criteria.isEmpty {
+                                ProgressView(
+                                    value: Double(min(goal.passedCount, goal.definition.criteria.count)),
+                                    total: Double(max(1, goal.definition.criteria.count))
+                                )
+                                .progressViewStyle(.linear)
+                                .tint(tint)
+                            }
+                            HStack(spacing: 8) {
+                                Text(L.format("goal.progress", goal.passedCount, goal.definition.criteria.count))
+                                Text("·")
+                                Text(L.format("goal.usage", goal.spentTokens, goal.toolCalls, goal.attemptCount))
+                                Spacer()
+                                Text(AppDate.string(from: goal.updatedAt))
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            HStack {
+                                Button(L.string(goal.status == .awaitingReview ? "goal.review" : "goal.open")) { onOpen(goal) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                Spacer()
+                            }
                         }
                         Divider()
                     }
-                    if goals.isEmpty && !loading { Text(L.string("goal.empty")).foregroundStyle(.secondary).padding() }
+                    if visibleGoals.isEmpty && !loading {
+                        Text(L.string(goals.isEmpty ? "goal.empty" : "goal.filter.empty"))
+                            .foregroundStyle(.secondary)
+                            .padding()
+                    }
                     if more { Button(L.string("product.tasks.more")) { Task { await load(reset: false) } }.disabled(loading) }
                 }
             }
             if loading { ProgressView().controlSize(.small) }
             if let error { Text(error).foregroundStyle(.red).font(.caption) }
-        }.padding(20).frame(width: 640, height: 520).task { await load(reset: true) }
+        }.padding(embedded ? 0 : 20).resizableSheet(enabled: !embedded, minWidth: 540, idealWidth: 660, minHeight: 420, idealHeight: 540).task { await load(reset: true) }
     }
     private func load(reset: Bool) async {
         guard !loading else { return }; loading = true

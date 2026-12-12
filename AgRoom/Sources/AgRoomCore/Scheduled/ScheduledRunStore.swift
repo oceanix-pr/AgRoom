@@ -106,6 +106,23 @@ public final class ScheduledRunStore: @unchecked Sendable {
                 } else { details.comparisonState = .baseline; details.baselineRunID = nil }
                 finished.experience = details
             }
+            var details = finished.experience ?? ScheduledRunExperience(budget: task.effectiveOptions.budget)
+            // The notification intent is committed with the exact result. Later task edits
+            // cannot authorize a notification that this run did not request.
+            if finished.status == .succeeded {
+                if task.usesAttentionNotifications, details.attentionAssessment == nil {
+                    throw ScheduledExperienceError.invalidAttention
+                }
+                details.notificationState = !task.notificationPolicy.notifyOnSuccess ? .policyDisabled :
+                    (task.usesAttentionNotifications
+                        ? (details.attentionAssessment?.needsAttention == true ? .pending : .notNeeded)
+                        : (ScheduledComparison.shouldNotify(finished) ? .pending : .notNeeded))
+            } else if finished.status == .failed {
+                details.notificationState = task.notificationPolicy.notifyOnFailure ? .pending : .policyDisabled
+            } else {
+                details.notificationState = .notNeeded
+            }
+            finished.experience = details
             try ScheduledRunRow(run: finished).update(db)
             try db.execute(sql: "UPDATE scheduled_tasks SET lastRunAt=?,lastRunStatus=? WHERE id=?",
                 arguments: [finished.finishedAt ?? Date(), finished.status.rawValue, task.id.uuidString])
@@ -113,6 +130,26 @@ public final class ScheduledRunStore: @unchecked Sendable {
                 throw ScheduledExperienceError.missing
             }
             return stored
+        }
+    }
+
+    /// Compare-and-set only the delivery receipt, preserving the immutable analysis.
+    /// Claiming before submission prevents overlapping retry buttons or hosts from sending twice.
+    @discardableResult
+    public func transitionNotification(id: UUID, from expected: ScheduledNotificationState,
+                                       to state: ScheduledNotificationState) async throws -> Bool {
+        let valid = (expected.canRetry && state == .submitting) ||
+            (expected == .pending && state == .foregroundSuppressed) ||
+            (expected == .submitting && [.submitted, .categoryDisabled, .permissionDenied, .failed].contains(state))
+        guard valid else { return false }
+        return try await databaseQueue.maintenanceWrite { db in
+            guard var run = try ScheduledRunRow.fetchOne(db, key: id.uuidString).flatMap(Self.run(from:)),
+                  run.isTerminal, var details = run.experience,
+                  details.notificationState == expected else { return false }
+            details.notificationState = state
+            run.experience = details
+            try ScheduledRunRow(run: run).update(db)
+            return true
         }
     }
 

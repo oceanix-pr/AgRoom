@@ -102,7 +102,7 @@ public struct OCRTool: DispatcherTool {
             let text = try await OCRService.recognizeCancellable(imageURL: url)
             ToolArtifactCapture.recordSource(.init(.image, text.isEmpty ? .noMatches : .found,
                 inputDigest: ResponsesContextWindow.digest(url.standardizedFileURL.path)))
-            return "OCR result:\n\(text)"
+            return InteractionEvidence.boundary + "OCR result:\n\(text)"
         } catch let error as OCRService.OCRError {
             throw ToolExecutionFailure(message: "OCR failed: \(error.localizedDescription)")
         }

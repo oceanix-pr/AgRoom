@@ -35,8 +35,8 @@ struct TraceDetailSheet: View {
                     )
                     section(
                         title: L.string("chat.trace.detail.result"),
-                        text: entry.resultDisplay,
-                        copyText: entry.resultDisplay
+                        text: entry.localizedResultDisplay,
+                        copyText: entry.localizedResultDisplay
                     )
                 }
                 .padding(16)
@@ -44,7 +44,7 @@ struct TraceDetailSheet: View {
             Divider()
             footer
         }
-        .frame(minWidth: 560, idealWidth: 640, minHeight: 420, idealHeight: 520)
+        .resizableSheet(minWidth: 520, idealWidth: 680, minHeight: 380, idealHeight: 540)
     }
 
     // MARK: - Sections
@@ -61,7 +61,7 @@ struct TraceDetailSheet: View {
             Spacer()
             Button(action: { dismiss() }) {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 16))
+                    .meetIcon(.navigation)
                     .foregroundColor(.secondary)
             }
             .buttonStyle(.plain)
@@ -128,7 +128,7 @@ struct TraceDetailSheet: View {
         if !entry.resultDisplay.isEmpty {
             lines.append("")
             lines.append(L.string("chat.trace.detail.result") + ":")
-            lines.append(entry.resultDisplay)
+            lines.append(entry.localizedResultDisplay)
         }
         Self.copy(lines.joined(separator: "\n"))
     }

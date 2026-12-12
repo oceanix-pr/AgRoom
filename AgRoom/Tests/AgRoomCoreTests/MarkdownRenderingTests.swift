@@ -193,7 +193,7 @@ struct MarkdownGrammarTests {
     }
 }
 
-@Suite("Markdown native rendering regressions")
+@Suite("Markdown native rendering regressions", .appKitHost)
 @MainActor
 struct MarkdownNativeRenderingTests {
     private func prose(_ source: String) -> NSAttributedString {
@@ -475,7 +475,7 @@ struct MarkdownNativeRenderingTests {
     }
 }
 
-@Suite("Markdown performance regressions", .serialized)
+@Suite("Markdown performance regressions", .serialized, .appKitHost)
 @MainActor
 struct MarkdownPerformanceRegressionTests {
     @Test func attachmentThumbnailsShareDecodesAndRespectFileReplacementSpaceAndScale() async throws {

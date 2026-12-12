@@ -106,7 +106,7 @@ struct PermissionPresetTests {
     }
 }
 
-@Suite("Permission preset host", .serialized)
+@Suite("Permission preset host", .serialized, .appKitHost)
 @MainActor
 struct PermissionPresetHostTests {
     private func fixture(_ root: URL, queue: DatabaseQueue) -> ChatViewModel {

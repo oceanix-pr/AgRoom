@@ -1,0 +1,5 @@
+phase,duration_s,active_intervals,active_union_ms,active_pct,metal_allocation_min_MiB,metal_allocation_max_MiB,footprint_at_end_MiB
+idle_and_setup,3.0852,6,0.194,0.0063,4.83,9.86,127.5
+drawing,8.0321,468,86.726,1.0797,7.77,13.83,121.61
+sleep_transition,5.1916,4,0.044,0.0008,10.0,14.08,13.16
+wake_static,2.1073,2,0.036,0.0017,13.17,14.08,13.16

@@ -802,6 +802,67 @@ struct ResourceBoundTests {
         #expect(PythonRuntimeManager.parseExpectedSHA256("") == nil)
     }
 
+    @Test("安装激活各阶段故障后，只恢复或清理同一份备份", arguments: [1, 2, 3, 4])
+    func activationRecovery(failure: Int) throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let target = root.appendingPathComponent("python-runtime")
+        let staging = root.appendingPathComponent("staging")
+        for dir in [target, staging] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data(dir.lastPathComponent.utf8).write(to: dir.appendingPathComponent("marker"))
+        }
+        var step = 0
+        do {
+            try PythonRuntimeManager.activate(staging: staging, target: target) { from, to in
+                step += 1
+                if step == failure || (step == 2 && failure == 3) { throw CocoaError(.fileWriteNoPermission) }
+                try fm.moveItem(at: from, to: to)
+            } remove: { url in
+                if failure == 4 { throw CocoaError(.fileWriteNoPermission) }
+                try fm.removeItem(at: url)
+            }
+            #expect(failure == 4)
+        } catch PythonRuntimeManager.RuntimeError.recoveryRequired(let name, _, _) {
+            #expect(failure == 3)
+            #expect(!fm.fileExists(atPath: target.path))
+            #expect(try String(contentsOf: root.appendingPathComponent(name + "/marker"), encoding: .utf8) == "python-runtime")
+        } catch { #expect(failure <= 2) }
+        try PythonRuntimeManager.recoverActivation(target: target)
+        try PythonRuntimeManager.recoverActivation(target: target)
+        #expect(try String(contentsOf: target.appendingPathComponent("marker"), encoding: .utf8) == (failure == 4 ? "staging" : "python-runtime"))
+        #expect(try !fm.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix("python-runtime-previous-") })
+    }
+
+    @Test("探针超时和取消后可以继续运行，诊断输出保留有界尾部")
+    func runtimeProbeAndTail() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let bin = root.appendingPathComponent("bin")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        let exe = bin.appendingPathComponent("python3")
+        func script(_ command: String) throws {
+            try Data(("#!/bin/sh\n" + command + "\n").utf8).write(to: exe)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: exe.path)
+        }
+        try script("exec /bin/sleep 60")
+        #expect(try await !PythonRuntimeManager.probeRuntime(in: root, timeout: 0.15))
+        let task = Task { try await PythonRuntimeManager.probeRuntime(in: root) }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await task.value }
+        try script("exit 0")
+        #expect(try await PythonRuntimeManager.probeRuntime(in: root))
+        let result = await ChildProcessRunner.run(.init(executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "i=0; while [ $i -lt 20000 ]; do echo 'long diagnostic 行' >&2; i=$((i+1)); done; echo DONE >&2"],
+            timeout: 10, outputLimit: 8192, label: "test-install-tail"))
+        #expect(result.succeeded)
+        #expect(result.stderr.utf8.count < 8300)
+        #expect(result.stderr.hasSuffix("DONE\n"))
+    }
+
     @Test("运行时切换：新目录就位后旧目录被清理；目标不存在时直接就位")
     func activateSwapsRuntime() throws {
         let fileManager = FileManager.default
@@ -873,21 +934,6 @@ struct OCRCropTests {
         guard let image = makeImage(width: 50, height: 50) else { return }
         let frame = CGRect(x: 0, y: 0, width: 50, height: 50)
         #expect(OCRService.crop(image, regionInPoints: .zero, screenFrameInPoints: frame) == nil)
-    }
-}
-
-// MARK: - Markdown Snippets Tests
-
-@Suite("MarkdownSnippets")
-struct MarkdownSnippetsTests {
-
-    @Test("Snippets contain expected markers")
-    func markers() {
-        #expect(MarkdownSnippets.bold == "****")
-        #expect(MarkdownSnippets.heading.hasPrefix("\n## "))
-        #expect(MarkdownSnippets.list.contains("- "))
-        #expect(MarkdownSnippets.codeBlock.contains("```"))
-        #expect(MarkdownSnippets.link.contains("]("))
     }
 }
 
@@ -1610,7 +1656,7 @@ struct AgentProgressRelayTests {
 
 // MARK: - Selectable Markdown Tests
 
-@Suite("SelectableMarkdown")
+@Suite("SelectableMarkdown", .appKitHost)
 @MainActor
 struct SelectableMarkdownTests {
 
@@ -2339,6 +2385,33 @@ struct SystemBridgeTests {
 
 @Suite("SessionService")
 struct SessionServiceTests {
+    @Test func providerBindingMigratesWithoutGuessingAndSurvivesStaleMessageSaves() async throws {
+        let db = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(db)
+        let service = SessionService(databaseQueue: db)
+        var legacy = ChatSession()
+        legacy.messages = [ChatMessage(role: .user, content: "history")]
+        try await service.save(legacy)
+        try await db.write { db in
+            try db.execute(sql: "ALTER TABLE chat_sessions DROP COLUMN providerID")
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier='v8_chat_session_provider'")
+        }
+        try DatabaseBootstrap.prepareSpace(db)
+        let summary = try #require(try await service.getSummaries().first)
+        #expect(summary.id == legacy.id && !summary.isMessagesLoaded && summary.providerID == nil)
+        #expect(try JSONDecoder().decode(ChatSession.self, from: JSONEncoder().encode(legacy)).providerID == nil)
+        let a = UUID(), b = UUID()
+        try await service.setProviderID(a, for: summary) // Must not overwrite unloaded history.
+        let old = try #require(try await service.fetch(id: legacy.id))
+        #expect(old.providerID == a && old.messages.map(\.content) == ["history"])
+        try await service.setProviderID(b, for: old)
+        try await service.save(old) // A late whole-session save from a running turn.
+        let reloaded = try #require(try await SessionService(databaseQueue: db).fetch(id: legacy.id))
+        #expect(reloaded.providerID == b && reloaded.messages.map(\.content) == ["history"])
+        #expect(reloaded.branch(titleSuffix: " copy")?.providerID == b)
+        #expect(try JSONDecoder().decode(ChatSession.self, from: JSONEncoder().encode(reloaded)).providerID == b)
+    }
+
 
     /// 每个测试独立的临时数据库
     private func makeService() throws -> SessionService {
@@ -5937,6 +6010,145 @@ struct DaemonRunStateTests {
         )
     }
 
+    @Test("任务中心按具体冲突给出恢复原因，未知原因不直接展示原文")
+    @MainActor
+    func recoveryHelp() throws {
+        let cases: [(Error, String)] = [
+            (SessionServiceError.staleAfterRestore, "restored"),
+            (DaemonCommitError.missingTarget, "missing"),
+            (ProductTaskHistoryError.identityConflict, "identity"),
+            (DaemonCommitError.incompleteCheckpoint, "incomplete")
+        ]
+        for (error, suffix) in cases {
+            let reason = try #require(DaemonRunRecord.recoveryReason(for: error))
+            #expect(TaskCenterPanel.recoveryHelpKey(.recoveryRequired(reason: reason)) == "product.recovery." + suffix)
+        }
+        #expect(TaskCenterPanel.recoveryHelpKey(.recoveryRequired(reason: "private")) == "product.recovery.help")
+    }
+
+    @Test("首次与恢复提交都保留缺失、身份冲突和过期记录", arguments: [false, true])
+    func strictCommit(reload: Bool) async throws {
+        for scenario in ["success", "missing", "identity", "restored", "ignored"] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let store = DaemonHandoffStore(baseDirectory: root)
+            let db = try DatabaseQueue()
+            try DatabaseBootstrap.prepareSpace(db)
+            let service = SessionService(databaseQueue: db)
+            var record = makeRecord()
+            var session = ChatSession(id: record.sessionId)
+            if scenario != "missing" {
+                session.messages = [ChatMessage(id: record.assistantMessageId, role: .assistant, content: "partial")]
+            }
+            try await service.save(session)
+            if scenario == "identity" {
+                record.settings.taskAuthorization = TaskExecutionScope(space: .work, sessionID: session.id,
+                    runID: UUID(), parentRunID: nil, workspaceID: nil, workspacePath: "", workspaceIdentity: nil,
+                    writeRootIdentities: [:], permissionMode: .workspaceWrite, approvalPolicyVersion: "fixture",
+                    autoReviewEnabled: false, readRoots: [], writeRoots: [], artifactRoots: [], capabilities: [],
+                    constraints: [], userRequest: "fixture")
+            }
+            if scenario == "restored" { record.restorationToken = "stale" }
+            if scenario == "ignored" {
+                try await db.write { try $0.execute(sql: "CREATE TRIGGER skip BEFORE UPDATE ON chat_messages BEGIN SELECT RAISE(IGNORE); END") }
+            }
+            record.stageCommit(.finished(text: "answer", thoughts: [], trace: [], tokens: 0, inputTokens: 0,
+                                         outputTokens: 0, completion: .unassessed))
+            try #require(store.writeRecord(record))
+            if reload { record = try #require(store.records(in: .work).first?.record) }
+            do {
+                _ = try await record.commit(to: service, store: store, origin: .space(.work))
+                #expect(scenario == "success")
+            } catch {
+                #expect(scenario != "success")
+                #expect(DaemonRunRecord.recoveryReason(for: error) != nil)
+            }
+            #expect(store.records(in: .work).isEmpty == (scenario == "success"))
+            let loaded = try await service.getAll().first?.messages
+            #expect(loaded?.first?.content == (scenario == "success" ? "answer" : scenario == "missing" ? nil : "partial"))
+        }
+    }
+
+    @Test("写库失败不覆盖正文，终态落盘失败也能原位重试")
+    func retryCommit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DaemonHandoffStore(baseDirectory: root)
+        let db = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(db)
+        var record = makeRecord()
+        let service = SessionService(databaseQueue: db, expectedRestoreVersion: .init(id: record.sessionId, token: nil))
+        var session = ChatSession(id: record.sessionId)
+        session.messages = [.init(id: record.assistantMessageId, role: .assistant, content: "partial")]
+        try await service.save(session)
+        record.state = .committing
+        record.pendingFinalText = "final"
+        record.snapshot.thoughts = ["once"]
+        try #require(store.writeRecord(record))
+        try await db.write { try $0.execute(sql: "CREATE TRIGGER fail BEFORE UPDATE ON chat_messages BEGIN SELECT RAISE(ABORT, 'retry'); END") }
+        do {
+            _ = try await record.commit(to: service, store: store, origin: .space(.work))
+            Issue.record("write should fail")
+        } catch { #expect(DaemonRunRecord.recoveryReason(for: error) == nil) }
+        #expect(try await service.getAll().first?.messages.first?.content == "partial")
+        try await db.write { try $0.execute(sql: "DROP TRIGGER fail; ALTER TABLE chat_restore_tokens RENAME TO unavailable") }
+        do {
+            try await service.checkRestorationVersion()
+            Issue.record("read should fail")
+        } catch { #expect(DaemonRunRecord.recoveryReason(for: error) == nil) }
+        try await db.write { try $0.execute(sql: "ALTER TABLE unavailable RENAME TO chat_restore_tokens") }
+        try await service.checkRestorationVersion()
+        let retry = try #require(store.actionableLocatedRecords.first?.record)
+        #expect(retry.pendingFinalText == "final")
+        let unavailable = DaemonHandoffStore(baseDirectory: root.appendingPathComponent("unavailable"))
+        await #expect(throws: DaemonCommitError.self) {
+            _ = try await retry.commit(to: service, store: unavailable, origin: .space(.work))
+        }
+        _ = try await retry.commit(to: service, store: store, origin: .space(.work))
+        let loaded = try #require(try await service.getAll().first)
+        #expect(loaded.messages.count == 1)
+        #expect(loaded.messages.first?.content == "final")
+        #expect(loaded.messages.first?.thoughts == "once")
+        #expect(store.records(in: .work).isEmpty)
+    }
+
+    @Test("挂起卡和错误回执必须命中消息，写入卡片失败时消息随事务回滚")
+    func pendingCommitIsAtomic() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DaemonHandoffStore(baseDirectory: root)
+        let db = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(db)
+        let service = SessionService(databaseQueue: db)
+        var record = makeRecord()
+        record.state = .committing
+        let id = record.assistantMessageId
+        for action in [DaemonMessageCommit.failure("failed", .other),
+                       .confirmation(.init(messageId: id, toolName: "test", argumentsDisplay: "{}")),
+                       .question(.init(messageId: id, form: .init(title: "ask", prompt: "?", fields: [])))] {
+            record.pendingCommit = action
+            try #require(store.writeRecord(record))
+            let pending = record
+            await #expect(throws: DaemonCommitError.self) {
+                _ = try await pending.commit(to: service, store: store, origin: .space(.work))
+            }
+            #expect(store.records(in: .work).count == 1)
+        }
+        var session = ChatSession(id: record.sessionId)
+        session.messages = [.init(id: id, role: .assistant, content: "partial")]
+        try await service.save(session)
+        try await db.write { try $0.execute(sql: "CREATE TRIGGER fail BEFORE UPDATE ON chat_sessions BEGIN SELECT RAISE(ABORT, 'retry'); END") }
+        let pending = record
+        await #expect(throws: DatabaseError.self) {
+            _ = try await pending.commit(to: service, store: store, origin: .space(.work))
+        }
+        #expect(try await service.getAll().first?.messages.first?.runStatus == nil)
+        try await db.write { try $0.execute(sql: "DROP TRIGGER fail") }
+        _ = try await pending.commit(to: service, store: store, origin: .space(.work))
+        #expect(try await service.getPendingSnapshots(id: session.id).question?.messageId == id)
+        #expect(try await service.getAll().first?.messages.first?.runStatus == .waitingForInput)
+    }
+
     @Test("状态可往返编解码；终态不再参与自动处理")
     func codableAndActionable() throws {
         let states: [DaemonRunState] = [
@@ -6052,7 +6264,13 @@ struct EngineHostCapabilitiesTests {
     func appAndHeadlessToolSurfaces() throws {
         let queue = try DatabaseQueue()
         let hub = Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue))
-        let injected = AppHostToolFactory.make(spaceScope: hub.scope(for: .work), space: .work, sessionID: nil)
+        let unbound = AppHostToolFactory.make(spaceScope: hub.scope(for: .work), space: .work, sessionID: nil)
+        #expect(Set(unbound.map { $0.definition.name }) == EngineHostCapabilities.nativeAppToolNames)
+        let browserOwner = InteractionOwner(space: .work, sessionID: UUID(), runID: UUID())
+        let browserRun = ForegroundInteractions(owner: browserOwner, desktopEnabled: false)
+        defer { browserRun.revoke() }
+        let injected = AppHostToolFactory.make(spaceScope: hub.scope(for: .work), space: .work,
+                                               sessionID: browserOwner.sessionID, interactions: browserRun)
         let app = AppHostToolFactory.capabilities
         let injectedNames = Set(injected.map { $0.definition.name })
         #expect(injectedNames == EngineHostCapabilities.browserToolNames.union(EngineHostCapabilities.nativeAppToolNames))
@@ -6072,7 +6290,18 @@ struct EngineHostCapabilitiesTests {
         let appTools = EngineAssembly.filterTools(candidates, allowedToolNames: nil,
             excludedToolNames: [], hostCapabilities: app)
         let appNames = Set(appTools.map { $0.definition.name })
-        #expect(EngineHostCapabilities.platformToolNames.isSubset(of: appNames))
+        #expect(EngineHostCapabilities.platformToolNames.subtracting(EngineHostCapabilities.computerToolNames).isSubset(of: appNames))
+        #expect(appNames.isDisjoint(with: EngineHostCapabilities.computerToolNames))
+        let owner = InteractionOwner(space: .work, sessionID: UUID(), runID: UUID())
+        let lease = ForegroundInteractions(owner: owner, desktopEnabled: true)
+        defer { lease.revoke() }
+        let live = AppHostToolFactory.make(spaceScope: hub.scope(for: .work), space: .work,
+                                           sessionID: owner.sessionID, interactions: lease)
+        #expect(EngineHostCapabilities.computerToolNames.isSubset(of: Set(live.map { $0.definition.name })))
+        #expect(live.filter { $0.definition.name.hasPrefix("computer_") }.count == 8)
+        #expect(live.allSatisfy { app.supportsInjectedTool(named: $0.definition.name) })
+        #expect(!app.supportsTool(named: "computer_shell"))
+        #expect(EngineHostCapabilities.computerToolNames.allSatisfy { !EngineHostCapabilities.headless.supportsInjectedTool(named: $0) })
         #expect(EngineAssembly.browserPromptAvailable(toolNames: appNames))
         let headlessTools = EngineAssembly.filterTools(candidates, allowedToolNames: nil,
             excludedToolNames: [], hostCapabilities: .headless)
@@ -6088,7 +6317,7 @@ struct EngineHostCapabilitiesTests {
         let tools: [any DispatcherTool] = [BrowserListTool(space: .personal), BrowserOpenTool(space: .personal),
             BrowserReadTool(space: .personal), BrowserClickTool(space: .personal),
             BrowserFillTool(space: .personal), BrowserScreenshotTool(space: .personal),
-            BrowserScrollTool(space: .personal), BrowserEvaluateTool(space: .personal)]
+            BrowserScrollTool(space: .personal), BrowserEvaluateTool(space: .personal), BrowserClaimTool(space: .personal)]
         let app = EngineHostCapabilities.foregroundApp
         let available = EngineAssembly.filterTools(tools, allowedToolNames: nil,
             excludedToolNames: [], hostCapabilities: app)
@@ -8245,7 +8474,7 @@ struct BackupIntegrityTests {
 // MARK: - Browser Space Isolation Tests
 
 /// 浏览器按空间隔离：标签池、登录态（WKWebsiteDataStore）与兼容模式记忆都不跨空间
-@Suite("Browser space isolation")
+@Suite("Browser space isolation", .appKitHost)
 @MainActor
 struct BrowserSpaceIsolationTests {
 
@@ -8261,14 +8490,14 @@ struct BrowserSpaceIsolationTests {
 
     @Test("兼容模式域名记忆按空间隔离，互不可见")
     func legacyHostsArePerSpace() {
-        BrowserTabModel.setLegacyHosts(["work.example.com"], for: .work)
-        BrowserTabModel.setLegacyHosts(["personal.example.com"], for: .personal)
+        BrowserLegacyModeStore.setHosts(["work.example.com"], for: .work)
+        BrowserLegacyModeStore.setHosts(["personal.example.com"], for: .personal)
         defer {
-            BrowserTabModel.setLegacyHosts([], for: .work)
-            BrowserTabModel.setLegacyHosts([], for: .personal)
+            BrowserLegacyModeStore.setHosts([], for: .work)
+            BrowserLegacyModeStore.setHosts([], for: .personal)
         }
-        #expect(BrowserTabModel.legacyHosts(for: .work) == ["work.example.com"])
-        #expect(BrowserTabModel.legacyHosts(for: .personal) == ["personal.example.com"])
+        #expect(BrowserLegacyModeStore.hosts(for: .work) == ["work.example.com"])
+        #expect(BrowserLegacyModeStore.hosts(for: .personal) == ["personal.example.com"])
     }
 }
 

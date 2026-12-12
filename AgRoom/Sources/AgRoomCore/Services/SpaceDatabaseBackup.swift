@@ -130,6 +130,7 @@ struct SpaceDatabaseBackupStore: Sendable {
     ]
     // Local receipts and operational state participate in private rollback only.
     static let privateRecoveryTables: Set<String> = [
+        "provider_request_payloads", "provider_request_deleted_sessions",
         "team_writes", "team_approval_audit", "coding_tasks", "task_file_recoveries", "mcp_submissions",
         "artifact_edit_receipts", "note_cipher_cleanup", "note_import_staging", "note_import_origins",
         "mail_deleted_accounts", "note_transcription_checkpoints", "note_visual_checkpoints", "note_workflows"
@@ -953,6 +954,57 @@ struct SpaceDatabaseBackupStore: Sendable {
                             let settings = try JSONDecoder().decode(MailListPresentation.self, from: data)
                             try settings.validate()
                         }
+                    }
+                    if key == SkillCategoryTree.preferenceKey {
+                        guard let index = columns.firstIndex(of: "value"),
+                              let data = Data.fromDatabaseValue(try row[index].databaseValue(blobs: blobs)),
+                              data.count <= SkillCategoryTree.maxPayloadBytes else { throw SkillCategoryError.capacity }
+                        try JSONDecoder().decode(SkillCategoryTree.self, from: data).validate()
+                    }
+                    if key == SkillListPresentation.preferenceKey {
+                        guard let index = columns.firstIndex(of: "value"),
+                              let data = Data.fromDatabaseValue(try row[index].databaseValue(blobs: blobs)),
+                              data.count <= SkillListPresentation.maxPayloadBytes else { throw SkillCategoryError.capacity }
+                        try JSONDecoder().decode(SkillListPresentation.self, from: data).validate()
+                    }
+                    if let domain = LogicalCategoryDomain.allCases.first(where: { $0.categoriesPreferenceKey == key }) {
+                        guard let index = columns.firstIndex(of: "value"),
+                              let raw = Data.fromDatabaseValue(try row[index].databaseValue(blobs: blobs)) else {
+                            throw CategoryTreeError.capacity
+                        }
+                        if domain == .notes {
+                            let plain = try noteCipher.open(raw, table: domain.categoriesPreferenceKey)
+                            guard plain.count <= domain.maxPayloadBytes else { throw CategoryTreeError.capacity }
+                            try JSONDecoder().decode(LogicalCategoryTree.self, from: plain).validate(for: domain)
+                            if exporting {
+                                set("value", .blob(plain))
+                            } else if noteCipher.enabled {
+                                set("value", .blob(try noteCipher.seal(plain, table: domain.categoriesPreferenceKey)))
+                            } else {
+                                set("value", .blob(plain))
+                            }
+                        } else {
+                            guard raw.count <= domain.maxPayloadBytes else { throw CategoryTreeError.capacity }
+                            try JSONDecoder().decode(LogicalCategoryTree.self, from: raw).validate(for: domain)
+                        }
+                    }
+                    if key == NotesListPresentation.preferenceKey {
+                        guard let index = columns.firstIndex(of: "value"),
+                              let data = Data.fromDatabaseValue(try row[index].databaseValue(blobs: blobs)),
+                              data.count <= NotesListPresentation.maxPayloadBytes else { throw CategoryTreeError.capacity }
+                        try JSONDecoder().decode(NotesListPresentation.self, from: data).validate()
+                    } else if let domain = LogicalCategoryDomain.allCases.first(where: { $0.presentationPreferenceKey == key }) {
+                        _ = domain
+                        guard let index = columns.firstIndex(of: "value"),
+                              let data = Data.fromDatabaseValue(try row[index].databaseValue(blobs: blobs)),
+                              data.count <= CategoryListPresentation.maxPayloadBytes else { throw CategoryTreeError.capacity }
+                        try JSONDecoder().decode(CategoryListPresentation.self, from: data).validate()
+                    }
+                    if key == MemoryListPresentation.preferenceKey {
+                        guard let index = columns.firstIndex(of: "value"),
+                              let data = Data.fromDatabaseValue(try row[index].databaseValue(blobs: blobs)),
+                              data.count <= MemoryListPresentation.maxPayloadBytes else { throw CategoryTreeError.capacity }
+                        try JSONDecoder().decode(MemoryListPresentation.self, from: data).validate()
                     }
                 } else if name == "mail_accounts" {
                     guard let kind = MailAccountSource(rawValue: text("sourceKind") ?? MailAccountSource.imap.rawValue) else { throw MailImportError.invalidMessage }

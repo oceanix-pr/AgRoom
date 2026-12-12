@@ -34,8 +34,14 @@
 !/AgRoom/scripts/
 /AgRoom/Config/*
 !/AgRoom/Config/Signing.xcconfig
+!/AgRoom/Config/Version.xcconfig
+!/AgRoom/Config/Debug.xcconfig
+!/AgRoom/Config/Release.xcconfig
 /AgRoom/scripts/*
+!/AgRoom/scripts/auto-bump-build.sh
 !/AgRoom/scripts/package.sh
+!/AgRoom/scripts/package_update.py
+!/AgRoom/Config/UpdatePublicKey.txt
 !/AgRoom/scripts/version.py
 !/AgRoom/scripts/release_privacy.py
 !/AgRoom/scripts/test-release-tools.py

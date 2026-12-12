@@ -30,18 +30,21 @@ extension ChatView {
             .fixedSize()
     }
 
-    /// 问句气泡显示文本覆盖：若紧随其后的回答带版本记录且当前激活版本的问句
-    /// 与最新问句不同（编辑重发场景），返回该版本问句原文
-    private func displayedQuestionOverride(for message: ChatMessage, in session: ChatSession) -> String? {
-        guard message.role == .user,
-              let idx = session.messages.firstIndex(where: { $0.id == message.id }),
-              idx + 1 < session.messages.count else { return nil }
-        let next = session.messages[idx + 1]
-        guard next.role != .user,
-              let variations = next.variations, !variations.isEmpty,
-              next.activeVariationIndex >= 0, next.activeVariationIndex < variations.count else { return nil }
-        let question = variations[next.activeVariationIndex].question
-        return question == message.content ? nil : question
+    /// Resolve adjacent question/answer pairs once per snapshot. Rows retain
+    /// only message IDs, so a page prepend cannot leave stale array indices.
+    static func displayedQuestionOverrides(in messages: [ChatMessage]) -> [UUID: String] {
+        var overrides: [UUID: String] = [:]
+        for index in messages.indices.dropFirst() {
+            guard let versions = messages[index].variations, messages[index].role != .user,
+                  messages[index - 1].role == .user else { continue }
+            let selected = messages[index].activeVariationIndex
+            guard versions.indices.contains(selected) else { continue }
+            let question = versions[selected].question
+            if question != messages[index - 1].content {
+                overrides[messages[index - 1].id] = question
+            }
+        }
+        return overrides
     }
 
     /// 损坏消息提示条：说明部分消息无法读取、发送已暂停，并提供修复入口。
@@ -130,7 +133,16 @@ extension ChatView {
         }
         ScheduledDraftCards(message: message, space: viewModel.space)
         WorkspaceFolderDraftCards(message: message, session: session, spaceScope: spaceScope, model: viewModel)
-        let artifacts = (message.trace ?? []).flatMap(\.allArtifacts)
+        NativeAppDraftInlineCards(message: message, sessionID: session.id, spaceScope: spaceScope, space: viewModel.space)
+            .frame(maxWidth: MeetLayout.artifactListMaxWidth, alignment: .leading)
+        let teamTaskID = message.contextReport?.teamTaskID ?? (message.trace ?? []).last(where: { $0.evidence?.teamRun != nil })?.evidence?.teamRun?.taskID
+        if let teamTaskID {
+            TeamWriteChangesInlineCard(spaceScope: spaceScope, space: viewModel.space, taskID: teamTaskID)
+                .frame(maxWidth: MeetLayout.artifactListMaxWidth, alignment: .leading)
+        }
+        // 多智体写入已由 TeamWriteChangesInlineCard 展示行级 Diff 与受控回滚，避免同轮出现双文件变更卡与双套撤销/回滚口径。
+        let rawArtifacts = (message.trace ?? []).flatMap(\.allArtifacts)
+        let artifacts = teamTaskID == nil ? rawArtifacts : rawArtifacts.filter { $0.sourceTool != "team_write" }
         if !artifacts.isEmpty {
             TaskResultArtifactsView(artifacts: artifacts, roots: viewModel.artifactRoots(forMessageID: message.id),
                 store: spaceScope.makeArtifactStore(),
@@ -181,12 +193,36 @@ extension ChatView {
         }
     }
 
+    private func modelChangeMarker(_ change: TurnModelChange) -> some View {
+        let text = change.previous.modelID == change.current.modelID
+            ? L.format("chat.model.channel_changed", change.current.modelID)
+            : L.format("chat.model.changed", change.previous.modelID, change.current.modelID)
+        return HStack(spacing: 12) {
+            Rectangle().fill(Color.secondary.opacity(0.2)).frame(height: 1)
+            Text(verbatim: text)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+            Rectangle().fill(Color.secondary.opacity(0.2)).frame(height: 1)
+        }
+        .font(MeetTypography.secondary)
+        .foregroundStyle(.secondary)
+        .padding(.vertical, 4)
+        .help(change.previous.chatModelHelp + "\n→\n" + change.current.chatModelHelp)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(text))
+        .accessibilityIdentifier("chat.model.change")
+    }
+
     /// 消息列表：全程按 ID 安全查找，绝不捕获数组下标
     /// （删除会话后数组收缩，旧 onChange 闭包若持有下标会越界崩溃）
     func messageList(session: ChatSession, proxy: ScrollViewProxy) -> some View {
         let sessionId = session.id
         let markdownContext = viewModel.markdownContext(for: session)
         let searchHitIds = Set(sessionSearchHits(in: session).map(\.id))
+        // Compare only loaded, adjacent rounds. Loading an earlier page recomputes its boundary.
+        let modelChanges = TurnModelChange.markers(in: session.messages)
+        let questionOverrides = Self.displayedQuestionOverrides(in: session.messages)
+        let turns = viewModel.turnIndex.update(session)
         return ScrollView {
             ChatTranscriptRows(messageCount: session.messages.count) {
                 if session.messageOffset > 0 {
@@ -220,35 +256,15 @@ extension ChatView {
                     // 气泡与附属内容包在同一个容器内，由消息 ID 标识：
                     // 搜索按 ID 定位时不会只停在气泡上，成果卡/知识来源随消息一起出现
                     VStack(alignment: .leading, spacing: 12) {
-                        MessageBubble(
-                            message: message, space: viewModel.space, streamingBuffer: viewModel.streamingBuffer(for: message.id),
-                            // 打字指示/操作锁定按会话归属：后台其他会话运行不影响本会话展示
-                            isRunning: viewModel.isSessionRunning(sessionId)
-                                && message.content.isEmpty
-                                && message.role == .assistant,
-                            isStreaming: viewModel.streamingMessageId == message.id,
-                            // 生成速率随回答消息展示：流式中为实时速率，结束后为本轮平均速率
-                            generationRate: viewModel.generationRate(forMessage: message.id),
+                        if let change = modelChanges[message.id] {
+                            modelChangeMarker(change)
+                        }
+                        messageBubbleRow(
+                            message: message,
+                            questionOverride: questionOverrides[message.id],
+                            in: session,
                             markdownContext: markdownContext,
-                            isSearchHit: searchHitIds.contains(message.id),
-                            isBusy: !viewModel.canEditAnswers(in: sessionId),
-                            // 版本切换：问句气泡显示当前激活版本的问句原文（编辑重发后各版本问句不同）
-                            questionOverride: displayedQuestionOverride(for: message, in: session),
-                            // 参与方徽章：智体显示昵称、技能 alias 优先（无别名回退技术名）
-                            skillAliasProvider: { viewModel.skillAlias($0) },
-                            agentDisplayNameProvider: { viewModel.agentDisplayName(forToolName: $0) },
-                            onOpenTrace: { messageId, trace in viewModel.openTrace(messageID: messageId, trace: trace) },
-                            onRetryAnswer: { messageId in
-                                if let answer = session.messages.first(where: { $0.id == messageId }), (answer.trace ?? []).contains(where: \.succeeded) {
-                                    retryTarget = answer
-                                } else { viewModel.retryAnswer(messageId: messageId) }
-                            },
-                            onResendEdited: { messageId, newText in
-                                viewModel.resendEdited(messageId: messageId, newText: newText)
-                            },
-                            onSwitchVariation: { messageId, index in
-                                viewModel.switchVariation(messageId: messageId, to: index)
-                            }
+                            isSearchHit: searchHitIds.contains(message.id)
                         )
                         if message.role != .user {
                             messageAccessories(message, in: session)
@@ -276,7 +292,8 @@ extension ChatView {
                     .onDisappear { scrollState.forgetMessageFrame(message.id) }
                 }
             }
-            .padding([.horizontal, .top])
+            .padding([.leading, .top])
+            .padding(.trailing, turns.count >= 2 ? (ComposerLayout.outerInset + ComposerLayout.innerInset + ComposerLayout.arrowWidth + 8) : ComposerLayout.outerInset)
             .padding(.bottom, 24)
         }
         .coordinateSpace(name: "chatReadingViewport")
@@ -307,6 +324,7 @@ extension ChatView {
             // 离开页面时未执行的滚动任务已按请求世代失效，不能影响重建后的新会话
             scrollState.bindSession(sessionId, reset: true)
             showScrollToBottom = false
+            activeTurnID = turns.last?.id
             // 首次布局前先请求回底，后续几何回调在异步内容排版后校正。
             scrollState.request(.layoutCorrection)
             scheduleScrollFlush(proxy: proxy, sessionId: sessionId)
@@ -331,9 +349,24 @@ extension ChatView {
         .onChange(of: viewModel.activeSessionId) { _, newValue in
             scrollState.bindSession(newValue)
             showScrollToBottom = false
+            activeTurnID = nil
         }
         // 拖动分栏时正文暂时保持原宽，回底按钮随可见视口和输入框移动。
         .modifier(ChatTranscriptViewport())
+        .overlay(alignment: .trailing) {
+            if turns.count >= 2 {
+                ChatTurnNavigator(
+                    turns: turns,
+                    activeTurnID: activeTurnID,
+                    edge: .trailing,
+                    railWidth: ComposerLayout.arrowWidth,
+                    onSelect: { jumpToTurn($0) }
+                )
+                .padding(.trailing, ComposerLayout.outerInset + ComposerLayout.innerInset)
+                .padding(.vertical, 48)
+                .transition(.opacity)
+            }
+        }
         .overlay(alignment: .bottomTrailing) {
             if showScrollToBottom {
                 Button {
@@ -342,7 +375,7 @@ extension ChatView {
                     scheduleScrollFlush(proxy: proxy, sessionId: sessionId)
                 } label: {
                     Image(systemName: "arrow.down.circle.fill")
-                        .font(.system(size: 26))
+                        .meetIcon(.prominent)
                         .frame(width: ComposerLayout.arrowWidth)
                         .foregroundColor(.accentColor)
                         .shadow(radius: 2)
@@ -386,6 +419,7 @@ extension ChatView {
 
             // 观察态延后一拍同步：布局回调里直接写会让窗口在更新约束途中再次请求更新约束
             syncScrollButtonVisibility()
+            syncActiveTurnIndicator(for: sessionId)
             if let target = scrollState.readingReflowTarget() {
                 target.restore(using: proxy, position: $scrollPosition)
                 return
@@ -404,7 +438,7 @@ extension ChatView {
                 )
             }
             if request.isAnimated {
-                withAnimation(.easeOut(duration: 0.2)) {
+                withAccessibleAnimation(.easeOut(duration: 0.2), reduceMotion: reduceMotion) {
                     scrollPosition.scrollTo(edge: .bottom)
                 }
             } else {
@@ -434,8 +468,36 @@ extension ChatView {
     private func syncScrollButtonVisibility() {
         let visible = scrollState.isButtonVisible
         guard visible != showScrollToBottom else { return }
-        withAnimation(.easeOut(duration: 0.15)) {
+        withAccessibleAnimation(.easeOut(duration: 0.15), reduceMotion: reduceMotion) {
             showScrollToBottom = visible
+        }
+    }
+
+    /// 同步左侧轮次导航高亮：复用既有消息几何缓存，仅在所属轮次变化时更新观察态。
+    private func syncActiveTurnIndicator(for sessionId: UUID) {
+        guard let session = viewModel.sessions.first(where: { $0.id == sessionId }) else { return }
+        let turns = viewModel.turnIndex.update(session)
+        guard turns.count >= 2 else {
+            if activeTurnID != nil { activeTurnID = nil }
+            return
+        }
+        let target: UUID?
+        if scrollState.isFollowingBottom {
+            target = turns.last?.id
+        } else {
+            let visibleID = scrollState.currentVisibleMessageID()
+            target = viewModel.turnIndex.owner(of: visibleID) ?? activeTurnID ?? turns.last?.id
+        }
+        guard target != activeTurnID else { return }
+        activeTurnID = target
+    }
+
+    /// 点击左侧轮次快捷项：暂停底部跟随并平滑跳转到该轮用户问句顶部。
+    private func jumpToTurn(_ turnID: UUID) {
+        scrollState.beginSearchJump()
+        activeTurnID = turnID
+        withAccessibleAnimation(.easeOut(duration: 0.22), reduceMotion: reduceMotion) {
+            scrollPosition.scrollTo(id: turnID, anchor: .top)
         }
     }
 
@@ -443,5 +505,376 @@ extension ChatView {
     func jumpToSearchHit(_ messageID: UUID) {
         scrollState.beginSearchJump()
         scrollPosition.scrollTo(id: messageID, anchor: .center)
+    }
+
+    /// 一键将助手回答沉淀为当前空间的快捷笔记，完成后以轻提示条反馈而不打断当前对话。
+    private func saveMessageAsNote(_ text: String) {
+        let space = viewModel.space
+        guard spaceScope.isCurrent, spaceScope.space == space,
+              let store = spaceScope.makeNoteStore() else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        Task {
+            do {
+                _ = try await store.createQuickNote(text: trimmed, image: nil, imageName: "", imageTitle: "")
+                guard !Task.isCancelled, viewModel.space == space, spaceScope.isCurrent else { return }
+                noteSavedToastVisible = true
+                Task {
+                    try? await Task.sleep(for: .seconds(4))
+                    if noteSavedToastVisible { noteSavedToastVisible = false }
+                }
+            } catch {
+                guard !Task.isCancelled, viewModel.space == space else { return }
+                viewModel.errorMessage = L.actionableError(error, fallbackKey: "error.database")
+            }
+        }
+    }
+
+    /// 将单条助手回答预填为知识库草稿，经预览确认后存入当前空间知识库。
+    private func messageBubbleRow(
+        message: ChatMessage,
+        questionOverride: String?,
+        in session: ChatSession,
+        markdownContext: MarkdownSourceContext,
+        isSearchHit: Bool
+    ) -> some View {
+        let sessionId = session.id
+        let isRunningMessage = viewModel.isSessionRunning(sessionId)
+            && message.content.isEmpty
+            && message.role == .assistant
+        let liveTeamTaskID: UUID? = viewModel.liveTeamTaskIDByMessage[message.id]
+            ?? (viewModel.activeRun?.messageID == message.id ? viewModel.activeRun?.engine?.requestReport.teamTaskID : nil)
+        let isActiveRunMessage = viewModel.activeRun?.messageID == message.id && (isRunningMessage || viewModel.streamingMessageId == message.id)
+        let liveBudgetProvider: (@MainActor () -> ExecutionBudgetCheckpoint?)? = isActiveRunMessage
+            ? { @MainActor in viewModel.activeRun?.engine?.budgetCheckpointSnapshot }
+            : nil
+        let liveBudgetStatus: (spent: Int, max: Int)? = {
+            guard isRunningMessage || viewModel.streamingMessageId == message.id,
+                  taskBudget.enabled, taskBudget.maxTokens > 0 else { return nil }
+            let checkpoint = viewModel.activeRun?.messageID == message.id
+                ? viewModel.activeRun?.engine?.budgetCheckpointSnapshot
+                : nil
+            let spent = checkpoint?.spentTokens ?? ((message.inputTokens ?? 0) + (message.outputTokens ?? 0))
+            return (spent: spent, max: checkpoint?.maxTokens ?? taskBudget.maxTokens)
+        }()
+        let costEstimate: (detail: String, compact: String)? = {
+            guard message.role == .assistant,
+                  let input = message.inputTokens, let output = message.outputTokens,
+                  let modelID = message.modelSnapshot?.modelID,
+                  !CloudProvider.isImageGenerationModel(modelID),
+                  let price = composerPreferences.snapshot.modelPrices.first(where: { $0.model == modelID && $0.isValid }) else {
+                return nil
+            }
+            let amount = (Double(input) * price.inputPerMillion + Double(output) * price.outputPerMillion) / 1_000_000
+            let formatted = "\(price.currency) \(String(format: "%.4f", amount))"
+            return (L.format("chat.tokens.estimated_cost", formatted), "≈ \(formatted)")
+        }()
+        let alternateModel: ChatModelChoice? = {
+            let currentID = viewModel.selectedChatModel(for: sessionId)?.id
+            return viewModel.chatModels.first { $0.id != currentID }
+        }()
+        return MessageBubble(
+            message: message,
+            space: viewModel.space,
+            streamingBuffer: viewModel.streamingBuffer(for: message.id),
+            isRunning: isRunningMessage,
+            isStreaming: viewModel.streamingMessageId == message.id,
+            generationRate: viewModel.generationRate(forMessage: message.id),
+            markdownContext: markdownContext,
+            isSearchHit: isSearchHit,
+            isBusy: !viewModel.canEditAnswers(in: sessionId),
+            questionOverride: questionOverride,
+            skillAliasProvider: { viewModel.skillAlias($0) },
+            agentDisplayNameProvider: { viewModel.agentDisplayName(forToolName: $0) },
+            onOpenTrace: { messageId, trace in viewModel.openTrace(messageID: messageId, trace: trace) },
+            onRetryAnswer: { messageId in
+                let answer = session.messages.first(where: { $0.id == messageId })
+                let hasSucceededTools = (answer?.trace ?? []).contains(where: \.succeeded)
+                if let answer, hasSucceededTools {
+                    retryTarget = answer
+                } else {
+                    viewModel.retryAnswer(messageId: messageId)
+                }
+            },
+            onResendEdited: { messageId, newText in
+                viewModel.resendEdited(messageId: messageId, newText: newText)
+            },
+            onSwitchVariation: { messageId, index in
+                viewModel.switchVariation(messageId: messageId, to: index)
+            },
+            onSaveAsNote: { text in
+                saveMessageAsNote(text)
+            },
+            onSaveAsKnowledge: { text in
+                saveMessageAsKnowledge(text)
+            },
+            onCreateSchedule: { messageId in
+                createScheduleDraft(for: messageId, in: session)
+            },
+            onForkFromHere: { messageId in
+                Task { await viewModel.forkSession(fromMessageID: messageId) }
+            },
+            onCreateApp: { text in
+                createAppDraft(from: text)
+            },
+            liveTeamTaskID: liveTeamTaskID,
+            liveTeamTaskLoader: { taskID in
+                guard spaceScope.isCurrent, spaceScope.space == viewModel.space,
+                      let store = spaceScope.makeTeamTaskStore() else { return nil }
+                return try? await store.task(id: taskID)
+            },
+            liveBudgetStatus: liveBudgetStatus,
+            liveBudgetProvider: liveBudgetProvider,
+            liveBackgroundStatusProvider: {
+                viewModel.backgroundRunCapability(forSession: session.id)
+            },
+            estimatedCostText: costEstimate?.detail,
+            compactCostText: costEstimate?.compact,
+            onOpenCollaboration: {
+                viewModel.openPanel(tab: .collaboration)
+            },
+            onOpenBudget: {
+                showingTaskBudget = true
+            },
+            onOpenProviderSettings: {
+                ProductRoute.post(.init(space: viewModel.space, page: HubNavItem.settings.rawValue, settingsTab: .providers))
+            },
+            onSummarizeAndNewChat: {
+                showSummaryConfirmation = true
+            },
+            onReauthorizeWorkspace: activeWorkspace.flatMap { workspace in
+                workspace.isDefault ? nil : { reauthorizeWorkspace(workspace) }
+            },
+            onSwitchModelAndRetry: alternateModel.map { fallback in
+                {
+                    viewModel.chooseProvider(fallback.id, for: sessionId)
+                    viewModel.retryAnswer(messageId: message.id)
+                }
+            }
+        )
+    }
+
+    private func saveMessageAsKnowledge(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let firstLine = trimmed.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "#>* - \t")) }
+            .first(where: { !$0.isEmpty }) ?? L.string("chat.new")
+        let title = firstLine.count > 48 ? String(firstLine.prefix(48)) + "…" : firstLine
+        knowledgeDraftToSave = KnowledgeItem(
+            title: title,
+            content: trimmed,
+            kind: .document,
+            tags: ["Chat"]
+        )
+    }
+
+    /// 一键将当前轮次的用户指令打包为定时任务草稿，交由定时任务页复核保存。
+    private func createScheduleDraft(for assistantMessageID: UUID, in session: ChatSession) {
+        let space = viewModel.space
+        guard let index = session.messages.firstIndex(where: { $0.id == assistantMessageID }) else { return }
+        let prompt = session.messages[..<index]
+            .reversed()
+            .first(where: { $0.role == .user })?
+            .content
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effectivePrompt = prompt.isEmpty
+            ? session.messages[index].content.trimmingCharacters(in: .whitespacesAndNewlines)
+            : prompt
+        guard !effectivePrompt.isEmpty else { return }
+        let collapsed = effectivePrompt
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        let name = collapsed.count > 36 ? String(collapsed.prefix(36)) + "…" : collapsed
+        let task = ScheduledTask(
+            name: name,
+            prompt: String(effectivePrompt.prefix(20_000)),
+            schedule: .init(rule: .daily(hour: 9, minute: 0), timeZoneIdentifier: TimeZone.current.identifier)
+        )
+        let draft = ScheduledTaskDraft(space: space, task: task)
+        ProductRoute.post(.init(space: space, page: "scheduled", scheduledDraft: draft))
+    }
+
+    /// 一键将当前回答的结构化内容以结构化引用芯片打包为原生小应用设计草稿，避免大段文本灌满输入框。
+    private func createAppDraft(from text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let truncated = trimmed.count > 4_000
+        let excerpt = truncated ? String(trimmed.prefix(4_000)) : trimmed
+        let titleSeed = trimmed
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "#>* -|\t ")) }
+            .first(where: { !$0.isEmpty }) ?? L.string("chat.action.create_app")
+        let title = titleSeed.count > 42 ? String(titleSeed.prefix(42)) + "…" : titleSeed
+        let reference = ChatMessageReference(
+            kind: "conversation",
+            title: title,
+            content: excerpt,
+            truncated: truncated
+        )
+        ProductRoute.open(
+            space: viewModel.space,
+            page: "chat",
+            draft: L.string("chat.action.create_app.short_prompt"),
+            references: [reference],
+            appendToActiveSession: true
+        )
+    }
+}
+
+/// 对话内原生小应用草稿回执卡：当本轮工具轨迹调用 `apps_prepare` 成功生成草稿后，
+/// 就地展示应用摘要与「预览并安装 / 打开应用库」入口，不强制切走对话即可完成预览与显式安装。
+private struct NativeAppDraftInlineCards: View {
+    let message: ChatMessage
+    let sessionID: UUID
+    let spaceScope: SpaceScope
+    let space: AppSpace
+
+    @State private var matchingDrafts: [NativeAppPendingDraft] = []
+    @State private var installedApps: [NativeAppSnapshot] = []
+    @State private var previewingDraft: NativeAppPendingDraft?
+    @State private var errorText: String?
+    @State private var draftCenter = NativeAppDraftCenter.shared
+
+    private var preparedAppIDs: [String] {
+        let entries = (message.trace ?? []).filter { $0.succeeded && $0.toolName == "apps_prepare" }
+        var ids: [String] = []
+        for entry in entries {
+            let text = entry.resultFull ?? entry.resultPreview
+            if let start = text.range(of: "Validated app draft '")?.upperBound,
+               let end = text[start...].firstIndex(of: "'") {
+                let id = String(text[start..<end])
+                if !id.isEmpty && !ids.contains(id) { ids.append(id) }
+            }
+        }
+        return ids
+    }
+
+    var body: some View {
+        let appIDs = preparedAppIDs
+        if !appIDs.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(matchingDrafts) { pending in
+                    let language = LanguageManager.shared.activeLanguageCode
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: pending.definition.manifest.icon)
+                                .meetIcon(.navigation)
+                                .foregroundStyle(space.tint)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(pending.definition.text(pending.definition.manifest.nameKey, language: language))
+                                    .font(.callout.weight(.semibold))
+                                let summary = pending.definition.text(pending.definition.manifest.summaryKey, language: language)
+                                if !summary.isEmpty {
+                                    Text(summary)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            Text(L.string(pending.updatingAppID == nil ? "apps.draft.badge.new" : "apps.draft.badge.update"))
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(space.tint)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(space.tint.opacity(0.12), in: Capsule())
+                        }
+                        HStack(spacing: 8) {
+                            Button(L.string("apps.drafts.preview")) {
+                                previewingDraft = pending
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            Button(L.string("apps.open_library")) {
+                                ProductRoute.open(space: space, page: "apps")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(space.tint.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(space.tint.opacity(0.25), lineWidth: 1)
+                    )
+                }
+                ForEach(installedApps, id: \.definition.id) { snapshot in
+                    let language = LanguageManager.shared.activeLanguageCode
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(snapshot.definition.text(snapshot.definition.manifest.nameKey, language: language))
+                            .font(.callout.weight(.medium))
+                        Spacer(minLength: 4)
+                        Button(L.string("apps.open")) {
+                            do {
+                                try NativeAppWindowCoordinator.shared.open(snapshot: snapshot, space: space, spaceScope: spaceScope)
+                            } catch {
+                                errorText = L.errorDescription(error)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.green.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(Color.green.opacity(0.25), lineWidth: 1)
+                    )
+                }
+                if let errorText {
+                    Text(errorText).font(.caption).foregroundStyle(.red)
+                }
+            }
+            .task(id: "\(message.id.uuidString):\(draftCenter.version)") {
+                await reload(appIDs: appIDs)
+            }
+            .sheet(item: $previewingDraft) { pending in
+                NativeAppInstallSheet(
+                    definition: pending.definition,
+                    space: space,
+                    store: spaceScope.makeNativeAppStore()
+                ) { snapshot, open in
+                    Task {
+                        if let draftStore = spaceScope.makeNativeAppDraftStore() {
+                            try? await draftStore.discard(id: pending.id)
+                        }
+                        await reload(appIDs: appIDs)
+                        if open {
+                            do {
+                                try NativeAppWindowCoordinator.shared.open(snapshot: snapshot, space: space, spaceScope: spaceScope)
+                            } catch {
+                                errorText = L.errorDescription(error)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func reload(appIDs: [String]) async {
+        guard spaceScope.isCurrent, spaceScope.space == space else { return }
+        let draftCatalog: [NativeAppPendingDraft] = (try? await spaceScope.makeNativeAppDraftStore()?.catalog())?.drafts ?? []
+        let filteredDrafts = draftCatalog.filter { draft in
+            appIDs.contains(draft.definition.id) && (draft.sourceSessionID == nil || draft.sourceSessionID == sessionID)
+        }
+        var snapshots: [NativeAppSnapshot] = []
+        if let appStore = spaceScope.makeNativeAppStore() {
+            let pendingIDs = Set(filteredDrafts.map { $0.definition.id })
+            for id in appIDs where !pendingIDs.contains(id) {
+                if let loaded = try? await appStore.load(id: id) {
+                    snapshots.append(loaded)
+                }
+            }
+        }
+        guard !Task.isCancelled, spaceScope.isCurrent, spaceScope.space == space else { return }
+        matchingDrafts = filteredDrafts
+        installedApps = snapshots
     }
 }

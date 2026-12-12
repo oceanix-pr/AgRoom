@@ -56,8 +56,22 @@ public struct FileChangePreview: Codable, Equatable, Sendable {
 public enum FileChangePreviewBuilder {
 
     /// Bounded plain-text comparison, also used when reviewing app definitions.
+    public struct TextDiffSummary: Equatable, Sendable {
+        public let diff: String?
+        public let added: Int?
+        public let removed: Int?
+    }
+
     public static func textDiff(old: String, new: String) -> String? {
         unifiedDiff(old: old, new: new).text
+    }
+
+    public static func textDiffSummary(old: String?, new: String) -> TextDiffSummary {
+        if let old {
+            let result = unifiedDiff(old: old, new: new)
+            return TextDiffSummary(diff: result.text, added: result.added, removed: result.removed)
+        }
+        return TextDiffSummary(diff: nil, added: lineCount(new), removed: 0)
     }
 
     /// 写类工具的 diff 规模上限（行）：超过则只给统计不展开 diff

@@ -3,6 +3,21 @@ import CryptoKit
 import Foundation
 import AgRoomCore
 
+enum BrowserApprovalReason: String {
+    case navigation = "browser_navigation"
+    case query = "browser_query"
+    case control = "browser_control"
+    case action = "browser_action"
+    case fill = "browser_fill"
+
+    var supportsTaskScope: Bool {
+        switch self {
+        case .navigation, .query, .control: true
+        case .action, .fill: false
+        }
+    }
+}
+
 enum BrowserNavigationPolicy {
     /// Additional protection for visibly consequential destinations, shared by click and open.
     /// This never proves arbitrary scripts safe or changes the native-navigation contract.
@@ -48,11 +63,16 @@ struct BrowserElementSnapshot: Codable, Sendable, Equatable {
     let formContract: String?
     let fieldName: String?
     let fillable: Bool?
+    var bounds: CGRect? = nil
 
     /// This is a *native URL navigation* contract, not a claim that arbitrary click handlers are safe.
     /// Script links, forms, downloads and unfamiliar targets always stay on the one-shot click route.
     var repeatableKind: String? {
-        if navigationURL != nil { return "browser_navigation" }
+        if let destination = navigationURL {
+            guard let source = URL(string: frameURL),
+                  BrowserInteractionSnapshot.origin(source) == BrowserInteractionSnapshot.origin(destination) else { return nil }
+            return BrowserApprovalReason.navigation.rawValue
+        }
         guard !sensitive, !formTruncated,
               let url = URL(string: frameURL),
               !BrowserNavigationPolicy.requiresActionApproval(url, label: label + " " + href + " " + (formAction ?? "")) else { return nil }
@@ -60,12 +80,9 @@ struct BrowserElementSnapshot: Codable, Sendable, Equatable {
         case "query":
             guard let action = formAction.flatMap(URL.init(string:)),
                   BrowserInteractionSnapshot.origin(action) == BrowserInteractionSnapshot.origin(url),
-                  action.user == nil, action.password == nil,
-                  !(URLComponents(url: action, resolvingAgainstBaseURL: false)?.queryItems ?? []).contains(where: {
-                      ["token", "key", "secret", "password", "code", "otp", "access_token", "api_key"].contains($0.name.lowercased())
-                  }) else { return nil }
-            return "browser_query"
-        case "control": return "browser_control"
+                  !BrowserSecurityPatterns.hasCredentials(action) else { return nil }
+            return BrowserApprovalReason.query.rawValue
+        case "control": return BrowserApprovalReason.control.rawValue
         default: return nil
         }
     }
@@ -74,10 +91,7 @@ struct BrowserElementSnapshot: Codable, Sendable, Equatable {
         guard tag == "a", topFrame, navigationCandidate, !hasClickHandler, formIdentity.isEmpty,
               ["", "_self", "_top"].contains(target.lowercased()),
               let url = URL(string: href), BrowserInteractionSnapshot.origin(url) != nil,
-              url.user == nil, url.password == nil else { return nil }
-        let credentialNames = ["token", "key", "secret", "password", "code", "otp", "access_token", "api_key"]
-        guard !(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
-            .contains(where: { credentialNames.contains($0.name.lowercased()) }) else { return nil }
+              !BrowserSecurityPatterns.hasCredentials(url) else { return nil }
         guard !BrowserNavigationPolicy.requiresActionApproval(url, label: label) else { return nil }
         return url
     }
@@ -92,6 +106,8 @@ struct BrowserInteractionSnapshot: Sendable {
     let url: URL?
     let title: String
     let elements: [Int: BrowserElementSnapshot]
+    var revision: Int? = nil
+    var controlRevision: UInt64 = 0
 
     static func origin(_ url: URL) -> String? {
         guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
@@ -107,20 +123,20 @@ struct BrowserInteractionSnapshot: Sendable {
               let target = element.navigationURL, Self.origin(target) == source else { return nil }
         // RoundAuthorizationStore supplies run ownership and lifetime. A cross-origin visit rotates
         // taskGeneration, so returning to an earlier site cannot revive its former grant.
-        return "browser-navigation/v2#\(space.rawValue)#\(tabID)#\(taskGeneration)#\(source)"
+        return "browser-navigation/v2#\(space.rawValue)#\(tabID)#\(taskGeneration)#\(controlRevision)#\(source)"
     }
 
     func interactionKey(element: BrowserElementSnapshot) -> String? {
         guard let kind = element.repeatableKind else { return nil }
-        if kind == "browser_navigation" { return navigationKey(element: element) }
+        if kind == BrowserApprovalReason.navigation.rawValue { return navigationKey(element: element) }
         guard let url, let source = Self.origin(url), let frame = URL(string: element.frameURL),
               Self.origin(frame) == source else { return nil }
         // Menus share an explicitly approved task capability. Queries remain bound to one
         // form contract. Neither capability authorizes submission or unknown/script buttons.
-        let contract = kind == "browser_query" ? element.formContract ?? "" : "structured-controls"
+        let contract = kind == BrowserApprovalReason.query.rawValue ? element.formContract ?? "" : "structured-controls"
         guard !contract.isEmpty else { return nil }
         return "browser-interaction/v1#" + Self.digest([
-            space.rawValue, tabID.uuidString, taskGeneration.uuidString, source, kind, contract
+            space.rawValue, tabID.uuidString, taskGeneration.uuidString, String(controlRevision), source, kind, contract
         ])
     }
 
@@ -134,32 +150,47 @@ struct BrowserInteractionSnapshot: Sendable {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    func presentation(kind: String, targets: [BrowserElementSnapshot], values: [String] = []) -> ToolApprovalPresentation {
+    func presentation(kind: String, targets: [BrowserElementSnapshot], values: [String] = [], point: CGPoint? = nil) -> ToolApprovalPresentation {
         let fields: [ToolApprovalPresentation.BrowserAction.Field]
-        if kind == "browser_fill" {
+        if kind == BrowserApprovalReason.fill.rawValue {
             fields = zip(targets, values).map { .init(label: $0.label, value: $1) }
         } else {
             fields = (targets.first?.formFields ?? []).map { .init(label: $0.label, value: $0.value) }
         }
         let browser = ToolApprovalPresentation.BrowserAction(
             pageTitle: title, origin: url.flatMap(Self.origin),
-            targetLabel: kind == "browser_fill" ? nil : targets.first?.label,
+            targetLabel: kind == BrowserApprovalReason.fill.rawValue ? nil : targets.first.map { target in
+                target.label + (point.map { " (\($0.x), \($0.y))" } ?? "")
+            },
             destination: targets.first?.navigationURL?.absoluteString
-                ?? (kind == "browser_query" ? targets.first?.formAction : nil), fields: fields,
+                ?? (kind == BrowserApprovalReason.query.rawValue ? targets.first?.formAction : targets.first?.formAction.flatMap { URL(string: $0) }.flatMap(Self.origin)), fields: fields,
             formTruncated: targets.first?.formTruncated ?? false)
         return ToolApprovalPresentation(
             executionKind: .other,
             resourceAccess: .init(verified: false),
             network: .init(allowed: true), childProcesses: .init(allowed: false),
             reasonCode: kind, constraintSources: ["space", "task", "browserSnapshot"],
-            executionDetails: fields.map { "\($0.label): \($0.value)" }, browserAction: browser
+            executionDetails: fields.map { "\($0.label): \($0.value)" }, browserAction: browser,
+            interaction: InteractionApproval(target: browser.origin ?? title, actions: [kind],
+                risk: kind == BrowserApprovalReason.action.rawValue ? .high : .change, irreversible: kind == BrowserApprovalReason.action.rawValue)
         )
     }
 }
 
 /// The lock protects only value copies. No WebKit, I/O, callbacks or awaits inside it.
 final class BrowserInteractionSnapshotCache: @unchecked Sendable {
-    static let shared = BrowserInteractionSnapshotCache()
+    private static let unmanaged = BrowserInteractionSnapshotCache()
+    static func removeUnmanaged(_ id: UUID) { unmanaged.remove(id) }
+    static var shared: BrowserInteractionSnapshotCache { ForegroundInteractions.current?.browser ?? unmanaged }
+    private var invalidated = false
+    private var origin: String?
+    var lastOrigin: String? { lock.withLock { origin } }
+    func setOrigin(_ url: URL?) {
+        let value = url.flatMap(BrowserInteractionSnapshot.origin)
+        lock.withLock { if !invalidated { origin = value } }
+    }
+    func clearSnapshots() { lock.withLock { snapshots.removeAll() } }
+    func invalidate() { lock.withLock { invalidated = true; snapshots.removeAll(); origin = nil } }
     private let lock = NSLock()
     private var snapshots: [UUID: BrowserInteractionSnapshot] = [:]
 
@@ -171,7 +202,12 @@ final class BrowserInteractionSnapshotCache: @unchecked Sendable {
     }
 
     func record(_ snapshot: BrowserInteractionSnapshot) {
-        lock.withLock { snapshots[snapshot.tabID] = snapshot }
+        let value = snapshot.url.flatMap(BrowserInteractionSnapshot.origin)
+        lock.withLock {
+            guard !invalidated else { return }
+            snapshots[snapshot.tabID] = snapshot
+            origin = value
+        }
     }
 
     func remove(_ tabID: UUID) { lock.withLock { snapshots[tabID] = nil } }
@@ -181,7 +217,8 @@ enum BrowserInteractionArguments {
     struct Click {
         let snapshot: BrowserInteractionSnapshot
         let element: BrowserElementSnapshot
-        var executionKey: String { snapshot.executionKey(elements: [element]) }
+        var point: CGPoint? = nil
+        var executionKey: String { snapshot.executionKey(elements: [element], values: point.map { [String(Double($0.x)), String(Double($0.y))] } ?? []) }
     }
 
     struct FillField: Sendable {
@@ -207,24 +244,36 @@ enum BrowserInteractionArguments {
                 fields: fields.map { .init(label: $0.label, value: $0.value) }, formTruncated: false)
             return ToolApprovalPresentation(executionKind: .other, resourceAccess: .init(verified: false),
                 network: .init(allowed: true), childProcesses: .init(allowed: false),
-                reasonCode: "browser_fill", constraintSources: ["space", "task", "browserSnapshot", "fillPlan"],
-                executionDetails: fields.map { "\($0.label): \($0.value)" }, browserAction: browser)
+                reasonCode: BrowserApprovalReason.fill.rawValue, constraintSources: ["space", "task", "browserSnapshot", "fillPlan"],
+                executionDetails: fields.map { "\($0.label): \($0.value)" }, browserAction: browser,
+                interaction: InteractionApproval(target: browser.origin ?? snapshot.title, actions: [BrowserApprovalReason.fill.rawValue], risk: .change))
         }
     }
 
     static func click(_ json: String, space: AppSpace) throws -> Click {
-        let args = ToolArguments.parse(json)
+        let args = BrowserArguments.parse(json)
         let page = try page(args, space: space)
-        guard let id = integer(args["element_id"]), let element = page.elements[id] else {
+        if args["element_id"] == nil {
+            guard let x = args["x"] as? NSNumber, let y = args["y"] as? NSNumber,
+                  CFGetTypeID(x) != CFBooleanGetTypeID(), CFGetTypeID(y) != CFBooleanGetTypeID(),
+                  UUID(uuidString: ToolArguments.string(args, "observation_id")) == page.readVersion else {
+                throw InteractionError.staleObservation
+            }
+            let point = CGPoint(x: x.doubleValue, y: y.doubleValue)
+            let matches = page.elements.values.filter { $0.bounds?.contains(point) == true && !$0.sensitive }
+            guard matches.count == 1, let element = matches.first else { throw InteractionError.invalidCoordinates }
+            return Click(snapshot: page, element: element, point: point)
+        }
+        guard args["x"] == nil, args["y"] == nil, let id = integer(args["element_id"]), let element = page.elements[id] else {
             throw ToolExecutionFailure(message: "Unknown element. Read the page again before acting.")
         }
         return Click(snapshot: page, element: element)
     }
 
     static func fill(_ json: String, space: AppSpace) throws -> Fill {
-        let args = ToolArguments.parse(json)
+        let args = BrowserArguments.parse(json)
         let page = try page(args, space: space)
-        guard let fields = args["fields"] as? [[String: Any]], !fields.isEmpty, fields.count <= 50 else {
+        guard let fields = args["fields"] as? [[String: Any]], !fields.isEmpty, fields.count <= InteractionLimits.fields else {
             throw ToolExecutionFailure(message: "browser_fill requires 1–50 fields in one batch.")
         }
         let anchorID = integer(args["form_element_id"]) ?? fields.first.flatMap { integer($0["element_id"]) }
@@ -253,7 +302,7 @@ enum BrowserInteractionArguments {
             } else {
                 guard field["element_id"] == nil, wait, !anchor.formIdentity.isEmpty,
                       !name.isEmpty, name.utf8.count <= 128,
-                      name.range(of: "pass|secret|token|otp|verification|credit|card|cvv|cvc", options: .regularExpression.union(.caseInsensitive)) == nil else {
+                      name.range(of: BrowserSecurityPatterns.sensitiveAttributes, options: .regularExpression.union(.caseInsensitive)) == nil else {
                     throw ToolExecutionFailure(message: "Deferred fields require a non-sensitive exact field_name, wait_for_ready=true and an observed form anchor.")
                 }
             }

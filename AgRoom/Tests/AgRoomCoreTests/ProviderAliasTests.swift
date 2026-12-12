@@ -3,6 +3,130 @@ import GRDB
 import Testing
 @testable import AgRoomCore
 
+@Suite("Turn model history")
+struct TurnModelHistoryTests {
+    private func provider() -> LLMProviderConfig {
+        LLMProviderConfig(name: "Original provider", endpoint: "https://turn-model.invalid/v1", model: "model-a", alias: "Original alias")
+    }
+
+    private func answer(_ model: TurnModelSnapshot?) -> ChatMessage {
+        var message = ChatMessage(role: .assistant, content: "Fixture answer")
+        message.modelSnapshot = model
+        return message
+    }
+
+    @Test("Historical identity is captured by value, independent of provider names and aliases")
+    func valueSnapshot() {
+        var config = provider()
+        let original = TurnModelSnapshot(provider: config, isResolved: true)
+        config.name = "Renamed provider"; config.alias = "Renamed alias"
+        let renamed = TurnModelSnapshot(provider: config, isResolved: true)
+        #expect(original.providerName == "Original provider" && original.providerAlias == "Original alias")
+        #expect(original.hasSameIdentity(as: renamed))
+        config.model = "model-b"
+        #expect(!original.hasSameIdentity(as: TurnModelSnapshot(provider: config, isResolved: true)))
+        config.model = original.modelID; config.endpoint = "https://turn-model.invalid/another-channel"
+        #expect(!original.hasSameIdentity(as: TurnModelSnapshot(provider: config, isResolved: true)))
+        let other = LLMProviderConfig(name: original.providerName, endpoint: provider().endpoint, model: original.modelID)
+        #expect(!original.hasSameIdentity(as: TurnModelSnapshot(provider: other, isResolved: true)))
+    }
+
+    @Test("Endpoint fingerprints ignore URL credentials, query parameters and default ports without storing them")
+    func safeEndpointIdentity() throws {
+        var config = provider()
+        config.endpoint = "https://fixture-user:fixture-password@TURN-MODEL.invalid:443/v1/?token=fixture-token#fixture-fragment"
+        let captured = TurnModelSnapshot(provider: config, isResolved: true)
+        let plain = TurnModelSnapshot(provider: provider(), isResolved: true)
+        #expect(captured.hasSameIdentity(as: TurnModelSnapshot(provider: config, isResolved: true)))
+        config.endpoint = provider().endpoint
+        #expect(captured.hasSameIdentity(as: TurnModelSnapshot(provider: config, isResolved: true)))
+        #expect(captured.endpointDigest == plain.endpointDigest && captured.endpointDigest?.count == 64)
+        let json = String(decoding: try JSONEncoder().encode(captured), as: UTF8.self)
+        for secret in ["fixture-user", "fixture-password", "fixture-token", "fixture-fragment", "turn-model.invalid"] {
+            #expect(!json.contains(secret))
+        }
+    }
+
+    @Test("Messages and answer revisions round-trip and legacy payloads leave the model unknown")
+    func persistenceCompatibility() throws {
+        var message = answer(TurnModelSnapshot(provider: provider(), isResolved: true))
+        message.variations = [AnswerVariation(question: "Question", message: message)]
+        let data = try JSONEncoder().encode(message)
+        #expect(try JSONDecoder().decode(ChatMessage.self, from: data) == message)
+        var object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object.removeValue(forKey: "modelSnapshot")
+        var versions = try #require(object["variations"] as? [[String: Any]])
+        versions[0].removeValue(forKey: "modelSnapshot"); object["variations"] = versions
+        let legacy = try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(legacy.modelSnapshot == nil && legacy.variations?.first?.modelSnapshot == nil)
+    }
+
+    @Test("Branching, protocol cleanup and error replacement retain each answer's model")
+    func portableMetadata() throws {
+        let model = TurnModelSnapshot(provider: provider(), isResolved: true)
+        var message = answer(model)
+        message.variations = [AnswerVariation(question: "Question", message: message)]
+        var session = ChatSession(title: "Fixture")
+        session.messages = [ChatMessage(role: .user, content: "Question"), message]
+        let branch = try #require(session.branch(titleSuffix: " branch"))
+        #expect(branch.messages.last?.id != message.id)
+        #expect(branch.messages.last?.modelSnapshot == model)
+        #expect(branch.messages.last?.variations?.first?.modelSnapshot == model)
+        message.clearProviderHistory()
+        #expect(message.modelSnapshot == model && message.variations?.first?.modelSnapshot == model)
+        let failed = message.appendingError("Synthetic failure")
+        #expect(failed.role == .error && failed.modelSnapshot == model)
+        #expect(failed.variations?.first?.modelSnapshot == model)
+    }
+
+    @Test("Changes are attached to submitted questions, not duplicated for the same model or renamed aliases")
+    func adjacentRoundMarkers() {
+        var config = provider()
+        let a = TurnModelSnapshot(provider: config, isResolved: true)
+        config.model = "model-b"
+        let b = TurnModelSnapshot(provider: config, isResolved: true)
+        config.alias = "Another name"
+        let renamedB = TurnModelSnapshot(provider: config, isResolved: true)
+        let first = ChatMessage(role: .user, content: "First"), second = ChatMessage(role: .user, content: "Second")
+        let third = ChatMessage(role: .user, content: "Third")
+        let messages = [first, answer(a), second, answer(b), third, answer(renamedB)]
+        let markers = TurnModelChange.markers(in: messages)
+        #expect(Set(markers.keys) == [second.id])
+        #expect(markers[second.id]?.previous == a && markers[second.id]?.current == b)
+        // A same-model provider/channel switch is still a change.
+        config.endpoint = "https://turn-model.invalid/other-channel"
+        #expect(TurnModelChange.markers(in: [first, answer(b), second, answer(TurnModelSnapshot(provider: config, isResolved: true))]).count == 1)
+    }
+
+    @Test("Unknown, unresolved and unanswered rounds break comparison; pagination never invents a predecessor")
+    func unknownBoundaries() {
+        var config = provider()
+        let a = TurnModelSnapshot(provider: config, isResolved: true)
+        config.model = "model-b"
+        let b = TurnModelSnapshot(provider: config, isResolved: true)
+        let first = ChatMessage(role: .user, content: "First"), middle = ChatMessage(role: .user, content: "Unknown")
+        let last = ChatMessage(role: .user, content: "Last")
+        for unknown in [nil, TurnModelSnapshot(provider: config)] {
+            #expect(TurnModelChange.markers(in: [first, answer(a), middle, answer(unknown), last, answer(b)]).isEmpty)
+        }
+        #expect(TurnModelChange.markers(in: [first, answer(a), middle, last, answer(b)]).isEmpty)
+        #expect(TurnModelChange.markers(in: [first, answer(a), last]).isEmpty)
+        #expect(TurnModelChange.markers(in: [last, answer(b)]).isEmpty)
+        #expect(TurnModelChange.markers(in: [answer(a), last, answer(b)])[last.id]?.current == b)
+        let error = answer(b).appendingError("Synthetic failure")
+        #expect(TurnModelChange.markers(in: [first, answer(a), last, error])[last.id]?.current == b)
+    }
+
+    @Test("The engine reports the effective request ID, not just the provider's configured default")
+    func effectiveEngineModel() {
+        let cloud = CloudProvider(config: provider(), apiKey: "synthetic")
+        let engine = DispatcherEngine(provider: cloud, tools: [], systemPrompt: "Fixture", config: LLMConfig(modelName: "actual-request-id"))
+        #expect(engine.turnModelSnapshot?.isResolved == true)
+        #expect(engine.turnModelSnapshot?.modelID == "actual-request-id")
+        #expect(DispatcherEngine(tools: [], systemPrompt: "No provider").turnModelSnapshot == nil)
+    }
+}
+
 @Suite("Provider aliases")
 struct ProviderAliasTests {
     private func config(alias: String = "") -> LLMProviderConfig {

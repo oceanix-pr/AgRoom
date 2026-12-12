@@ -7,20 +7,24 @@ struct WorkspaceFoldersView: View {
     @State private var workspace: ChatWorkspace
     @State private var errorMessage: String?
     let allowsChanges: Bool
+    var embedded = false
     let onChanged: () -> Void
 
-    init(workspace: ChatWorkspace, allowsChanges: Bool, onChanged: @escaping () -> Void) {
+    init(workspace: ChatWorkspace, allowsChanges: Bool, embedded: Bool = false, onChanged: @escaping () -> Void) {
         _workspace = State(initialValue: workspace)
         self.allowsChanges = allowsChanges
+        self.embedded = embedded
         self.onChanged = onChanged
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text(L.string("workspace.folders.title")).font(.headline)
-                Spacer()
-                Button(L.string("common.done")) { dismiss() }.keyboardShortcut(.defaultAction)
+            if !embedded {
+                HStack {
+                    Text(L.string("workspace.folders.title")).font(.headline)
+                    Spacer()
+                    Button(L.string("common.done")) { dismiss() }.keyboardShortcut(.defaultAction)
+                }
             }
             Text(L.string("workspace.folders.scope")).font(.callout).foregroundStyle(.secondary)
             if !allowsChanges { Text(L.string("workspace.folders.busy")).font(.callout).foregroundStyle(.orange) }
@@ -47,8 +51,8 @@ struct WorkspaceFoldersView: View {
             }
             .disabled(!allowsChanges)
         }
-        .padding(20)
-        .frame(width: 620, height: 400)
+        .padding(embedded ? 0 : 20)
+        .resizableSheet(enabled: !embedded, minWidth: 520, idealWidth: 640, minHeight: 360, idealHeight: 440)
     }
 
     private func folderRow(_ url: URL, primary: Bool) -> some View {

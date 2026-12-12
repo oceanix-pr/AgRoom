@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 // MARK: - Chat Session
 
@@ -37,6 +38,8 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
     /// 所属对话工作区 id（UUID 字符串）：会话列表按此分组，文件类工具写入该工作区目录。
     /// nil 或未知 id = 默认工作区（旧数据兼容）
     public var workspaceId: String?
+    /// Global configuration identity only. Legacy conversations without a choice use the default.
+    public var providerID: UUID?
     /// Last resolved internal workflow, used only as a short-continuation hint. Legacy values decode unchanged.
     public var mode: ChatMode = .chat
     /// 自动审核开关（按会话生效）：开启后由系统审核待确认的工具调用，
@@ -58,6 +61,7 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
         id: UUID = UUID(),
         title: String = "",
         workspaceId: String? = nil,
+        providerID: UUID? = nil,
         mode: ChatMode = .chat,
         autoReviewEnabled: Bool = false,
         permissionMode: PermissionMode = .workspaceWrite,
@@ -68,6 +72,7 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
         self.id = id
         self.title = title
         self.workspaceId = workspaceId
+        self.providerID = providerID
         self.mode = mode
         self.autoReviewEnabled = autoReviewEnabled
         self.allowsHostExecution = allowsHostExecution
@@ -80,7 +85,7 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
 
     /// 旧数据兼容：isHidden / isPinned / isArchived / workspaceId / mode / autoReviewEnabled 缺省解码
     enum CodingKeys: String, CodingKey {
-        case id, title, messages, isMessagesLoaded, isHidden, isPinned, isArchived, workspaceId, mode
+        case id, title, messages, isMessagesLoaded, isHidden, isPinned, isArchived, workspaceId, providerID, mode
         case autoReviewEnabled, permissionMode, dataPolicy, allowsHostExecution, disclosedToolNames
         case pendingConfirmation, pendingQuestion, createdAt, updatedAt
     }
@@ -96,6 +101,7 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
         isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         isArchived = try c.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
         workspaceId = try c.decodeIfPresent(String.self, forKey: .workspaceId)
+        providerID = try c.decodeIfPresent(UUID.self, forKey: .providerID)
         mode = try c.decodeIfPresent(ChatMode.self, forKey: .mode) ?? .chat
         autoReviewEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoReviewEnabled) ?? false
         allowsHostExecution = try c.decodeIfPresent(Bool.self, forKey: .allowsHostExecution) ?? true
@@ -124,7 +130,7 @@ extension ChatSession {
     public func branch(through index: Int? = nil, titleSuffix: String) -> ChatSession? {
         guard isMessagesLoaded, messageOffset == 0, messageLoadHealth == .healthy else { return nil }
         if let index, !messages.indices.contains(index) { return nil }
-        var branch = ChatSession(title: displayTitle + titleSuffix, workspaceId: workspaceId, mode: mode,
+        var branch = ChatSession(title: displayTitle + titleSuffix, workspaceId: workspaceId, providerID: providerID, mode: mode,
                                  autoReviewEnabled: autoReviewEnabled, permissionMode: permissionMode,
                                  dataPolicy: dataPolicy, allowsHostExecution: allowsHostExecution)
         let prefix = messages.prefix(index.map { $0 + 1 } ?? messages.count)
@@ -254,6 +260,8 @@ public struct TaskCompletionAssessment: Codable, Equatable, Sendable {
         case codeVerificationFailed
         case codeChecksPassed
         case operationNeedsReview
+        /// The selected team reached a verified failed terminal state, not a successful delivery.
+        case arrangedTeamFailed
         case requestedSourceMissing
         case sourceActionIncomplete
         case mailDeliveryUncertain
@@ -291,11 +299,176 @@ public struct TaskCompletionAssessment: Codable, Equatable, Sendable {
     public var isIncomplete: Bool { status == .incomplete }
 }
 
+// MARK: - Turn Model Identity
+
+/// Portable display metadata, independent of protocol replay and live provider settings.
+/// A resolved identity describes the outgoing request, not a gateway's hidden backend.
+public struct TurnModelSnapshot: Codable, Equatable, Sendable {
+    public let providerID: UUID?
+    public let providerName: String
+    public let providerAlias: String?
+    public let modelID: String
+    public let endpointDigest: String?
+    public let isResolved: Bool
+
+    public init(provider: LLMProviderConfig, requestedModel: String? = nil, isResolved: Bool = false) {
+        providerID = provider.id
+        providerName = provider.name
+        providerAlias = provider.alias.isEmpty ? nil : provider.alias
+        modelID = requestedModel.flatMap { $0.isEmpty ? nil : $0 } ?? provider.model
+        endpointDigest = Self.fingerprint(provider.endpoint)
+        self.isResolved = isResolved
+    }
+
+    public func hasSameIdentity(as other: Self) -> Bool {
+        providerID == other.providerID && modelID == other.modelID && endpointDigest == other.endpointDigest
+    }
+
+    /// Do not persist credentials, query parameters or raw endpoint paths for a display label.
+    private static func fingerprint(_ endpoint: String) -> String? {
+        guard var parts = URLComponents(string: CloudProvider.normalizedEndpoint(endpoint)),
+              parts.host != nil else { return nil }
+        parts.user = nil; parts.password = nil; parts.query = nil; parts.fragment = nil
+        parts.scheme = parts.scheme?.lowercased(); parts.host = parts.host?.lowercased()
+        if (parts.scheme == "https" && parts.port == 443) || (parts.scheme == "http" && parts.port == 80) {
+            parts.port = nil
+        }
+        while parts.path.hasSuffix("/") { parts.path.removeLast() }
+        guard let value = parts.string else { return nil }
+        return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Presentation-only transitions. Unknown or unsubmitted identities never imply a model switch.
+public struct TurnModelChange: Equatable, Sendable {
+    public let previous: TurnModelSnapshot
+    public let current: TurnModelSnapshot
+
+    public static func markers(in messages: [ChatMessage]) -> [UUID: Self] {
+        var result: [UUID: Self] = [:]
+        var previous: TurnModelSnapshot?
+        var questionID: UUID?
+        for message in messages {
+            if message.role == .user {
+                // An unanswered/partially loaded round is an unknown boundary, not evidence of a switch.
+                if questionID != nil { previous = nil }
+                questionID = message.id
+                continue
+            }
+            guard message.role == .assistant || message.role == .error else { continue }
+            let current = message.modelSnapshot.flatMap { $0.isResolved ? $0 : nil }
+            if let previous, let current, !previous.hasSameIdentity(as: current) {
+                result[questionID ?? message.id] = Self(previous: previous, current: current)
+            }
+            previous = current
+            questionID = nil
+        }
+        return result
+    }
+}
+
+// MARK: - Chat Error Kind
+
+/// 结构化错误类别：用于多语言下稳定驱动错误气泡的恢复动作（不依赖本地化文本关键词匹配）。
+public enum ChatErrorKind: String, Codable, Equatable, Sendable {
+    case budgetExceeded
+    case providerAuth
+    case rateLimited
+    case contextOverflow
+    case workspaceBroken
+    case localPolicyMismatch
+    case network
+    case other
+
+    public static func classify(_ error: Error) -> ChatErrorKind {
+        if error is BudgetError {
+            return .budgetExceeded
+        }
+        if let policyError = error as? TaskDataPolicyError {
+            switch policyError {
+            case .localModelRequired, .outsideModelOrigin:
+                return .localPolicyMismatch
+            }
+        }
+        if error is WorkspaceProjectError {
+            return .workspaceBroken
+        }
+        if let llmError = error as? LLMError {
+            switch llmError {
+            case .providerUnavailable, .invalidAPIKey, .configurationError, .unsupportedParameter:
+                return .providerAuth
+            case .rateLimited:
+                return .rateLimited
+            case .contextBudgetExceeded, .responseTooLarge:
+                return .contextOverflow
+            case .networkError(let statusCode, let message):
+                if statusCode == 401 || statusCode == 403 { return .providerAuth }
+                if statusCode == 429 { return .rateLimited }
+                let lower = message.lowercased()
+                if statusCode == 400 && (lower.contains("context") || lower.contains("token") || lower.contains("too long")) {
+                    return .contextOverflow
+                }
+                return .network
+            case .streamStalled, .streamIncomplete:
+                return .network
+            default:
+                return .other
+            }
+        }
+        if error is URLError {
+            return .network
+        }
+        return .other
+    }
+}
+
+// MARK: - Chat Message Reference
+
+/// 结构化跨模块引用芯片：在草稿与已发消息中保持干净的来源展示，提交给模型时展开为引用块。
+public struct ChatMessageReference: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    /// 来源类型（如 "knowledge" / "note" / "mail" / "memory" / "file" / "database" / "scheduled" / "team" / "conversation"）
+    public let kind: String
+    public let title: String
+    public let content: String
+    public let truncated: Bool
+    public let sourceID: String?
+
+    public init(
+        id: UUID = UUID(),
+        kind: String,
+        title: String,
+        content: String,
+        truncated: Bool = false,
+        sourceID: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.content = content
+        self.truncated = truncated
+        self.sourceID = sourceID
+    }
+
+    public func formattedPromptBlock(headingPrefix: String, excerptNote: String?) -> String {
+        let cleanTitle = title.replacingOccurrences(of: "\n", with: " ")
+        let lines = (headingPrefix + " " + cleanTitle + "\n" + content)
+            .components(separatedBy: .newlines)
+            .map { "> " + $0 }
+            .joined(separator: "\n")
+        if truncated, let excerptNote, !excerptNote.isEmpty {
+            return lines + "\n\n" + excerptNote
+        }
+        return lines
+    }
+}
+
 // MARK: - Answer Variation
 
 /// 一次问答尝试的完整快照：重试/编辑重发产生多版本，UI 以 ‹ 1/2 › 切换查看。
 /// 问句随版本保存——编辑重发后各版本的问句可能不同，切换时问句气泡同步显示对应原文
 public struct AnswerVariation: Codable, Equatable, Sendable {
+    public var modelSnapshot: TurnModelSnapshot?
     public var providerTurn: ProviderTurnHistory?
     /// 该次尝试的问句原文
     public var question: String
@@ -313,6 +486,8 @@ public struct AnswerVariation: Codable, Equatable, Sendable {
     public var completion: TaskCompletionAssessment?
     public var taskRun: ProductTaskIdentity?
     public var sourceTaskRunID: UUID?
+    public var errorKind: ChatErrorKind?
+    public var references: [ChatMessageReference]?
 
     public init(
         question: String,
@@ -337,6 +512,7 @@ public struct AnswerVariation: Codable, Equatable, Sendable {
     /// 从消息当前显示状态构建快照（question 由调用方提供）
     public init(question: String, message: ChatMessage) {
         self.providerTurn = message.providerTurn
+        self.modelSnapshot = message.modelSnapshot
         self.question = question
         self.content = message.content
         self.attachments = message.attachments
@@ -351,12 +527,16 @@ public struct AnswerVariation: Codable, Equatable, Sendable {
         self.completion = message.completion
         self.taskRun = message.taskRun
         self.sourceTaskRunID = message.sourceTaskRunID
+        self.errorKind = message.errorKind
+        self.references = message.references
     }
 }
 
 // MARK: - Chat Message
 
 public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
+    /// Identity of this answer attempt; nil for legacy messages, never inferred from the session selection.
+    public var modelSnapshot: TurnModelSnapshot?
     public var providerTurn: ProviderTurnHistory?
     public private(set) var id: UUID
     public private(set) var role: Role
@@ -364,6 +544,7 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
     public let timestamp: Date
     /// User opt-out survives later rounds so automatic extraction cannot revisit it.
     public var memoryExcluded: Bool?
+    public var executionSpec: TurnExecutionSpec?
     /// 调度执行轨迹（仅助手消息，可选字段兼容旧数据）
     public var trace: [DispatcherTraceEntry]?
     /// 本轮消耗的 Token 总数（仅助手消息；可选字段兼容旧数据）
@@ -393,6 +574,10 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
     public var taskRun: ProductTaskIdentity?
     /// A copied answer is context, not another execution of its source task.
     public var sourceTaskRunID: UUID?
+    /// 结构化错误类型（仅错误消息，可选字段兼容旧数据）
+    public var errorKind: ChatErrorKind?
+    /// 随消息附带的结构化资料引用芯片（可选字段兼容旧数据）
+    public var references: [ChatMessageReference]?
 
     public init(
         id: UUID = UUID(),
@@ -413,7 +598,10 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
         completion: TaskCompletionAssessment? = nil,
         taskRun: ProductTaskIdentity? = nil,
         sourceTaskRunID: UUID? = nil,
-        memoryExcluded: Bool? = nil
+        memoryExcluded: Bool? = nil,
+        executionSpec: TurnExecutionSpec? = nil,
+        errorKind: ChatErrorKind? = nil,
+        references: [ChatMessageReference]? = nil
     ) {
         self.id = id
         self.role = role
@@ -434,6 +622,9 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
         self.taskRun = taskRun
         self.sourceTaskRunID = sourceTaskRunID
         self.memoryExcluded = memoryExcluded
+        self.executionSpec = executionSpec
+        self.errorKind = errorKind
+        self.references = references
     }
 
     public var excludesRoundFromMemory: Bool {
@@ -482,7 +673,7 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
 
     /// 将运行中的助手消息转为可恢复的错误消息：保持身份与已有正文，错误附在末尾。
     /// 前台与 daemon 共用，确保失败后仍能按原消息 ID 落盘和重试。
-    public func appendingError(_ errorText: String) -> ChatMessage {
+    public func appendingError(_ errorText: String, kind: ChatErrorKind? = nil) -> ChatMessage {
         let updatedContent = content.isEmpty
             ? errorText
             : content + "\n\n⚠️ " + errorText
@@ -492,16 +683,19 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
         replacement.providerTurn = nil
         replacement.runStatus = .failed
         replacement.completion = nil
+        replacement.errorKind = kind
         if var versions = replacement.variations,
            activeVariationIndex >= 0,
            activeVariationIndex < versions.count {
             versions[activeVariationIndex].content = updatedContent
             versions[activeVariationIndex].providerTurn = nil
+            versions[activeVariationIndex].modelSnapshot = modelSnapshot
             versions[activeVariationIndex].thoughts = thoughts
             versions[activeVariationIndex].reasoningTokenUsage = reasoningTokenUsage
             versions[activeVariationIndex].trace = trace
             versions[activeVariationIndex].runStatus = .failed
             versions[activeVariationIndex].contextReport = contextReport
+            versions[activeVariationIndex].errorKind = kind
             replacement.variations = versions
         }
         return replacement
@@ -510,10 +704,10 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
     // MARK: Codable（旧数据兼容：新增字段缺省解码）
 
     enum CodingKeys: String, CodingKey {
-        case id, role, content, timestamp, memoryExcluded
+        case id, role, content, timestamp, memoryExcluded, executionSpec
         case trace, tokenCount, inputTokens, outputTokens, thoughts, reasoningTokenUsage, attachments
         case variations, activeVariationIndex, runStatus, contextReport, completion
-        case taskRun, sourceTaskRunID, providerTurn
+        case taskRun, sourceTaskRunID, providerTurn, modelSnapshot, errorKind, references
     }
 
     public init(from decoder: Decoder) throws {
@@ -523,6 +717,7 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
         content = try c.decode(String.self, forKey: .content)
         timestamp = try c.decode(Date.self, forKey: .timestamp)
         memoryExcluded = try c.decodeIfPresent(Bool.self, forKey: .memoryExcluded)
+        executionSpec = try c.decodeIfPresent(TurnExecutionSpec.self, forKey: .executionSpec)
         trace = try c.decodeIfPresent([DispatcherTraceEntry].self, forKey: .trace)
         tokenCount = try c.decodeIfPresent(Int.self, forKey: .tokenCount)
         inputTokens = try c.decodeIfPresent(Int.self, forKey: .inputTokens)
@@ -537,6 +732,9 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
         taskRun = try c.decodeIfPresent(ProductTaskIdentity.self, forKey: .taskRun)
         sourceTaskRunID = try c.decodeIfPresent(UUID.self, forKey: .sourceTaskRunID)
         providerTurn = try c.decodeIfPresent(ProviderTurnHistory.self, forKey: .providerTurn)
+        modelSnapshot = try c.decodeIfPresent(TurnModelSnapshot.self, forKey: .modelSnapshot)
+        errorKind = try c.decodeIfPresent(ChatErrorKind.self, forKey: .errorKind)
+        references = try c.decodeIfPresent([ChatMessageReference].self, forKey: .references)
         let decodedIndex = try c.decodeIfPresent(Int.self, forKey: .activeVariationIndex) ?? 0
         // 越界序号（异常数据）回落 0
         if let variations, !variations.isEmpty {

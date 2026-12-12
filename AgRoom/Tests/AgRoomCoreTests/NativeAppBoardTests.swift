@@ -5,7 +5,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Native app sliding boards", .serialized)
+@Suite("Native app sliding boards", .serialized, .appKitHost)
 struct NativeAppBoardTests {
     private func tutorial() throws -> NativeAppBoard {
         try JSONDecoder().decode(NativeAppBoard.self, from: Data(#"{"columns":4,"rows":5,"persistent":true,"pieces":[{"id":"cao","labelKey":"cao","x":1,"y":0,"width":2,"height":2}],"goal":{"piece":"cao","x":1,"y":3}}"#.utf8))

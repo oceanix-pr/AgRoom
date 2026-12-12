@@ -12,25 +12,33 @@ struct MarkdownRichBlock: View {
     var typography = ReadingTypography()
     @State private var showingImage = false
     @State private var showingSource = false
+    @State private var copiedSource = false
 
     private var isDiagram: Bool { language.lowercased() == "mermaid" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let resource {
-                HStack(spacing: 12) {
+                HStack(spacing: 8) {
                     if !isImage {
-                        Button(L.string("common.copy")) { copySource() }
+                        Button { copySource() } label: {
+                            Label(
+                                L.string(copiedSource ? "common.copied" : "common.copy"),
+                                systemImage: copiedSource ? "checkmark" : "doc.on.doc"
+                            )
+                            .foregroundStyle(copiedSource ? Color.green : NavigationAppearance.supportingText)
+                        }
+                        .buttonStyle(HoverHighlightButtonStyle())
                         Button(L.string("md.resource.source")) { showingSource.toggle() }
+                            .buttonStyle(HoverHighlightButtonStyle())
                     }
                     Spacer(minLength: 0)
                     Button { showingImage = true } label: {
                         Label(L.string("md.resource.expand"), systemImage: "arrow.up.left.and.arrow.down.right")
                     }
+                    .buttonStyle(HoverHighlightButtonStyle())
                 }
-                .buttonStyle(.plain)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(MeetTypography.secondary)
 
                 Button { showingImage = true } label: {
                     MarkdownResourceImage(image: resource.displayImage, fillsWidth: isDiagram)
@@ -64,6 +72,11 @@ struct MarkdownRichBlock: View {
     private func copySource() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(source, forType: .string)
+        copiedSource = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1500))
+            copiedSource = false
+        }
     }
 }
 
@@ -109,8 +122,7 @@ struct MarkdownResourcePreview: View {
                                 showsDocumentScales: true)
         }
         .padding(16)
-        .frame(minWidth: 480, idealWidth: 1_000, maxWidth: .infinity, minHeight: 320, idealHeight: 720, maxHeight: .infinity)
-        .background(SheetResizeEnabler())
+        .resizableSheet(minWidth: 480, idealWidth: 1_000, minHeight: 320, idealHeight: 720)
     }
 
     private func copyImage() {

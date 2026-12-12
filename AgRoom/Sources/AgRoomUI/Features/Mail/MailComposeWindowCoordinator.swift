@@ -121,6 +121,7 @@ final class MailComposeWindowCoordinator: NSObject, NSWindowDelegate {
         )
         window.identifier = AgRoomWindowIdentifier.mailCompose
         window.title = Self.windowTitle(kind: draft.composeKind, subject: draft.subject, attribution: viewModel.attribution)
+        window.subtitle = L.string(spaceScope.space.nameKey)
         window.minSize = NSSize(width: 640, height: 480)
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed

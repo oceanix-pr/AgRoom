@@ -667,7 +667,7 @@ struct UsageDashboardQueryTests {
     }
 }
 
-@Suite("Native usage dashboard rendering", .serialized)
+@Suite("Native usage dashboard rendering", .serialized, .appKitHost)
 struct UsageDashboardRenderingTests {
     @MainActor @Test("The dashboard renders narrow and wide layouts in three languages, both appearances and larger interface text")
     func dashboardRendering() async throws {

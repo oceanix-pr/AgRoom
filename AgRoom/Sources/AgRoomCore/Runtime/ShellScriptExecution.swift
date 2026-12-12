@@ -51,26 +51,47 @@ extension ShellRunTool {
         return ruleStore.add(drafts, origin: scriptText(of: argumentsJSON))
     }
 
-    /// 硬确认：高风险命令与无头上下文逐次必问，无视本轮授权
     func requiresHardConfirmation(argumentsJSON: String) -> Bool {
-        if executionMode(ToolArguments.parse(argumentsJSON)) != "sandbox" { return true }
-        if approvalPolicy == .confirmEveryTime { return true }
-        if approvalPolicy == .scopedBackground && !isReadOnlyCommand(argumentsJSON: argumentsJSON) { return true }
-        let args = ToolArguments.parse(argumentsJSON)
-        if let mode = args["output_mode"] as? String, ["overwrite", "append"].contains(mode) { return true }
-        guard let command = scopedReadOnlyCommand(args) else { return true }
-        // A grep pattern or literal sed filename can contain a high-risk verb.
-        if command.executable == "/usr/bin/grep" || command.executable == "/usr/bin/sed" { return false }
-        return Self.isHighRisk(Self.commandTokens(args)?.joined(separator: " ") ?? scriptText(of: argumentsJSON))
+        requiredReason(for: argumentsJSON) != nil
     }
 
-    /// 硬确认原因（UI 据此本地化展示，说明「为什么不能本轮允许」）
     func hardConfirmationReason(argumentsJSON: String) -> ConfirmationRequirement.HardReason {
-        if executionMode(ToolArguments.parse(argumentsJSON)) != "sandbox" { return .hostExecution }
-        if approvalPolicy == .confirmEveryTime || approvalPolicy == .scopedBackground { return .headlessContext }
+        requiredReason(for: argumentsJSON, explainUnverified: true) ?? .unspecified
+    }
+
+    private func requiredReason(for argumentsJSON: String, explainUnverified: Bool = false) -> ConfirmationRequirement.HardReason? {
         let args = ToolArguments.parse(argumentsJSON)
-        if let mode = args["output_mode"] as? String, ["overwrite", "append"].contains(mode) { return .irreversible }
-        return Self.isHighRisk(Self.commandTokens(args)?.joined(separator: " ") ?? scriptText(of: argumentsJSON)) ? .highRiskCommand : .directoryWrite
+        guard executionMode(args) == "sandbox" else { return .hostExecution }
+        if let raw = args["output_mode"] as? String, let mode = ShellFileRedirection.Mode(rawValue: raw) {
+            switch mode {
+            case .overwrite: return .outputOverwrite
+            case .append: return .outputAppend
+            case .create: break
+            }
+        }
+        if approvalPolicy == .confirmEveryTime { return .headlessContext }
+        if approvalPolicy == .scopedBackground && !isReadOnlyCommand(argumentsJSON: argumentsJSON) { return .headlessContext }
+        if let plan = limitedPlan(args) { return plan.requiresManualReview ? .highRiskCommand : nil }
+        guard let command = scopedReadOnlyCommand(args) else {
+            // This branch is always hard. Resolving the display label is unnecessary for policy checks.
+            return explainUnverified ? unverifiedReason(args, source: argumentsJSON) : .readOnlyUnverified
+        }
+        // Only a verified grep/sed can exempt a literal pattern or filename from the verb check.
+        if command.executable == "/usr/bin/grep" || command.executable == "/usr/bin/sed" { return nil }
+        return Self.isHighRisk(Self.commandTokens(args)?.joined(separator: " ") ?? scriptText(of: argumentsJSON)) ? .highRiskCommand : nil
+    }
+
+    private func unverifiedReason(_ args: [String: Any], source: String) -> ConfirmationRequirement.HardReason {
+        let tokens = Self.commandTokens(args)
+        if Self.isHighRisk(tokens?.joined(separator: " ") ?? scriptText(of: source)) { return .highRiskCommand }
+        // The executor requests a writable cwd. Only label
+        // familiar system file utilities by resolved identity; never infer writes from argv text.
+        if let program = tokens?.first, let cwd = resolvedWorkingDirectory(for: args),
+           let executable = Self.resolveExecutable(program, workingDirectory: URL(fileURLWithPath: cwd)),
+           ["/bin/cp", "/bin/mv", "/bin/rm", "/bin/mkdir", "/bin/rmdir", "/bin/chmod", "/usr/bin/touch"].contains(executable.path) {
+            return .directoryWrite
+        }
+        return .readOnlyUnverified
     }
 
     /// 可信执行摘要：按实际解析结果披露读取/写入/产物范围与联网、子进程能力。
@@ -109,7 +130,20 @@ extension ShellRunTool {
                 executionDetails: details
             )
         }
-        let readOnly = scopedReadOnlyCommand(args) != nil
+        let limited = limitedPlan(args)
+        if let limited, limited.profile == .mkdir {
+            return ToolApprovalPresentation(executionKind: .fileMutation,
+                resourceAccess: .init(writable: limited.writes, verified: true),
+                network: .init(allowed: false), childProcesses: .init(allowed: false),
+                reasonCode: "file_mutation", constraintSources: ["space", "sessionWorkspace", "mode"],
+                executionDetails: details)
+        }
+        if let limited, limited.profile == .python {
+            details.append("interpreter=" + limited.executable)
+            details.append("flags=-I -B -S")
+        }
+        let command = scopedReadOnlyCommand(args)
+        let readOnly = command != nil || limited?.profile == .python
         var outputs: [String] = []
         for key in ["stdout_file", "stderr_file"] {
             guard let value = args[key] as? String, !value.isEmpty else { continue }
@@ -117,7 +151,7 @@ extension ShellRunTool {
                 : URL(fileURLWithPath: cwd).appendingPathComponent(value)
             outputs.append(url.standardizedFileURL.path)
         }
-        var readable = [cwd] + additionalReadRoots(scopedReadOnlyCommand(args), in: URL(fileURLWithPath: cwd)).map(\.path)
+        var readable = [cwd] + additionalReadRoots(command, in: URL(fileURLWithPath: cwd)).map(\.path)
         if let stdin = args["stdin_file"] as? String, !stdin.isEmpty {
             let url = stdin.hasPrefix("/") ? URL(fileURLWithPath: stdin)
                 : URL(fileURLWithPath: cwd).appendingPathComponent(stdin)
@@ -136,7 +170,8 @@ extension ShellRunTool {
             ),
             network: .init(allowed: false),
             childProcesses: .init(allowed: false),
-            reasonCode: readOnly && outputs.isEmpty ? "sandbox_read_only" : "sandbox_command",
+            reasonCode: limited?.profile == .python ? "shell_python" :
+                (readOnly && outputs.isEmpty ? "sandbox_read_only" : "sandbox_command"),
             constraintSources: ["space", "sessionWorkspace", "executor"],
             executionDetails: details
         )
@@ -183,7 +218,7 @@ extension ShellRunTool {
     /// 高风险命令分级判定：命中即逐次硬确认（无视本轮授权）。
     /// 分级而非纯子串匹配——只读动词读取系统路径不再误报（如 `ls /private/tmp`），
     /// 破坏性动词只有在目标落在系统路径时才升级为硬确认。
-    /// 无法可靠识别的复杂脚本仍走普通确认（`requiresConfirmation` 恒为 true），不自动视为只读
+    /// 此检查只标记高风险语法；未通过静态只读核验的命令仍需硬确认。
     static func isHighRisk(_ script: String) -> Bool {
         let lowered = script.lowercased()
 
@@ -223,7 +258,7 @@ extension ShellRunTool {
             }
         }
 
-        // 三、其余（只读动词读系统路径、复杂脚本）→ 普通确认，不升级为硬确认
+        // 未命中高风险语法并不等同于已证明只读。
         return false
     }
 
@@ -415,10 +450,27 @@ extension ShellRunTool {
             throw ToolExecutionFailure(message: "Sandbox execution requires one executable command with literal arguments and a verified working directory. No pipes, redirection, expansion or background jobs were executed. Use file/Python tools for processing; do not retry a sandbox denial with host mode.")
         }
         guard ScriptSandbox.permitsProjectRoot(URL(fileURLWithPath: path)) else { throw ScriptIsolationError.invalidScope }
+        let limited = limitedPlan(args)
         if let authorizationKey {
-            guard executionAuthorizationKey(argumentsJSON: argumentsJSON) == authorizationKey else {
+            let current = limited?.identity(argumentsJSON, space: space) ?? executionAuthorizationKey(argumentsJSON: argumentsJSON)
+            guard authorizationKey == current, !authorizationKey.hasPrefix("shell-limited#") || limited != nil else {
                 throw ToolExecutionFailure(message: "The approved command changed. Nothing was executed; request a fresh approval.")
             }
+        }
+        if let limited {
+            guard limited.directory.canonicalPath == path,
+                  limited.profile == .python || limited.executable == invocation.executable.path,
+                  limited.directory.matches(URL(fileURLWithPath: path)) else { throw ScriptIsolationError.invalidScope }
+            if limited.profile == .mkdir {
+                guard !readOnlyRequired, let service = fileAreaService, let target = limited.writes.first else {
+                    throw ScriptIsolationError.invalidScope
+                }
+                try Task.checkCancellation()
+                _ = try service.createDirectory(at: target, parents: invocation.arguments.first == "-p", exactTarget: true)
+                return "execution mode: managed mkdir\nworking dir: \(path); exit code: 0"
+            }
+        } else if args["read_only_workspace"] as? Bool == true {
+            throw ScriptIsolationError.invalidScope
         }
         let runner: ScriptAppSandbox?
         switch sandboxBackend {
@@ -443,14 +495,30 @@ extension ShellRunTool {
         let directory = URL(fileURLWithPath: path)
         // 静态只读程序即使重定向输出，也只获工作目录读取；输出由宿主按目标发布。
         let verifiedCommand = scopedReadOnlyCommand(args)
-        let readOnly = verifiedCommand != nil
+        if let limited, limited.profile == .create {
+            guard verifiedCommand?.executable == limited.executable,
+                  [path] + additionalReadRoots(verifiedCommand, in: directory).map(\.path) == limited.reads else {
+                throw ScriptIsolationError.invalidScope
+            }
+        }
+        let readOnly = verifiedCommand != nil || limited?.profile == .python
         if readOnlyRequired && (!readOnly || ShellFileRedirection.isRequested(args)) {
             throw ToolExecutionFailure(message: "The requested command no longer passes the sandbox read-only policy; nothing was executed.")
         }
         var environment = ["PATH": Self.hardenedSearchPath, "HOME": home.path, "TMPDIR": temporary.path,
                            "LANG": "en_US.UTF-8", "AGROOM_SPACE_DIR": path]
         var arguments = invocation.arguments
-        if let command = verifiedCommand {
+        if let limited, let code = limited.code {
+            guard let runner, runner.identifier == "com.agroom.runner.\(space.rawValue)" else {
+                throw ScriptIsolationError.unavailable
+            }
+            // Pass the exact reviewed UTF-8 source, never re-open the script by name.
+            arguments = ["-I", "-B", "-S", "-c", code]
+            if let file = limited.file {
+                let bootstrap = "import sys; __file__ = sys.argv[1]; source = sys.argv[2]; sys.argv = [__file__]; exec(compile(source, __file__, 'exec'))"
+                arguments = ["-I", "-B", "-S", "-c", bootstrap, file, code]
+            }
+        } else if let command = verifiedCommand {
             arguments = command.injectedPrefix + command.arguments + command.injectedSuffix
             if command.needsRepositoryCeiling {
                 environment["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -468,9 +536,14 @@ extension ShellRunTool {
         }
         let io = try ShellFileRedirection.isRequested(args)
             ? ShellFileRedirection(args: args, directory: directory, denied: denied) : nil
+        if let limited {
+            guard (io?.destinations.map { $0.url.path } ?? []) == limited.writes,
+                  io == nil || io?.mode == .create else { throw ScriptIsolationError.invalidScope }
+        }
         let writes = [home, temporary] + (readOnly ? [] : [directory])
         let extraReads = additionalReadRoots(verifiedCommand, in: directory)
-        var plan = ScriptExecutionPlan(executable: verifiedCommand.map { URL(fileURLWithPath: $0.executable) } ?? invocation.executable, arguments: arguments, directory: directory,
+        let executable = (limited?.executable ?? verifiedCommand?.executable).map { URL(fileURLWithPath: $0) } ?? invocation.executable
+        var plan = ScriptExecutionPlan(executable: executable, arguments: arguments, directory: directory,
             environment: environment, timeout: timeout,
             sandbox: ScriptSandbox(readRoots: [directory, run] + extraReads + PythonExecutor.systemReadRoots,
                 writeRoots: writes, deniedRoots: denied))
@@ -486,6 +559,10 @@ extension ShellRunTool {
             request = try plan.request(label: "shell_run", outputLimit: Self.maxOutputLength, mergeStandardError: true)
         }
         let observation = try await ShellArtifactObservation.prepare(directory: directory, args: args, denied: denied, readOnly: readOnly)
+        if let limited {
+            guard limited.directory.matches(directory),
+                  limited.profile != .python || Self.verifiedPython(limited) else { throw ScriptIsolationError.invalidScope }
+        }
         let result = await ChildProcessRunner.run(request)
         let discovered = try await observedArtifacts(observation, result: result, directory: path, timeout: timeout)
         if result.outcome.isCancelled { throw CancellationError() }
@@ -499,7 +576,7 @@ extension ShellRunTool {
             var files: [URL] = []
             var publicationError: (any Error)?
             var published = ""
-            do { published = try io.publish(captured, didPublish: { files.append($0) }) }
+            do { published = try io.publish(captured, expectedRoot: limited?.directory, didPublish: { files.append($0) }) }
             catch { publicationError = error }
             try await ToolArtifactCapture.recordAll(files, root: directory)
             if let publicationError { throw publicationError }

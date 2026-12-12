@@ -20,6 +20,7 @@ struct QueuedMessagesCard: View {
     let onSendImmediately: (UUID) -> Void
 
     @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 折叠时显示的最大行数（超出折叠为「还有 N 条」）
     private static let collapsedRows = 6
 
@@ -38,11 +39,11 @@ struct QueuedMessagesCard: View {
             }
             if items.count > Self.collapsedRows && !expanded {
                 Button {
-                    withAnimation(.snappy) { expanded = true }
+                    withAccessibleAnimation(.snappy, reduceMotion: reduceMotion) { expanded = true }
                 } label: {
                     Text(L.format("chat.queue.more", items.count - Self.collapsedRows))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(MeetTypography.caption)
+                        .foregroundStyle(NavigationAppearance.supportingText)
                 }
                 .buttonStyle(.plain)
             }
@@ -61,7 +62,7 @@ struct QueuedMessagesCard: View {
     private var header: some View {
         HStack(spacing: 6) {
             Image(systemName: "clock.arrow.circlepath")
-                .font(.caption)
+                .meetIcon(.inline)
                 .foregroundStyle(.secondary)
             Text(L.string(items.isEmpty && immediateItem != nil ? "chat.send.immediate" : "chat.queue.title"))
                 .font(.caption.weight(.medium))
@@ -78,8 +79,8 @@ struct QueuedMessagesCard: View {
                     .lineLimit(1)
             } else if isRunning {
                 Text(L.string("chat.queue.auto_hint"))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .font(MeetTypography.caption)
+                    .foregroundStyle(NavigationAppearance.supportingText)
                     .lineLimit(1)
             }
             if !isRunning {
@@ -103,22 +104,22 @@ struct QueuedMessagesCard: View {
             // 队头标记（冻结态下一条即将发出的就是它；运行中由头部提示自动语义）
             if isImmediate {
                 Image(systemName: "bolt.fill")
-                    .font(.caption2)
+                    .meetIcon(.micro, weight: .regular)
                     .foregroundStyle(Color.accentColor)
                     .frame(width: 28)
                     .accessibilityLabel(L.string("chat.send.immediate"))
             } else if isFirst && !isRunning {
                 Text(L.string("chat.queue.next"))
-                    .font(.system(size: 9, weight: .medium))
+                    .font(MeetTypography.caption.weight(.medium))
                     .foregroundStyle(Color.accentColor)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.accentColor.opacity(0.12)))
             } else {
                 Image(systemName: "text.alignleft")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 28, alignment: .center)
+                    .meetIcon(.micro, weight: .regular)
+                    .foregroundStyle(NavigationAppearance.supportingText)
+                    .frame(width: MeetLayout.rowActionSize, alignment: .center)
             }
             Text(displayText(item))
                 .font(.caption)
@@ -138,7 +139,7 @@ struct QueuedMessagesCard: View {
                 onRemove(item.id)
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.caption)
+                    .meetIcon(.inline)
                     .foregroundStyle(.tertiary)
             }
             .buttonStyle(.plain)
@@ -269,6 +270,7 @@ struct InterruptedConfirmationCard: View {
     let hasSavedSteps: Bool
     let onViewSteps: () -> Void
     let onEndWaiting: () -> Void
+    var onEndAndContinueDraft: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -298,6 +300,11 @@ struct InterruptedConfirmationCard: View {
                         .accessibilityIdentifier("chat.interrupted.view_steps")
                 }
                 Spacer(minLength: 8)
+                if hasSavedSteps, let onEndAndContinueDraft {
+                    Button(L.string("chat.interrupted.continue_draft"), action: onEndAndContinueDraft)
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("chat.interrupted.continue_draft")
+                }
                 Button(L.string("chat.interrupted.end_waiting"), action: onEndWaiting)
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("chat.interrupted.end_waiting")
@@ -317,6 +324,7 @@ struct InterruptedQuestionCard: View {
     let hasSavedSteps: Bool
     let onViewSteps: () -> Void
     let onEndWaiting: () -> Void
+    var onEndAndContinueDraft: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -352,6 +360,11 @@ struct InterruptedQuestionCard: View {
                         .accessibilityIdentifier("chat.interrupted.view_steps")
                 }
                 Spacer(minLength: 8)
+                if hasSavedSteps, let onEndAndContinueDraft {
+                    Button(L.string("chat.interrupted.continue_draft"), action: onEndAndContinueDraft)
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("chat.interrupted.continue_draft")
+                }
                 Button(L.string("chat.interrupted.end_waiting"), action: onEndWaiting)
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("chat.interrupted.end_waiting")
@@ -387,7 +400,10 @@ struct ConfirmationCard: View {
     @ViewBuilder
     var body: some View {
         if let presentation = pending.requirement?.presentation {
-            if ["browser_navigation", "browser_query", "browser_control", "browser_fill", "browser_action"].contains(presentation.reasonCode) {
+            if let approval = presentation.interaction, pending.toolName.hasPrefix("computer_") {
+                ComputerApprovalCard(pending: pending, approval: approval, onDecision: onDecision)
+                    .id(pending.approvalID ?? pending.messageId)
+            } else if ["browser_navigation", "browser_query", "browser_control", "browser_fill", "browser_action"].contains(presentation.reasonCode) {
                 BrowserApprovalCard(pending: pending, presentation: presentation, onDecision: onDecision)
                     .id(pending.approvalID ?? pending.messageId)
             } else if presentation.documentation != nil {
@@ -401,12 +417,30 @@ struct ConfirmationCard: View {
         }
     }
 
+    /// 高风险或硬确认操作禁用默认回车放行，防止用户打字/切回窗口时误按回车批准不可逆写入或删除。
+    static func allowsDefaultReturnApproval(isHard: Bool, previewKind: FileChangePreview.Kind?) -> Bool {
+        !isHard && previewKind != .delete
+    }
+
+    private var isHighRiskLegacy: Bool {
+        isHard || pending.changePreview?.kind == .delete
+    }
+
+    private var legacyCardTint: Color {
+        isHighRiskLegacy ? .red : .orange
+    }
+
     private var legacyCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(L.string("chat.confirm.title"), systemImage: "exclamationmark.shield")
+            Label(
+                L.string("chat.confirm.title"),
+                systemImage: isHighRiskLegacy ? "exclamationmark.shield.fill" : "exclamationmark.shield"
+            )
                 .font(.subheadline)
                 .fontWeight(.semibold)
-                .foregroundColor(.orange)
+                .foregroundColor(legacyCardTint)
+
+            legacyRiskBadgesRow
 
             if let source = requirement.presentation?.documentation,
                let alias = source.skillAlias, let description = source.skillDescription {
@@ -445,7 +479,7 @@ struct ConfirmationCard: View {
             }
 
             if let reason = requirement.autoReviewReason,
-               requirement.hardReason == nil || !["hard_confirmation", "host_execution", "directory_write", "high_risk_command", "irreversible"].contains(reason) {
+               requirement.hardReason == nil || (reason != "hard_confirmation" && reason != requirement.hardReason?.manualReviewCode) {
                 Text(Self.autoReviewReasonText(reason))
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -528,24 +562,76 @@ struct ConfirmationCard: View {
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Button(L.string("chat.confirm.approve_once")) {
-                    onDecision(.approveOnce)
+                if Self.allowsDefaultReturnApproval(isHard: isHard, previewKind: pending.changePreview?.kind) {
+                    Button(L.string("chat.confirm.approve_once")) {
+                        onDecision(.approveOnce)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                } else {
+                    Button(L.string("chat.confirm.approve_once")) {
+                        onDecision(.approveOnce)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(isHighRiskLegacy ? .red : nil)
                 }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
             }
         }
         .padding(12)
         .background(
             RoundedRectangle(cornerRadius: 10)
-                .fill(Color.orange.opacity(0.08))
+                .fill(legacyCardTint.opacity(0.08))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.orange.opacity(0.4), lineWidth: 1)
+                .stroke(legacyCardTint.opacity(0.4), lineWidth: 1)
         )
         .padding(.horizontal, 16)
         .padding(.bottom, 6)
+    }
+
+    @ViewBuilder
+    private var legacyRiskBadgesRow: some View {
+        let preview = pending.changePreview
+        if isHard || preview != nil {
+            HStack(spacing: 6) {
+                if let preview {
+                    let badgeInfo: (icon: String, key: String, tint: Color) = switch preview.kind {
+                    case .delete: ("trash", "chat.confirm.badge.delete", .red)
+                    case .create: ("doc.badge.plus", "chat.confirm.badge.create", .orange)
+                    case .overwrite: ("pencil.line", "permissions.badge.write", .orange)
+                    case .move, .rename: ("arrow.right.doc.on.clipboard", "chat.confirm.badge.move", .orange)
+                    case .copy: ("doc.on.doc", "chat.confirm.badge.copy", .blue)
+                    case .mkdir: ("folder.badge.plus", "chat.confirm.badge.mkdir", .blue)
+                    }
+                    legacyRiskBadge(icon: badgeInfo.icon, text: L.string(badgeInfo.key), tint: badgeInfo.tint)
+                    if let added = preview.addedLines, let removed = preview.removedLines, (added > 0 || removed > 0) {
+                        HStack(spacing: 4) {
+                            if added > 0 { Text("+\(added)").foregroundStyle(.green) }
+                            if removed > 0 { Text("−\(removed)").foregroundStyle(.red) }
+                        }
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.1), in: Capsule())
+                    }
+                }
+                if isHard {
+                    legacyRiskBadge(icon: "lock.shield", text: L.string("chat.confirm.badge.hard"), tint: .red)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func legacyRiskBadge(icon: String, text: String, tint: Color) -> some View {
+        Label(text, systemImage: icon)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.12), in: Capsule())
     }
 
     /// 「始终允许 …」按钮文案：单条前缀直接展示；多条列出（最多 3 条）并给出总数
@@ -574,10 +660,14 @@ struct ConfirmationCard: View {
         case .headlessContext: return L.string("chat.confirm.hard_reason.headless")
         case .highRiskCommand: return L.string("chat.confirm.hard_reason.high_risk")
         case .directoryWrite: return L.string("chat.confirm.hard_reason.directory_write")
+        case .readOnlyUnverified: return L.string("chat.confirm.hard_reason.read_only_unverified")
+        case .outputOverwrite: return L.string("chat.confirm.hard_reason.output_overwrite")
+        case .outputAppend: return L.string("chat.confirm.hard_reason.output_append")
         case .hostExecution: return L.string("chat.confirm.hard_reason.host_execution")
         case .pageMutationScript: return L.string("chat.confirm.hard_reason.page_mutation")
         case .arbitraryScript: return L.string("chat.confirm.hard_reason.arbitrary_script")
         case .browserAction: return L.string("browser.approval.action_help")
+        case .desktopInteraction: return L.string("computer.help")
         case .irreversible: return L.string("chat.confirm.hard_reason.irreversible")
         case .unspecified: return L.string("chat.confirm.hard_reason.unspecified")
         }
@@ -585,6 +675,8 @@ struct ConfirmationCard: View {
 
     static func autoReviewReasonText(_ reason: String) -> String {
         if reason == "auto_review_disabled" { return L.string("chat.autoReview.reason.disabled") }
+        if reason == ConfirmationRequirement.HardReason.outputOverwrite.manualReviewCode { return hardReasonText(.outputOverwrite) }
+        if reason == ConfirmationRequirement.HardReason.outputAppend.manualReviewCode { return hardReasonText(.outputAppend) }
         let known: Set<String> = ["disabled", "hard_confirmation", "not_eligible", "unverified_shell",
                                   "code_execution", "browser_action", "external_effect", "file_mutation",
                                   "internal_confirmation", "unverified_scope", "missing_path", "unresolved_path",

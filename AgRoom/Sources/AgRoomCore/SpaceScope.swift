@@ -33,6 +33,10 @@ public struct SpaceScope {
         try await hub.makeActiveProvider(for: space, source: source, sessionID: sessionID, dataPolicy: dataPolicy)
     }
 
+    public func makeAuxiliaryProvider(source: String, sessionID: UUID? = nil, dataPolicy: TaskDataPolicy = .configuredServices) async throws -> CloudProvider? {
+        try await hub.makeAuxiliaryProvider(for: space, source: source, sessionID: sessionID, dataPolicy: dataPolicy)
+    }
+
     public func makeProductPreferencesService() -> ProductPreferencesService? {
         hub.makeProductPreferencesService(for: space)
     }

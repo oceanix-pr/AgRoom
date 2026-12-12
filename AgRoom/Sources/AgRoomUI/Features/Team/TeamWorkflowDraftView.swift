@@ -1,12 +1,19 @@
 import SwiftUI
 import AgRoomCore
 
+extension TeamRole {
+    @MainActor var displayName: String {
+        Self.selectable.contains(self) ? L.string("chat.arrange.role." + rawValue) : rawValue
+    }
+}
+
 extension TeamWorkflow {
     var symbol: String {
         switch self {
         case .parallel: "arrow.triangle.branch"
         case .pipeline: "arrow.right"
         case .review: "checkmark.bubble"
+        case .discussion: "bubble.left.and.bubble.right"
         case .custom: "point.3.connected.trianglepath.dotted"
         }
     }
@@ -26,7 +33,7 @@ struct TeamWorkflowDraftView: View {
     @State private var revisionRounds = 0
     @State private var statistics: [TeamExecutionStatistic] = []
     @State private var statisticsUnavailable = false
-    @AppStorage(DispatcherSettings.teamWritesEnabledKey) private var teamWrites = false
+    @AppStorage(DispatcherSettings.teamWritesEnabledKey) private var teamWrites = true
     @State private var goal = ""
     @State private var acceptance = ""
     @State private var workspaceID: UUID?
@@ -43,6 +50,22 @@ struct TeamWorkflowDraftView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(L.string("team.create")).font(.title2.weight(.semibold))
+            if !teamEnabled {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(L.string("team.disabled.desc"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button(L.string("team.disabled.enable")) { teamEnabled = true }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Picker(L.string("team.workflow"), selection: $workflow) {
@@ -52,8 +75,11 @@ struct TeamWorkflowDraftView: View {
                         }
                     }
                     Text(workflow?.explanation ?? L.string("team.workflow.auto.desc")).font(.callout).foregroundStyle(.secondary)
-                    Stepper(L.format("team.auto.max_rounds", revisionRounds), value: $revisionRounds, in: 0...2).disabled(teamWrites)
-                    if teamWrites { Text(L.string("team.auto.readonly")).font(.caption).foregroundStyle(.secondary) }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle(L.string("settings.dispatcher.teamWrites"), isOn: $teamWrites)
+                        Stepper(L.format("team.auto.max_rounds", revisionRounds), value: $revisionRounds, in: 0...2).disabled(teamWrites)
+                        if teamWrites { Text(L.string("team.auto.readonly")).font(.caption).foregroundStyle(.secondary) }
+                    }
                     if !statistics.isEmpty {
                         DisclosureGroup(L.string("team.stats.title")) {
                             VStack(alignment: .leading, spacing: 5) {
@@ -83,7 +109,6 @@ struct TeamWorkflowDraftView: View {
                             .accessibilityLabel(L.string("team.acceptance"))
                         Text(L.format("team.create.limit", acceptance.count, 4_000)).font(.caption).foregroundStyle(.secondary)
                     }
-                    Toggle(L.string("settings.dispatcher.team"), isOn: $teamEnabled)
                     if enabledAgentCount == 0 {
                         Text(L.string("team.create.no_agents")).font(.callout).foregroundStyle(.secondary)
                         Button(L.string("nav.agents")) {
@@ -106,7 +131,7 @@ struct TeamWorkflowDraftView: View {
                     .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24).frame(width: 580, height: 650)
+        .padding(24).resizableSheet(minWidth: 540, idealWidth: 640, minHeight: 500, idealHeight: 660)
         .task {
             workspaces = WorkspaceRegistry.shared.workspaces(for: space)
             workspaceID = workspaces.first(where: \.isDefault)?.id ?? workspaces.first?.id
@@ -141,6 +166,8 @@ struct TeamWorkflowDraftView: View {
         let criteria = acceptance.trimmingCharacters(in: .whitespacesAndNewlines)
         if !criteria.isEmpty { draft += "\n\n" + L.string("team.acceptance") + ":\n" + criteria }
         dismiss()
-        ProductRoute.open(space: space, page: "chat", draft: draft, workspaceID: workspaceID)
+        // Advanced automatic revisions remain an automatic-planning request. A fixed team has no extra rounds.
+        ProductRoute.post(.init(space: space, page: "chat", draft: draft, workspaceID: workspaceID,
+                                suggestedWorkflow: revisionRounds == 0 ? workflow : nil))
     }
 }

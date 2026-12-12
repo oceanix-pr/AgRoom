@@ -45,6 +45,8 @@ public struct TeamRole: RawRepresentable, Codable, Hashable, Sendable {
     public static let analyst = TeamRole("analyst")
     public static let reviewer = TeamRole("reviewer")
     public static let synthesizer = TeamRole("synthesizer")
+    /// Host-defined choices for explicit assignments. Automatic plans may still carry descriptive roles.
+    public static let selectable: [TeamRole] = [.researcher, .analyst, .reviewer, .synthesizer]
 }
 
 // MARK: - Budget & Usage
@@ -188,6 +190,32 @@ struct TeamRevision: Codable, Sendable, Equatable {
 // MARK: - Plan
 
 /// 子任务规格：输入是上游产物引用，输出是可校验的结构，不是自由散文。
+/// A required source reference, not a file-access grant or a model-supplied extraction.
+public struct TeamInputFile: Codable, Sendable, Equatable {
+    public let path: String
+    public let sha256: String?
+    public init(path: String, sha256: String? = nil) { self.path = path; self.sha256 = sha256 }
+}
+
+/// Host-created immutable source evidence (UTF-8 text, PPTX, or PDF). Rebuilt on every explicit run, never trusted from a payload.
+public struct TeamPreparedInput: Codable, Sendable, Equatable {
+    public let path: String
+    public let sha256: String
+    public let content: String
+    public let parser: String
+    public let pageCount: Int?
+    public let visualPages: [Int]?
+
+    public init(path: String, sha256: String, content: String, parser: String, pageCount: Int? = nil, visualPages: [Int]? = nil) {
+        self.path = path
+        self.sha256 = sha256
+        self.content = content
+        self.parser = parser
+        self.pageCount = pageCount
+        self.visualPages = visualPages
+    }
+}
+
 public struct TeamSubtask: Codable, Sendable, Identifiable, Equatable {
     public let id: UUID
     public var title: String
@@ -196,8 +224,12 @@ public struct TeamSubtask: Codable, Sendable, Identifiable, Equatable {
     /// 可选：指定具体智体名/昵称；nil 时按 role 解析。
     public var assignee: String?
     public var assigneeID: UUID?
+    /// Optional for compatibility with pre-arrangement plans and persisted retries.
+    public var requiredSkill: String?
     public var requiredTools: [String]?
     public var requiredModel: String?
+    public var inputFiles: [TeamInputFile]?
+    public var preparedInputs: [TeamPreparedInput]?
     var selectionReason: TeamAssignment.Reason?
     public var runCondition: TeamBranchCondition?
     var repairMaterial: TeamRevision?
@@ -226,7 +258,8 @@ public struct TeamSubtask: Codable, Sendable, Identifiable, Equatable {
         assigneeID: UUID? = nil,
         requiredTools: [String]? = nil,
         requiredModel: String? = nil,
-        runCondition: TeamBranchCondition? = nil
+        runCondition: TeamBranchCondition? = nil,
+        inputFiles: [TeamInputFile]? = nil
     ) {
         self.id = id
         self.title = title
@@ -236,6 +269,7 @@ public struct TeamSubtask: Codable, Sendable, Identifiable, Equatable {
         self.assigneeID = assigneeID
         self.requiredTools = requiredTools
         self.requiredModel = requiredModel
+        self.inputFiles = inputFiles
         self.runCondition = runCondition
         self.dependsOn = dependsOn
         self.outputKind = outputKind
@@ -243,6 +277,14 @@ public struct TeamSubtask: Codable, Sendable, Identifiable, Equatable {
         self.maxSteps = maxSteps
         self.estimatedTokens = estimatedTokens
         self.writeScopes = writeScopes
+    }
+
+    /// Revision stages remain bound to the source version that produced the reviewed work.
+    var versionedInputFiles: [TeamInputFile] {
+        (inputFiles ?? []).enumerated().map { index, reference in
+            let observed = preparedInputs.flatMap { index < $0.count ? $0[index].sha256 : nil }
+            return TeamInputFile(path: reference.path, sha256: reference.sha256 ?? observed)
+        }
     }
 }
 
@@ -281,6 +323,10 @@ public struct TeamPlan: Codable, Sendable, Equatable {
     var reuseCheckpoint: TeamReuseCheckpoint?
     var sourceVersion: String?
     public var retryScope: TeamRetryScope? = nil
+    /// 发起该协作任务的主对话会话 ID（仅同空间跳转用；旧快照缺省为 nil）。
+    public var sourceSessionID: UUID? = nil
+    /// When true, mechanical issue ledger & mutual reviewer sign-off consensus is deterministically enforced.
+    public var requireConsensus: Bool? = nil
     var revision: TeamRevision?
 
     /// 模型提供的估算只作计划参考。合计无法表示时，任务板省略该数字。
@@ -411,6 +457,8 @@ public struct TeamSubtaskResult: Codable, Sendable, Equatable {
     public var openQuestions: [String]
     public var usage: TeamUsage
     public var assignment: TeamAssignment?
+    public var reviewIssues: [TeamReviewIssueDraft]?
+    public var reviewSignoff: TeamReviewSignoffDraft?
 
     public init(
         subtaskID: UUID,
@@ -419,7 +467,9 @@ public struct TeamSubtaskResult: Codable, Sendable, Equatable {
         artifacts: [TeamArtifactDraft] = [],
         evidence: [String] = [],
         openQuestions: [String] = [],
-        usage: TeamUsage = .zero
+        usage: TeamUsage = .zero,
+        reviewIssues: [TeamReviewIssueDraft]? = nil,
+        reviewSignoff: TeamReviewSignoffDraft? = nil
     ) {
         self.subtaskID = subtaskID
         self.outcome = outcome
@@ -428,6 +478,8 @@ public struct TeamSubtaskResult: Codable, Sendable, Equatable {
         self.evidence = evidence
         self.openQuestions = openQuestions
         self.usage = usage
+        self.reviewIssues = reviewIssues
+        self.reviewSignoff = reviewSignoff
     }
 }
 
@@ -446,6 +498,8 @@ public struct TeamSubtaskReport: Codable, Sendable, Equatable, Identifiable {
     public var assignment: TeamAssignment?
     public var reusedFromTaskID: UUID?
     public var observedAt: Date?
+    public var reviewIssues: [TeamReviewIssueDraft]?
+    public var reviewSignoff: TeamReviewSignoff?
 
     public init(
         id: UUID,
@@ -490,6 +544,8 @@ public struct TeamTaskReport: Codable, Sendable, Equatable {
     public var finalDeliverableSubtaskIDs: [UUID]?
     public var reuseInvalidated: Bool?
     public var budgetCheckpoint: ExecutionBudgetCheckpoint?
+    /// Deterministic mechanical consensus state (issue ledger + structured mutual sign-off).
+    public var consensus: TeamConsensusReport?
 
     public init(
         taskID: UUID,
@@ -535,12 +591,26 @@ public struct TeamTaskReport: Codable, Sendable, Equatable {
         if let estimatedTokens {
             lines.append("Estimated: \(estimatedTokens) tokens")
         }
-        let ordered = artifacts.filter { deliverableIDs.contains($0.subtaskID) }
-            + artifacts.filter { !deliverableIDs.contains($0.subtaskID) }
-        if !ordered.isEmpty {
-            lines.append("Artifact manifest (final deliverables first; team_read_artifact with task_id lists all):")
-            for artifact in ordered.prefix(12) {
-                lines.append("- \(artifact.id) [\(Self.shortened(artifact.kind, limit: 30))] \(Self.shortened(artifact.title, limit: 60))")
+        if let consensus {
+            let unresolved = consensus.issues.filter { ($0.status == .open || $0.status == .disputed) && $0.duplicateOf == nil }
+            let resolvedCount = consensus.issues.filter { $0.status == .resolved || $0.status == .wontFix || $0.duplicateOf != nil }.count
+            let approvedCount = consensus.signoffs.filter { $0.decision == .approved }.count
+            var severityParts: [String] = []
+            for severity in [TeamReviewIssue.Severity.blocking, .major, .minor, .nit] {
+                let count = unresolved.filter { $0.severity == severity }.count
+                if count > 0 { severityParts.append("\(count) \(severity.rawValue)") }
+            }
+            let severityNote = severityParts.isEmpty ? "" : " [\(severityParts.joined(separator: ", "))]"
+            lines.append(
+                "Consensus: \(consensus.status.rawValue) (issues: \(consensus.issues.count) total, "
+                    + "\(resolvedCount) resolved, \(unresolved.count) open/disputed\(severityNote); "
+                    + "signoffs: \(approvedCount)/\(consensus.signoffs.count) approved)"
+            )
+            if !consensus.blockingIssues.isEmpty {
+                lines.append("Consensus blockers:")
+                lines.append(contentsOf: consensus.blockingIssues.prefix(6).map {
+                    "- \(Self.shortened($0, limit: 300))"
+                })
             }
         }
         if let verification {
@@ -555,6 +625,20 @@ public struct TeamTaskReport: Codable, Sendable, Equatable {
                 })
             }
         }
+        let consensusBlockerSet = Set(consensus?.blockingIssues ?? [])
+        let distinctErrors = errors.filter { !consensusBlockerSet.contains($0) }
+        if !distinctErrors.isEmpty {
+            lines.append("Errors:")
+            lines.append(contentsOf: distinctErrors.prefix(8).map {
+                "- \(Self.shortened($0, limit: 300))"
+            })
+        }
+        if !openQuestions.isEmpty {
+            lines.append("Open questions:")
+            lines.append(contentsOf: openQuestions.prefix(8).map {
+                "- \(Self.shortened($0, limit: 300))"
+            })
+        }
         if !subtasks.isEmpty {
             lines.append("Subtask results:")
             for subtask in subtasks {
@@ -564,6 +648,14 @@ public struct TeamTaskReport: Codable, Sendable, Equatable {
                     line += " (error: \(Self.shortened(error, limit: 200)))"
                 }
                 lines.append(line)
+            }
+        }
+        let ordered = artifacts.filter { deliverableIDs.contains($0.subtaskID) }
+            + artifacts.filter { !deliverableIDs.contains($0.subtaskID) }
+        if !ordered.isEmpty {
+            lines.append("Artifact manifest (final deliverables first; team_read_artifact with task_id lists all):")
+            for artifact in ordered.prefix(12) {
+                lines.append("- \(artifact.id) [\(Self.shortened(artifact.kind, limit: 30))] \(Self.shortened(artifact.title, limit: 60))")
             }
         }
         let evidence = subtasks.flatMap(\.evidence)
@@ -585,29 +677,25 @@ public struct TeamTaskReport: Codable, Sendable, Equatable {
                 }
             }
         }
-        if !openQuestions.isEmpty {
-            lines.append("Open questions:")
-            lines.append(contentsOf: openQuestions.prefix(8).map {
-                "- \(Self.shortened($0, limit: 300))"
-            })
-        }
-        if !errors.isEmpty {
-            lines.append("Errors:")
-            lines.append(contentsOf: errors.prefix(8).map {
-                "- \(Self.shortened($0, limit: 300))"
-            })
-        }
-        lines.append(
+        let footerLines = [
             "Usage: \(usage.tokens) tokens "
                 + "(\(usage.inputTokens) in / \(usage.outputTokens) out), "
                 + "\(usage.toolCalls) tool calls, "
-                + String(format: "%.1fs", usage.duration)
-        )
-        lines.append("Note: only recorded artifacts and approved file-change receipts are evidence of completed work.")
-        let text = lines.joined(separator: "\n")
-        guard maxTotalCharacters > 0, text.count > maxTotalCharacters else { return text }
-        let end = text.index(text.startIndex, offsetBy: maxTotalCharacters)
-        return String(text[..<end]) + "\n… [team digest truncated]"
+                + String(format: "%.1fs", usage.duration),
+            "Note: only recorded artifacts and approved file-change receipts are evidence of completed work.",
+        ]
+        let footer = footerLines.joined(separator: "\n")
+        let body = lines.joined(separator: "\n")
+        let fullText = body + "\n" + footer
+        guard maxTotalCharacters > 0, fullText.count > maxTotalCharacters else { return fullText }
+        let truncationMarker = "\n… [team digest truncated]\n"
+        let availableBody = max(0, maxTotalCharacters - footer.count - truncationMarker.count)
+        guard availableBody > 0 else {
+            let end = fullText.index(fullText.startIndex, offsetBy: maxTotalCharacters)
+            return String(fullText[..<end]) + "\n… [team digest truncated]"
+        }
+        let end = body.index(body.startIndex, offsetBy: min(body.count, availableBody))
+        return String(body[..<end]) + truncationMarker + footer
     }
 
     private static func shortened(_ text: String, limit: Int) -> String {

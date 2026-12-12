@@ -2,6 +2,14 @@ import Foundation
 import CryptoKit
 
 extension DispatcherEngine {
+    public func discardTransientObservations() {
+        stateLock.withLock {
+            for i in _messages.indices where !_messages[i].images.isEmpty {
+                _messages[i].images.removeAll { $0.transientObservation }
+            }
+        }
+    }
+
 
     // MARK: - Loop
 
@@ -21,6 +29,7 @@ extension DispatcherEngine {
             attempt += 1
             // 流式开始标记：Sendable 闭包捕获用引用盒子（增量首达即置位）
             let startedBox = StreamStartedBox()
+            let visibleTextStartedBox = StreamStartedBox()
             let requestSentBox = StreamStartedBox()
             let observedUsage = ProviderAttemptUsage()
             var budgetReservation: BudgetReservation?
@@ -42,9 +51,11 @@ extension DispatcherEngine {
                 let legacyFullFace = toolCatalog != nil && stateLock.withLock { !ToolDisclosurePolicy.isDeferredReport(_requestReport.toolDisclosure) }
                 let fallbackFace = legacyFullFace ? toolDefinitions.filter { !ToolCatalog.navigation.contains($0.name) }
                     : stateLock.withLock { _restoredPublishedToolFace ?? publishedToolDefinitions }
-                let signedFace = stateLock.withLock { _signedToolFace } ?? fallbackFace
-                let requestTools = imageRequest ? [] : (requestMessages.contains { $0.continuation?.containsThinkingBlocks == true }
-                    ? signedFace : (tools ?? availableTools))
+                let arrangement = requestReport.executionSpec
+                let awaitingReceipt = arrangement.map { !$0.isResolved(by: trace) } ?? false
+                let signedFace = stateLock.withLock { _signedToolFace } ?? (arrangement.map { appendingDisclosures([$0.requiredTool], to: fallbackFace) } ?? fallbackFace)
+                let signed = requestMessages.contains { $0.continuation?.containsThinkingBlocks == true }
+                let requestTools = imageRequest ? [] : (signed ? signedFace : (tools ?? availableTools))
                 let answerOnly = tools?.isEmpty == true
                 let callableNames = imageRequest ? [] : effectiveRegisteredToolNames()
                 let breakdown = TokenEstimator.breakdown(messages: requestMessages, tools: requestTools,
@@ -75,9 +86,15 @@ extension DispatcherEngine {
                     HubLogger.shared.warning("Dispatcher context budget exceeded: estimatedTokens=\(estimate) inputBudget=\(contextTokenBudget)")
                     throw LLMError.contextBudgetExceeded
                 }
+                // Resolve envelopes against the exact schemas this request presents, including
+                // a frozen signed face. Publishing a schema does not grant execution authority.
+                toolCatalog?.synchronize(with: requestMessages, publishedDefinitions: requestTools)
                 try executionContext?.checkDeadline()
                 var adjusted = config
                 if answerOnly { adjusted.requestToolChoiceNone = true }
+                if !answerOnly, !signed, awaitingReceipt, let name = arrangement?.requiredTool, requestTools.contains(where: { $0.name == name }) {
+                    adjusted.requestForcedTool = name
+                }
                 if let threshold = adjusted.nativeCompactionThreshold {
                     adjusted.nativeCompactionThreshold = contextTokenBudget >= 2_000
                         ? min(threshold, max(1_000, contextTokenBudget / 2)) : nil
@@ -127,7 +144,8 @@ extension DispatcherEngine {
                     }
                 ) { [weak self] delta in
                     startedBox.set()
-                    self?.publishDelta(delta)
+                    visibleTextStartedBox.set()
+                    if !awaitingReceipt { self?.publishDelta(delta) }
                 } onReasoningDelta: { [weak self] delta in
                     // 推理增量同样已外发到 UI：必须标记「请求已开始」，
                     // 否则只有思考输出后断流会被判定为「尚未开始」而盲目重试，导致思考内容重复
@@ -138,6 +156,8 @@ extension DispatcherEngine {
                 }
                 _ = startedBox // 保持生命周期到请求结束
                 guard !answerOnly || reply.toolCalls.isEmpty else { throw LLMError.toolCallFinishMismatch }
+                // A transient observation belongs to one successful provider request, never to a checkpoint.
+                discardTransientObservations()
                 if reply.continuation?.containsThinkingBlocks == true {
                     stateLock.withLock { if _signedToolFace == nil { _signedToolFace = requestTools } }
                 }
@@ -200,6 +220,7 @@ extension DispatcherEngine {
                     } else { await budgetLedger.cancel(reservation) }
                     budgetReservation = nil
                 }
+                if case LLMError.imageUnsupported = error { onImagesUnsupported?() }
                 // 图片不支持：永久剥离后立即重试（不占退避次数；400 在流式开始前到达）
                 if case LLMError.imageUnsupported = error,
                    !imageNoticePending, !startedBox.isSet, messages.contains(where: { !$0.images.isEmpty }) {
@@ -208,7 +229,7 @@ extension DispatcherEngine {
                     for index in stripped.indices where !stripped[index].images.isEmpty {
                         stripped[index].images = []
                         stripped[index].text += "\n[Host notice] The endpoint rejected visual input. No images from this message are visible. "
-                            + "Use a permitted OCR tool on a supplied image file for text if available. Do not infer a failed file import or claim to have seen any frames."
+                            + "Use a permitted OCR tool on a supplied image file for text if available; for desktop windows request computer_screenshot again for redacted OCR with logical coordinates. Do not infer a failed file import or claim to have seen any frames."
                     }
                     messages = stripped
                     imageNoticePending = true
@@ -216,7 +237,10 @@ extension DispatcherEngine {
                     continue
                 }
                 let retryable = imageRequest ? Self.isRetryableImageRejection(error) : Self.isRetryable(error)
-                guard attempt < 3, !startedBox.isSet, retryable else { throw error }
+                let allowRetryAfterSilentReasoning = !visibleTextStartedBox.isSet
+                    && self.onReasoningDelta == nil
+                    && Self.isTransientEmptyModelOutputError(error)
+                guard attempt < 3, (!startedBox.isSet || allowRetryAfterSilentReasoning), retryable else { throw error }
                 let delay = UInt64(pow(2.0, Double(attempt))) * 500_000_000 // 1s, 2s
                 HubLogger.shared.info("Dispatcher model request failed (attempt \(attempt)), retrying: \(HubLogger.safeErrorSummary(error))")
                 try? await Task.sleep(nanoseconds: delay)
@@ -333,7 +357,7 @@ extension DispatcherEngine {
                 // 协议完成前 EOF：尚无增量外发时重试是正解；已外发由 startedBox 拦截，不盲目重试
                 return true
             case .providerUnavailable, .invalidAPIKey, .configurationError, .invalidToolSchema, .unsupportedParameter,
-                 .imageUnsupported, .responseTooLarge, .contextBudgetExceeded, .responseParsingFailed, .balanceUnsupported,
+                 .imageUnsupported, .responseTooLarge, .contextBudgetExceeded, .requestRecordingFailed, .responseParsingFailed, .balanceUnsupported,
                  .unparsedToolCall, .reasoningOnlyResponse, .toolCallFinishMismatch:
                 return false
             }
@@ -352,6 +376,14 @@ extension DispatcherEngine {
             || text.contains("timeout") || text.contains("timed out")
             || text.contains("network") || text.contains("connection")
             || text.contains("offline") || text.contains("resume")
+    }
+
+    /// 服务端明确以空输出错误中止（无正文且无工具调用）且提示重试；用于允许无前台思考流消费者的 Worker 安全退避重试。
+    private static func isTransientEmptyModelOutputError(_ error: Error) -> Bool {
+        guard case let LLMError.networkError(statusCode, message) = error, statusCode == 500 else { return false }
+        let lower = message.lowercased()
+        return lower.contains("model output must contain either output text or tool calls")
+            || (lower.contains("model output error") && lower.contains("try again"))
     }
 
     /// 可重试的 URLError 错误码：断网、连接丢失、超时、DNS、主机不可达、TLS 握手瞬时失败。

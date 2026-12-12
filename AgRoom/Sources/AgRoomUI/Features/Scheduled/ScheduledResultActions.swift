@@ -4,6 +4,9 @@ import AgRoomCore
 
 @MainActor
 enum ScheduledResultText {
+    static func notification(_ run: ScheduledRun) -> String {
+        L.string("scheduled.notification." + (run.experience?.notificationState?.rawValue ?? "unknown"))
+    }
     static func source(_ run: ScheduledRun) -> String {
         let date = run.finishedAt ?? run.startedAt ?? run.scheduledFor
         let heading = L.format("scheduled.result.source", run.taskName,
@@ -15,6 +18,21 @@ enum ScheduledResultText {
     static func draft(_ run: ScheduledRun, report: Bool) -> String {
         L.string(report ? "scheduled.result.report.prompt" : "scheduled.result.follow.prompt") + "\n\n" +
             source(run).components(separatedBy: .newlines).map { "> " + $0 }.joined(separator: "\n")
+    }
+    static func reference(_ run: ScheduledRun, report: Bool) -> (prompt: String, reference: ChatMessageReference) {
+        let prompt = L.string(report ? "scheduled.result.report.prompt" : "scheduled.result.follow.prompt")
+        let full = source(run)
+        let truncated = full.count > 16_000 || run.experience?.outputTruncated == true
+        let content = full.count > 16_000 ? String(full.prefix(16_000)) : full
+        let title = run.taskName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ref = ChatMessageReference(
+            kind: "scheduled",
+            title: title.isEmpty ? L.string("nav.scheduled") : title,
+            content: content,
+            truncated: truncated,
+            sourceID: run.id.uuidString
+        )
+        return (prompt, ref)
     }
     static func error(_ run: ScheduledRun) -> String? {
         guard let code = run.errorCode else { return run.errorText }
@@ -45,6 +63,9 @@ final class ScheduledResultActionsModel {
         return value
     }
     func draft(report: Bool) async throws -> String { ScheduledResultText.draft(try await checked(), report: report) }
+    func draftReference(report: Bool) async throws -> (prompt: String, reference: ChatMessageReference) {
+        ScheduledResultText.reference(try await checked(), report: report)
+    }
     func prepareKnowledge() async throws -> KnowledgeItem {
         let value = try await checked()
         return KnowledgeItem(title: value.taskName, content: ScheduledResultText.source(value))
@@ -62,18 +83,24 @@ final class ScheduledResultActionsModel {
 struct ScheduledResultActionsView: View {
     @State private var model: ScheduledResultActionsModel
     var onDraft: @MainActor (String) -> Void
+    var onDraftReference: (@MainActor (String, ChatMessageReference) -> Void)? = nil
     @State private var pending: Task<Void, Never>?
     @State private var knowledgeDraft: KnowledgeItem?
     init(hub: Hub, space: AppSpace, run: ScheduledRun, onDraft: @escaping @MainActor (String) -> Void) {
         self.init(spaceScope: hub.scope(for: space), space: space, run: run, onDraft: onDraft)
     }
 
-    init(spaceScope: SpaceScope, space: AppSpace, run: ScheduledRun, onDraft: @escaping @MainActor (String) -> Void) {
+    init(spaceScope: SpaceScope, space: AppSpace, run: ScheduledRun,
+         onDraftReference: (@MainActor (String, ChatMessageReference) -> Void)? = nil,
+         onDraft: @escaping @MainActor (String) -> Void = { _ in }) {
         self.init(model: .init(run: run, space: space, store: spaceScope.makeScheduledRunStore(),
-            knowledge: spaceScope.makeKnowledgeService(), isCurrent: { spaceScope.isCurrent && spaceScope.space == space }), onDraft: onDraft)
+            knowledge: spaceScope.makeKnowledgeService(), isCurrent: { spaceScope.isCurrent && spaceScope.space == space }),
+            onDraftReference: onDraftReference, onDraft: onDraft)
     }
-    init(model: ScheduledResultActionsModel, onDraft: @escaping @MainActor (String) -> Void) {
-        _model = State(initialValue: model); self.onDraft = onDraft
+    init(model: ScheduledResultActionsModel,
+         onDraftReference: (@MainActor (String, ChatMessageReference) -> Void)? = nil,
+         onDraft: @escaping @MainActor (String) -> Void) {
+        _model = State(initialValue: model); self.onDraftReference = onDraftReference; self.onDraft = onDraft
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -105,7 +132,14 @@ struct ScheduledResultActionsView: View {
     private func makeDraft(report: Bool) {
         pending = Task {
             defer { pending = nil }
-            do { onDraft(try await model.draft(report: report)) }
+            do {
+                if let onDraftReference {
+                    let result = try await model.draftReference(report: report)
+                    onDraftReference(result.prompt, result.reference)
+                } else {
+                    onDraft(try await model.draft(report: report))
+                }
+            }
             catch { model.errorText = L.errorDescription(error) }
         }
     }
@@ -119,7 +153,36 @@ struct ScheduledRunInfoView: View {
     @State private var prior: ScheduledRun?
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if run.isTerminal {
+                Text(ScheduledResultText.notification(run))
+                if run.experience?.notificationState == .submitted {
+                    Text(L.string("scheduled.notification.submitted.help"))
+                }
+                if run.experience?.notificationState == .permissionDenied {
+                    Text(L.string("scheduled.notification.permission.help"))
+                }
+                if let assessment = run.experience?.attentionAssessment {
+                    Text(L.format("scheduled.attention.counts", assessment.criticalCount, assessment.attentionCount))
+                    if !assessment.items.isEmpty {
+                        DisclosureGroup(L.string("scheduled.attention.evidence")) {
+                            ForEach(Array(assessment.items.enumerated()), id: \.offset) { _, item in
+                                Text(L.string("scheduled.attention." + item.severity.rawValue) + " · " + item.summary).bold()
+                                Text(item.evidence).textSelection(.enabled)
+                            }
+                        }
+                    }
+                }
+            }
             if let details = run.experience {
+                let agentLabel: String = {
+                    if let name = details.agentName, !name.isEmpty { return name }
+                    if details.agentID != nil { return L.string("scheduled.execution.agent.unavailable") }
+                    return L.string("scheduled.execution.agent.default")
+                }()
+                Text(L.format("scheduled.execution.agent.summary", agentLabel))
+                if let model = details.model, !model.isEmpty {
+                    Text(L.format("scheduled.execution.model.summary", model))
+                }
                 Text(L.format("scheduled.budget.summary", details.budget.maxTokens, details.budget.maxToolCalls, details.budget.seconds))
                 if let spent = details.budgetSpentTokens { Text(L.format("scheduled.budget.spent", spent)).foregroundStyle(.secondary) }
                 if details.outputTruncated { Text(L.string("scheduled.result.truncated")).foregroundStyle(.orange) }

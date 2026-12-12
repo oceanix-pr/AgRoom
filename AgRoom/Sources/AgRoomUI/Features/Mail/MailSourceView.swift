@@ -144,7 +144,7 @@ struct MailSourceView: View {
                 Button(L.string("common.close")) { model.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
-        .padding(20).frame(width: 780, height: 580)
+        .padding(20).resizableSheet(minWidth: 600, idealWidth: 820, minHeight: 440, idealHeight: 620)
         .task { model.load() }
         .onChange(of: model.headersOnly) { _, _ in model.page = 0 }
         .onDisappear { model.cancel() }

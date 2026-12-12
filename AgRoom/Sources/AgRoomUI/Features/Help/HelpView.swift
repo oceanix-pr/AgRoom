@@ -77,20 +77,25 @@ struct HelpContentView: View {
         Step(titleKey: "help.firstUse.\($0).title", descKey: "help.firstUse.\($0).desc", usesDispatcher: false)
     }
 
-    private static let shortcuts: [Shortcut] = [
-        Shortcut(keys: "⌘,", descKey: "help.shortcut.settings"),
-        Shortcut(keys: "⌥⌘S", descKey: "help.shortcut.sidebar"),
-        Shortcut(keys: "⌘N", descKey: "help.shortcut.newchat"),
-        Shortcut(keys: "⌘K", descKey: "help.shortcut.search"),
-        Shortcut(keys: "⇧⌘J", descKey: "help.shortcut.tasks"),
-        Shortcut(keys: "⇧⌘O", descKey: "help.shortcut.artifacts"),
-        Shortcut(keys: "⌘F", descKey: "help.shortcut.find"),
-        Shortcut(keys: "⇧⌘E", descKey: "help.shortcut.export"),
-        Shortcut(keys: "⌘.", descKey: "help.shortcut.stop"),
-        Shortcut(keys: "⌥⌘Space", descKey: "help.shortcut.hotkey"),
-        Shortcut(keys: "⌘S", descKey: "help.shortcut.save"),
-        Shortcut(keys: "⌘C / ⌘V / ⌘D / ⌫", descKey: "help.shortcut.files")
-    ]
+    private static var shortcuts: [Shortcut] {
+        [
+            Shortcut(keys: "⌘,", descKey: "help.shortcut.settings"),
+            Shortcut(keys: "⌥⌘S", descKey: "help.shortcut.sidebar"),
+            Shortcut(keys: "⌘1 – ⌘6", descKey: "help.shortcut.nav_pages"),
+            Shortcut(keys: "⌘N", descKey: "help.shortcut.newchat"),
+            Shortcut(keys: "⌘K", descKey: "help.shortcut.search"),
+            Shortcut(keys: "⇧⌘K", descKey: "help.shortcut.quick_capture"),
+            Shortcut(keys: "⇧⌘J", descKey: "help.shortcut.tasks"),
+            Shortcut(keys: "⇧⌘O", descKey: "help.shortcut.artifacts"),
+            Shortcut(keys: "⌘F", descKey: "help.shortcut.find"),
+            Shortcut(keys: "⇧⌘E", descKey: "help.shortcut.export"),
+            Shortcut(keys: "⌘.", descKey: "help.shortcut.stop"),
+            Shortcut(keys: "⌥⌘+ / ⌥⌘- / ⌥⌘0", descKey: "help.shortcut.reading_size"),
+            Shortcut(keys: GlobalHotkeyPreferences.formattedToggleShortcut(), descKey: "help.shortcut.hotkey"),
+            Shortcut(keys: "⌘S", descKey: "help.shortcut.save"),
+            Shortcut(keys: "⌘C / ⌘V / ⌘D / ⌫", descKey: "help.shortcut.files")
+        ]
+    }
 
     private static let privacyItems: [(icon: String, key: String)] = [
         ("internaldrive", "help.privacy.local"),
@@ -135,30 +140,25 @@ struct HelpContentView: View {
 
     private var categoryList: some View {
         ScrollView {
-            VStack(spacing: 4) {
+            VStack(spacing: SecondarySidebarMetrics.itemSpacing) {
                 ForEach(HelpCategory.allCases, id: \.self) { item in
-                    Button { category = item } label: {
-                        Label(L.string(item.titleKey), systemImage: item.symbol)
-                            .font(.body)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 11)
-                            .contentShape(Rectangle())
-                            .background(category == item ? Color.accentColor.opacity(0.12) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 8))
-                            .foregroundStyle(category == item ? Color.accentColor : Color.primary)
+                    SecondarySidebarNavButton(
+                        title: L.string(item.titleKey),
+                        systemImage: item.symbol,
+                        isSelected: category == item,
+                        lineLimit: 2
+                    ) {
+                        category = item
                     }
-                    .buttonStyle(.plain)
-                    .help(L.string(item.titleKey))
-                    .accessibilityAddTraits(category == item ? [.isSelected] : [])
                 }
             }
-            .padding(12)
+            .padding(.horizontal, SecondarySidebarMetrics.horizontalPadding)
+            .padding(.vertical, SecondarySidebarMetrics.verticalPadding)
         }
+        .scrollIndicators(.hidden)
         .frame(width: LanguageManager.shared.usesCompactLabels ? 180 : 250)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(Color(nsColor: .windowBackgroundColor))
+        .accessibilityElement(children: .contain)
         .accessibilityLabel(L.string("help.categories"))
     }
 
@@ -254,7 +254,7 @@ struct HelpContentView: View {
                 .frame(width: 24, height: 24)
                 .overlay(
                     Image(systemName: item.iconName)
-                        .font(.system(size: 13, weight: .medium))
+                        .meetIcon(.control, weight: .medium)
                         .foregroundColor(.white)
                 )
             VStack(alignment: .leading, spacing: 2) {
@@ -267,7 +267,7 @@ struct HelpContentView: View {
             }
             Spacer(minLength: 0)
             Image(systemName: "chevron.forward")
-                .font(.system(size: 10, weight: .semibold))
+                .meetIcon(.micro, weight: .semibold)
                 .foregroundStyle(.tertiary)
         }
         .contentShape(Rectangle())

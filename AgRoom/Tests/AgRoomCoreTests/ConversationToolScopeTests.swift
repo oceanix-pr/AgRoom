@@ -180,7 +180,7 @@ struct ConversationWorkspaceScopeTests {
     }
 }
 
-@Suite("Conversation MCP visibility")
+@Suite("Conversation MCP visibility", .appKitHost)
 struct ConversationMCPVisibilityTests {
     private func config() throws -> MCPServerConfig {
         var config = MCPServerConfig(name: "Memonta", endpoint: "http://127.0.0.1:42817/mcp")

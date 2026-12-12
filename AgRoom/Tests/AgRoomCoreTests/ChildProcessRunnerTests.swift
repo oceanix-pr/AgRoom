@@ -2,7 +2,34 @@ import Testing
 import Foundation
 @testable import AgRoomCore
 
-@Suite("ChildProcessRunner")
+/// The initial burst of concurrent migrations can starve the cooperative pool for
+/// several seconds. Require responsive scheduling before starting a measured fixture.
+/// This neither retries a test nor extends its assertion or production deadline.
+struct ResponsiveExecutor: TestTrait, SuiteTrait, TestScoping {
+    var isRecursive: Bool { true }
+    func scopeProvider(for test: Test, testCase: Test.Case?) -> Self? {
+        testCase == nil ? nil : self
+    }
+    func provideScope(for test: Test, testCase: Test.Case?,
+                      performing body: @Sendable () async throws -> Void) async throws {
+        let deadline = ContinuousClock.now + .seconds(45)
+        var responsive = 0
+        while responsive < 3 {
+            let start = ContinuousClock.now
+            guard start < deadline else { throw SchedulingFailure.unresponsive }
+            try await Task.sleep(for: .milliseconds(20))
+            responsive = .now - start < .milliseconds(120) ? responsive + 1 : 0
+        }
+        try await body()
+    }
+    private enum SchedulingFailure: Error { case unresponsive }
+}
+
+extension Trait where Self == ResponsiveExecutor {
+    static var responsiveExecutor: Self { Self() }
+}
+
+@Suite("ChildProcessRunner", .responsiveExecutor)
 struct ChildProcessRunnerTests {
 
     @Test("Output budgets reject fast exits, count files, and never follow a symlink root")

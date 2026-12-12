@@ -6,7 +6,7 @@ import SwiftUI
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Native app workspaces")
+@Suite("Native app workspaces", .appKitHost)
 struct NativeAppWorkspaceTests {
     private func temporaryRoot() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("native-app-data-" + UUID().uuidString)

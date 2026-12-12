@@ -4,6 +4,24 @@
 <dict>
 	<key>AgRoomDistribution</key>
 	<string>$(AGROOM_DISTRIBUTION)</string>
+	<key>SUFeedURL</key>
+	<string>https://raw.githubusercontent.com/oceanix-pr/AgRoom/updates/stable/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>$(AGROOM_UPDATE_PUBLIC_KEY)</string>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUSignedFeedFailureExpirationInterval</key>
+	<integer>0</integer>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

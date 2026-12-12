@@ -1,6 +1,44 @@
 import Foundation
 import AgRoomCore
 
+enum BrowserToolName: String {
+    case list = "browser_list"
+    case open = "browser_open"
+    case read = "browser_read"
+    case click = "browser_click"
+    case fill = "browser_fill"
+    case screenshot = "browser_screenshot"
+    case scroll = "browser_scroll"
+    case evaluate = "browser_evaluate"
+    case claim = "browser_claim"
+
+    func validatedTab(_ args: [String: Any]) throws -> UUID {
+        guard let id = UUID(uuidString: ToolArguments.string(args, "tab_id")) else {
+            throw ToolExecutionFailure(message: "\(rawValue) requires a valid 'tab_id' UUID.")
+        }
+        if self == .evaluate, ToolArguments.string(args, "script").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw ToolExecutionFailure(message: "browser_evaluate requires a non-empty 'script'.")
+        }
+        if self == .read, args["documentation_id"] != nil {
+            guard UUID(uuidString: ToolArguments.string(args, "documentation_id")) != nil,
+                  args["documentation_page_id"] is Int else {
+                throw ToolExecutionFailure(message: "Documentation capture requires a collection id and documentation_page_id.")
+            }
+        }
+        return id
+    }
+}
+
+typealias BrowserServiceProvider = @MainActor @Sendable () throws -> BrowserService
+
+private func scopedBrowserService(_ space: AppSpace, _ resolve: @escaping BrowserServiceProvider) -> BrowserServiceProvider {
+    {
+        let service = try resolve()
+        guard service.space == space else { throw InteractionError.changedTarget }
+        return service
+    }
+}
+
 // MARK: - Browser Tools
 
 /// 调度 Agent 浏览器工具组：操作内置浏览器的标签页（与用户共用登录会话）。
@@ -13,10 +51,10 @@ import AgRoomCore
 public struct BrowserListTool: DispatcherTool {
     public var definition: ToolDefinition {
         ToolDefinition(
-            name: "browser_list",
+            name: BrowserToolName.list.rawValue,
             description: "List the tabs in the built-in browser. "
                 + "Returns each tab's id (UUID), title, URL and loading state. "
-                + "Use this to discover what the user already has open (e.g. a logged-in OA portal).",
+                + "Only OWNED tabs accept changes. Use browser_open for a dedicated tab before interacting.",
             parametersSchemaJSON: #"{"type":"object","properties":{}}"#
         )
     }
@@ -25,28 +63,39 @@ public struct BrowserListTool: DispatcherTool {
     public let permissionClass = PermissionClass.readOnly
     /// 归属空间：工具只枚举/操作本空间的标签，不跨空间读写
     public let space: AppSpace
-    public init(space: AppSpace) { self.space = space }
+    private let service: BrowserServiceProvider
+
+    public init(space: AppSpace) {
+        self.init(space: space, service: { BrowserService.forSpace(space) })
+    }
+
+    init(space: AppSpace, service: @escaping BrowserServiceProvider) {
+        self.space = space
+        self.service = scopedBrowserService(space, service)
+    }
 
     public func execute(argumentsJSON: String) async throws -> String {
-        let tabs = await MainActor.run { () -> [(id: String, title: String, url: String, loading: Bool)] in
-            BrowserService.forSpace(space).tabs.map { tab in
+        let tabs = try await MainActor.run {
+            let browser = try service()
+            return browser.tabs.map { tab in
                 (
                     id: tab.id.uuidString,
                     title: tab.title,
-                    url: tab.webView.url?.absoluteString ?? tab.urlText,
-                    loading: tab.isLoading
+                    url: tab.webView.url.flatMap(BrowserInteractionSnapshot.origin) ?? "",
+                    loading: tab.isLoading, active: browser.activeTabId == tab.id,
+                    owned: tab.controlledByAgent && tab.agentRun === ForegroundInteractions.current?.run
                 )
             }
         }
         guard !tabs.isEmpty else {
             return "No browser tabs open. Use browser_open to open a URL first."
         }
-        let activeId = await MainActor.run { BrowserService.forSpace(space).activeTabId?.uuidString ?? "" }
         return tabs
             .map { tab in
                 var line = "tab \(tab.id) | \(tab.title.isEmpty ? "(untitled)" : tab.title) | \(tab.url)"
                 if tab.loading { line += " | loading" }
-                if tab.id == activeId { line += " | ACTIVE" }
+                if tab.owned { line += " | OWNED" }
+                if tab.active { line += " | ACTIVE" }
                 return line
             }
             .joined(separator: "\n")
@@ -57,8 +106,8 @@ public struct BrowserListTool: DispatcherTool {
 
 /// 打开（或复用）标签页并导航到 URL
 public struct BrowserOpenTool: DispatcherTool {
-    private static func url(argumentsJSON: String) -> URL? {
-        let raw = ToolArguments.string(ToolArguments.parse(argumentsJSON), "url")
+    private static func url(_ args: [String: Any]) -> URL? {
+        let raw = ToolArguments.string(args, "url")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: raw), BrowserInteractionSnapshot.origin(url) != nil,
               url.user == nil, url.password == nil else { return nil }
@@ -66,8 +115,8 @@ public struct BrowserOpenTool: DispatcherTool {
     }
     public var definition: ToolDefinition {
         ToolDefinition(
-            name: "browser_open",
-            description: "Open a URL in the built-in browser (reuses an existing tab on the same page). "
+            name: BrowserToolName.open.rawValue,
+            description: "Open a URL in the built-in browser (only reuses the same page within this run, never a user tab). "
                 + "Cookies persist between app launches, so pages the user logged into stay logged in. "
                 + "Returns the tab id for subsequent browser_* calls. "
                 + "For legacy IE-era enterprise systems (Dingjie EFGP, old OA portals) set legacy=true "
@@ -80,16 +129,25 @@ public struct BrowserOpenTool: DispatcherTool {
     public let permissionClass = PermissionClass.readOnly
     /// 归属空间：只在本空间的标签池里打开/复用标签
     public let space: AppSpace
-    public init(space: AppSpace) { self.space = space }
+    private let service: BrowserServiceProvider
+
+    public init(space: AppSpace) {
+        self.init(space: space, service: { BrowserService.forSpace(space) })
+    }
+
+    init(space: AppSpace, service: @escaping BrowserServiceProvider) {
+        self.space = space
+        self.service = scopedBrowserService(space, service)
+    }
 
     public func validateArguments(argumentsJSON: String) throws {
-        guard Self.url(argumentsJSON: argumentsJSON) != nil else {
+        guard Self.url(BrowserArguments.parse(argumentsJSON)) != nil else {
             throw ToolExecutionFailure(message: "browser_open requires a valid http(s) URL without embedded credentials. Log in manually in the browser.")
         }
     }
 
     public func requiresHardConfirmation(argumentsJSON: String) -> Bool {
-        guard let url = Self.url(argumentsJSON: argumentsJSON) else { return false }
+        guard let url = Self.url(BrowserArguments.parse(argumentsJSON)) else { return false }
         return BrowserNavigationPolicy.requiresActionApproval(url)
     }
 
@@ -100,14 +158,15 @@ public struct BrowserOpenTool: DispatcherTool {
     }
 
     public func execute(argumentsJSON: String) async throws -> String {
-        let args = ToolArguments.parse(argumentsJSON)
+        let args = BrowserArguments.parse(argumentsJSON)
         let legacy = (args["legacy"] as? Bool) ?? false
-        guard let url = Self.url(argumentsJSON: argumentsJSON) else {
+        guard let url = Self.url(args) else {
             throw ToolExecutionFailure(message: "browser_open requires a valid http(s) URL without embedded credentials.")
         }
-        let tabId = try await BrowserService.forSpace(space).open(url: url, legacy: legacy)
+        let tabId = try await service().open(url: url, legacy: legacy)
 
-        return "Opened tab \(tabId.uuidString): \(url.absoluteString)"
+        ForegroundInteractions.current?.browser.setOrigin(url)
+        return "Opened tab \(tabId.uuidString): \(BrowserInteractionSnapshot.origin(url) ?? "")"
     }
 }
 
@@ -117,12 +176,12 @@ public struct BrowserOpenTool: DispatcherTool {
 public struct BrowserReadTool: DispatcherTool {
     private let documentationStore: DocumentationStore?
     public func modelResultCharacterLimit(argumentsJSON: String) -> Int {
-        let args = ToolArguments.parse(argumentsJSON)
-        return args["text_offset"] != nil || args["documentation_id"] != nil ? 32_000 : 6000
+        let args = BrowserArguments.parse(argumentsJSON)
+        return args["text_offset"] != nil || args["documentation_id"] != nil ? 32_000 : InteractionLimits.text + 3000
     }
     public var definition: ToolDefinition {
         ToolDefinition(
-            name: "browser_read",
+            name: BrowserToolName.read.rawValue,
             description: "Read a browser tab's page: title, URL, page text, and a numbered list of interactive elements. "
                 + "Each element shows its [data-ah-id] number — use that number with browser_click or browser_fill. "
                 + "Always read the page before clicking or filling to see the current state. "
@@ -139,28 +198,37 @@ public struct BrowserReadTool: DispatcherTool {
     public let permissionClass = PermissionClass.readOnly
     /// 归属空间：只读本空间的标签
     public let space: AppSpace
+    private let service: BrowserServiceProvider
+
     public init(space: AppSpace, skillsDirectory: URL? = nil) {
+        self.init(space: space, skillsDirectory: skillsDirectory, service: { BrowserService.forSpace(space) })
+    }
+
+    init(space: AppSpace, skillsDirectory: URL? = nil, service: @escaping BrowserServiceProvider) {
+        self.service = scopedBrowserService(space, service)
         self.space = space
         self.documentationStore = skillsDirectory.map { DocumentationStore(skillsDirectory: $0, space: space) }
     }
 
+    public func validateArguments(argumentsJSON: String) throws {
+        _ = try BrowserToolName.read.validatedTab(BrowserArguments.parse(argumentsJSON))
+    }
+
     public func execute(argumentsJSON: String) async throws -> String {
-        let args = ToolArguments.parse(argumentsJSON)
-        guard let tabId = UUID(uuidString: ToolArguments.string(args, "tab_id")) else {
-            return "browser_read requires a valid 'tab_id' UUID."
-        }
+        let args = BrowserArguments.parse(argumentsJSON)
+        let tabId = try BrowserToolName.read.validatedTab(args)
         // 可选等待：并入的原 browser_wait 能力（导航完成或元素出现再读，SPA 场景）
         if let minimum = args["wait_elements"] as? Int, minimum > 0 {
             var timeout: TimeInterval = 10
             if let seconds = args["wait_timeout"] as? Int {
                 timeout = TimeInterval(min(max(seconds, 1), 30))
             }
-            _ = try await BrowserService.forSpace(space).waitElements(
+            _ = try await service().waitElements(
                 tabId: tabId, minimum: minimum, timeout: timeout
             )
         }
         if args["text_offset"] != nil || args["documentation_id"] != nil {
-            let doc = try await BrowserService.forSpace(space).readDocument(tabId: tabId)
+            let doc = try await service().readDocument(tabId: tabId)
             let offset = args["text_offset"] as? Int ?? 0
             let limit = args["limit"] as? Int ?? 12_000
             if args["documentation_id"] != nil {
@@ -174,7 +242,7 @@ public struct BrowserReadTool: DispatcherTool {
             guard offset >= 0, offset < doc.markdown.count else { throw ToolExecutionFailure(message: "text_offset is outside the page. Start at 0 and follow next_offset.") }
             return try doc.readChunk(offset: offset, limit: limit).json
         }
-        let content = try await BrowserService.forSpace(space).readPage(tabId: tabId, elementId: args["element_id"] as? Int)
+        let content = try await service().readPage(tabId: tabId, elementId: args["element_id"] as? Int)
 
         return content
     }
@@ -184,25 +252,25 @@ public struct BrowserReadTool: DispatcherTool {
 
 /// Structured interactions have explicit task scopes; consequential/unknown actions stay one-shot.
 public struct BrowserClickTool: DispatcherTool {
-    private let service: @MainActor @Sendable () -> BrowserService
     public var definition: ToolDefinition {
         ToolDefinition(
-            name: "browser_click",
+            name: BrowserToolName.click.rawValue,
             description: "Click an interactive element on a browser page, identified by its data-ah-id number from browser_read. "
                 + "Ordinary top-level links use native URL navigation, without running page click handlers. "
                 + "The user may authorize same-origin navigation, structurally identified search forms or ARIA menu/tab controls for this task. These are candidates, not proof of server behavior. Submissions, script links and unknown actions require fresh approval. "
                 + "Always read the page before acting and verify the result afterwards.",
-            parametersSchemaJSON: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"Tab UUID"},"element_id":{"type":"integer","description":"The data-ah-id number of the element to click"}},"required":["tab_id","element_id"]}"#
+            parametersSchemaJSON: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"Tab UUID"},"element_id":{"type":"integer","description":"Prefer the observed element id. Otherwise pass observation_id and viewport CSS x,y."},"observation_id":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}},"required":["tab_id"]}"#
         )
     }
+    private let service: BrowserServiceProvider
+
     public init(space: AppSpace) {
-        self.space = space
-        self.service = { BrowserService.forSpace(space) }
+        self.init(space: space, service: { BrowserService.forSpace(space) })
     }
 
-    init(space: AppSpace, service: @escaping @MainActor @Sendable () -> BrowserService) {
+    init(space: AppSpace, service: @escaping BrowserServiceProvider) {
         self.space = space
-        self.service = service
+        self.service = scopedBrowserService(space, service)
     }
 
     /// 归属空间：只操作本空间的标签
@@ -219,25 +287,25 @@ public struct BrowserClickTool: DispatcherTool {
 
     public func requiresHardConfirmation(argumentsJSON: String) -> Bool {
         guard let action = try? BrowserInteractionArguments.click(argumentsJSON, space: space) else { return true }
-        return action.element.repeatableKind == nil
+        return action.point != nil || action.element.repeatableKind == nil || action.snapshot.interactionKey(element: action.element) == nil
     }
 
     public func hardConfirmationReason(argumentsJSON: String) -> ConfirmationRequirement.HardReason { .browserAction }
 
     public func roundAuthorizationKey(argumentsJSON: String) -> String? {
         guard let action = try? BrowserInteractionArguments.click(argumentsJSON, space: space) else { return nil }
-        return action.snapshot.interactionKey(element: action.element)
+        return action.point == nil ? action.snapshot.interactionKey(element: action.element) : nil
     }
 
     public func approvalRoute(argumentsJSON: String) -> ApprovalRoute {
         guard let action = try? BrowserInteractionArguments.click(argumentsJSON, space: space),
-              action.element.repeatableKind != nil else { return .manualOnly }
+              action.point == nil, action.snapshot.interactionKey(element: action.element) != nil else { return .manualOnly }
         return .modelReviewable
     }
 
     public func autoReviewEvidence(argumentsJSON: String) -> [String: String] {
         guard let action = try? BrowserInteractionArguments.click(argumentsJSON, space: space),
-              let kind = action.element.repeatableKind,
+              action.point == nil, let kind = action.element.repeatableKind,
               let origin = action.snapshot.url.flatMap(BrowserInteractionSnapshot.origin),
               let frame = URL(string: action.element.frameURL), BrowserInteractionSnapshot.origin(frame) == origin else { return [:] }
         return ["execution_profile": "browser_structured", "browser_policy": "structured/v1",
@@ -256,7 +324,8 @@ public struct BrowserClickTool: DispatcherTool {
     public func approvalPresentation(argumentsJSON: String) -> ToolApprovalPresentation? {
         guard let action = try? BrowserInteractionArguments.click(argumentsJSON, space: space) else { return nil }
         return action.snapshot.presentation(
-            kind: action.element.repeatableKind ?? "browser_action", targets: [action.element])
+            kind: action.point == nil ? action.element.repeatableKind ?? BrowserApprovalReason.action.rawValue : BrowserApprovalReason.action.rawValue,
+            targets: [action.element], point: action.point)
     }
 
     public func execute(argumentsJSON: String) async throws -> String {
@@ -270,7 +339,7 @@ public struct BrowserClickTool: DispatcherTool {
         }
         let result = try await service().clickElement(
             tabId: action.snapshot.tabID, elementId: action.element.id,
-            authorizationKey: action.snapshot.pageKey, expectedElement: action.element)
+            authorizationKey: action.snapshot.pageKey, expectedElement: action.element, point: action.point)
 
         return result
     }
@@ -280,10 +349,9 @@ public struct BrowserClickTool: DispatcherTool {
 
 /// One review covers an ordered form plan, including deferred fields; input events may save remotely.
 public struct BrowserFillTool: DispatcherTool {
-    private let service: @MainActor @Sendable () -> BrowserService
     public var definition: ToolDefinition {
         ToolDefinition(
-            name: "browser_fill",
+            name: BrowserToolName.fill.rawValue,
             description: "Fill form fields on a browser page after confirmation. Input/change handlers may save data remotely. Sensitive fields require manual entry. "
                 + "Pass an array of {element_id, value} pairs using data-ah-id numbers from browser_read. "
                 + "Batch all independent fields of the same form in ONE call to avoid repeated approval. "
@@ -293,14 +361,15 @@ public struct BrowserFillTool: DispatcherTool {
         )
     }
     public let requiresConfirmation = true
+    private let service: BrowserServiceProvider
+
     public init(space: AppSpace) {
-        self.space = space
-        self.service = { BrowserService.forSpace(space) }
+        self.init(space: space, service: { BrowserService.forSpace(space) })
     }
 
-    init(space: AppSpace, service: @escaping @MainActor @Sendable () -> BrowserService) {
+    init(space: AppSpace, service: @escaping BrowserServiceProvider) {
         self.space = space
-        self.service = service
+        self.service = scopedBrowserService(space, service)
     }
 
     /// 归属空间：只填本空间的表单
@@ -339,13 +408,12 @@ public struct BrowserFillTool: DispatcherTool {
 
 // MARK: - Browser Screenshot Tool
 
-/// 截图：保存 PNG 到临时目录并返回路径
+/// 按需提供本轮可见区域的脱敏图像。
 public struct BrowserScreenshotTool: DispatcherTool {
     public var definition: ToolDefinition {
         ToolDefinition(
-            name: "browser_screenshot",
-            description: "Take a screenshot of a browser tab's visible area and save it as a PNG file. "
-                + "Returns the file path. Useful for capturing visual state or results.",
+            name: BrowserToolName.screenshot.rawValue,
+            description: "Return one bounded, masked image with viewport coordinates after browser_read. Unchanged frames are omitted.",
             parametersSchemaJSON: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"Tab UUID"}},"required":["tab_id"]}"#
         )
     }
@@ -354,15 +422,25 @@ public struct BrowserScreenshotTool: DispatcherTool {
     public let permissionClass = PermissionClass.readOnly
     /// 归属空间：只截本空间的标签
     public let space: AppSpace
-    public init(space: AppSpace) { self.space = space }
+    private let service: BrowserServiceProvider
+
+    public init(space: AppSpace) {
+        self.init(space: space, service: { BrowserService.forSpace(space) })
+    }
+
+    init(space: AppSpace, service: @escaping BrowserServiceProvider) {
+        self.space = space
+        self.service = scopedBrowserService(space, service)
+    }
+
+    public func validateArguments(argumentsJSON: String) throws {
+        _ = try BrowserToolName.screenshot.validatedTab(BrowserArguments.parse(argumentsJSON))
+    }
 
     public func execute(argumentsJSON: String) async throws -> String {
-        let args = ToolArguments.parse(argumentsJSON)
-        guard let tabId = UUID(uuidString: ToolArguments.string(args, "tab_id")) else {
-            return "browser_screenshot requires a valid 'tab_id' UUID."
-        }
-        let path = try await BrowserService.forSpace(space).screenshot(tabId: tabId)
-        return "Screenshot saved: \(path)"
+        let args = BrowserArguments.parse(argumentsJSON)
+        let tabId = try BrowserToolName.screenshot.validatedTab(args)
+        return try await service().screenshot(tabId: tabId)
     }
 }
 
@@ -372,7 +450,7 @@ public struct BrowserScreenshotTool: DispatcherTool {
 public struct BrowserScrollTool: DispatcherTool {
     public var definition: ToolDefinition {
         ToolDefinition(
-            name: "browser_scroll",
+            name: BrowserToolName.scroll.rawValue,
             description: "Scroll a browser page: N screens up/down, or scroll a specific element into view. "
                 + "Returns the scroll position and the interactive elements currently visible in the viewport. "
                 + "Use for long or lazily-loaded pages where browser_read only shows the top.",
@@ -384,18 +462,29 @@ public struct BrowserScrollTool: DispatcherTool {
     public let permissionClass = PermissionClass.readOnly
     /// 归属空间：只滚动本空间的标签
     public let space: AppSpace
-    public init(space: AppSpace) { self.space = space }
+    private let service: BrowserServiceProvider
+
+    public init(space: AppSpace) {
+        self.init(space: space, service: { BrowserService.forSpace(space) })
+    }
+
+    init(space: AppSpace, service: @escaping BrowserServiceProvider) {
+        self.space = space
+        self.service = scopedBrowserService(space, service)
+    }
+
+    public func validateArguments(argumentsJSON: String) throws {
+        _ = try BrowserToolName.scroll.validatedTab(BrowserArguments.parse(argumentsJSON))
+    }
 
     public func execute(argumentsJSON: String) async throws -> String {
-        let args = ToolArguments.parse(argumentsJSON)
-        guard let tabId = UUID(uuidString: ToolArguments.string(args, "tab_id")) else {
-            return "browser_scroll requires a valid 'tab_id' UUID."
-        }
+        let args = BrowserArguments.parse(argumentsJSON)
+        let tabId = try BrowserToolName.scroll.validatedTab(args)
         let direction = ToolArguments.string(args, "direction").lowercased() == "up" ? "up" : "down"
         var pages = args["pages"] as? Int ?? 1
         pages = min(max(pages, 1), 10)
         let toElementId = args["to_element_id"] as? Int
-        return try await BrowserService.forSpace(space).scrollPage(
+        return try await service().scrollPage(
             tabId: tabId,
             direction: direction,
             pages: pages,
@@ -413,7 +502,7 @@ public struct BrowserScrollTool: DispatcherTool {
 public struct BrowserEvaluateTool: DispatcherTool {
     public var definition: ToolDefinition {
         ToolDefinition(
-            name: "browser_evaluate",
+            name: BrowserToolName.evaluate.rawValue,
             description: "Run JavaScript in a browser tab's main frame and return the result as JSON. READ-ONLY: "
                 + "inspect DOM structure, read field values/attributes (e.g. extract the real URL behind an onclick attribute), "
                 + "reach into same-origin iframes/framesets (document.querySelectorAll('iframe, frame')[0].contentDocument), "
@@ -424,12 +513,21 @@ public struct BrowserEvaluateTool: DispatcherTool {
                 + "and leave no button-click trail in server-side operation logs. "
                 + "All clicks and field changes must go through browser_click / browser_fill on real elements; "
                 + "if they cannot reach the target, stop and tell the user instead of mutating via script. "
-                + "Scripts that look like page mutations always require explicit user confirmation. "
+                + "Every script requires explicit user confirmation. "
                 + "Return a value (e.g. an object or expression) — it is serialized back to you.",
             parametersSchemaJSON: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"Tab UUID"},"script":{"type":"string","description":"JavaScript expression or statements to run in the page's main frame"}},"required":["tab_id","script"]}"#
         )
     }
-    public init(space: AppSpace) { self.space = space }
+    private let service: BrowserServiceProvider
+
+    public init(space: AppSpace) {
+        self.init(space: space, service: { BrowserService.forSpace(space) })
+    }
+
+    init(space: AppSpace, service: @escaping BrowserServiceProvider) {
+        self.space = space
+        self.service = scopedBrowserService(space, service)
+    }
 
     /// 归属空间：只在本空间的标签里执行脚本
     public let space: AppSpace
@@ -454,15 +552,77 @@ public struct BrowserEvaluateTool: DispatcherTool {
         .arbitraryScript
     }
 
+    public func validateArguments(argumentsJSON: String) throws {
+        _ = try BrowserToolName.evaluate.validatedTab(BrowserArguments.parse(argumentsJSON))
+    }
+
     public func execute(argumentsJSON: String) async throws -> String {
-        let args = ToolArguments.parse(argumentsJSON)
-        guard let tabId = UUID(uuidString: ToolArguments.string(args, "tab_id")),
-              !ToolArguments.string(args, "script").isEmpty else {
-            return "browser_evaluate requires 'tab_id' (UUID) and 'script' (JavaScript)."
-        }
+        let args = BrowserArguments.parse(argumentsJSON)
+        let tabId = try BrowserToolName.evaluate.validatedTab(args)
         let script = ToolArguments.string(args, "script")
-        let result = try await BrowserService.forSpace(space).evaluate(tabId: tabId, script: script)
+        let result = try await service().evaluate(tabId: tabId, script: script)
 
         return result
+    }
+}
+
+
+/// Explicitly approved transfer of one existing tab, including after manual login.
+/// The page must be re-read and the frozen page identity reviewed first.
+struct BrowserClaimTool: DispatcherTool {
+    private let service: BrowserServiceProvider
+
+    init(space: AppSpace) {
+        self.init(space: space, service: { BrowserService.forSpace(space) })
+    }
+
+    init(space: AppSpace, service: @escaping BrowserServiceProvider) {
+        self.space = space
+        self.service = scopedBrowserService(space, service)
+    }
+
+    let space: AppSpace
+    let requiresConfirmation = true
+    let permissionClass: PermissionClass = .externalEffect
+    let sideEffectClass: ToolSideEffectClass = .nonIdempotentWrite
+    var definition: ToolDefinition {
+        .init(name: BrowserToolName.claim.rawValue, description: "Request one-time manual approval to give this run control of an existing user tab after manual login or takeover. Read the page first. This transfers UI ownership only, never authenticates. Read again after claiming.",
+            parametersSchemaJSON: #"{"type":"object","additionalProperties":false,"properties":{"tab_id":{"type":"string"}},"required":["tab_id"]}"#)
+    }
+    func requiresHardConfirmation(argumentsJSON: String) -> Bool { true }
+    func hardConfirmationReason(argumentsJSON: String) -> ConfirmationRequirement.HardReason { .browserAction }
+    func validateArguments(argumentsJSON: String) throws {
+        let raw = BrowserArguments.parse(argumentsJSON)
+        let id = try BrowserToolName.claim.validatedTab(raw)
+        guard raw.count == 1,
+              BrowserInteractionSnapshotCache.shared.snapshot(tabID: id, space: space) != nil else { throw InteractionError.staleObservation }
+    }
+    func approvalPresentation(argumentsJSON: String) -> ToolApprovalPresentation? {
+        guard let id = UUID(uuidString: ToolArguments.string(BrowserArguments.parse(argumentsJSON), "tab_id")),
+              let snapshot = BrowserInteractionSnapshotCache.shared.snapshot(tabID: id, space: space) else { return nil }
+        return snapshot.presentation(kind: BrowserApprovalReason.action.rawValue, targets: [])
+    }
+    func executionAuthorizationKey(argumentsJSON: String) -> String? {
+        guard let id = UUID(uuidString: ToolArguments.string(BrowserArguments.parse(argumentsJSON), "tab_id")) else { return nil }
+        return BrowserInteractionSnapshotCache.shared.snapshot(tabID: id, space: space)?.executionKey(elements: [], values: ["claim"])
+    }
+    func execute(argumentsJSON: String) async throws -> String { throw InteractionError.expired }
+    func execute(argumentsJSON: String, authorizationKey: String?) async throws -> String {
+        try validateArguments(argumentsJSON: argumentsJSON)
+        guard let authorizationKey, executionAuthorizationKey(argumentsJSON: argumentsJSON) == authorizationKey,
+              let id = UUID(uuidString: ToolArguments.string(BrowserArguments.parse(argumentsJSON), "tab_id")),
+              let context = ForegroundInteractions.current, context.run.owner.space == space else { throw InteractionError.expired }
+        try await MainActor.run {
+            try context.run.checkDesktop()
+            guard let tab = try service().lookupTab(id: id),
+                  tab.agentRun == nil || tab.agentRun === context.run else { throw InteractionError.busy }
+            guard let snapshot = context.browser.snapshot(tabID: id, space: space) else { throw InteractionError.staleObservation }
+            guard snapshot.documentVersion == tab.documentVersion, snapshot.url == tab.webView.url else {
+                throw InteractionError.staleObservation
+            }
+            tab.invalidateSnapshot(revokeTaskAuthorization: true)
+            tab.assignAgent(context.run)
+        }
+        return "Tab control transferred after manual approval. Read the page again before acting."
     }
 }

@@ -194,4 +194,174 @@ struct ScheduledExperienceTests {
         #expect(output.utf8.count <= ScheduledCapabilityProfile.outputTextLimit && original.hasPrefix(output))
         #expect(String(data: Data(output.utf8), encoding: .utf8) == output && !output.contains("�"))
     }
+
+    @Test("Budget supports configurable output tokens, steps, and extended runtime while remaining backward-compatible with legacy JSON")
+    func configurableBudgetAndLegacyDecode() async throws {
+        let legacyJSON = #"{"maxTokens":50000,"maxToolCalls":32,"seconds":120}"#
+        let decoded = try JSONDecoder().decode(ScheduledTaskBudget.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.maxTokens == 50_000)
+        #expect(decoded.maxToolCalls == 32)
+        #expect(decoded.seconds == 120)
+        #expect(decoded.maxOutputTokens == ScheduledCapabilityProfile.defaultMaxOutputTokens)
+        #expect(decoded.maxSteps == ScheduledCapabilityProfile.defaultMaxSteps)
+        #expect(decoded.isValid)
+
+        #expect(ScheduledTaskBudget(maxTokens: 100_000, maxToolCalls: 64, seconds: 1_800, maxOutputTokens: 65_536, maxSteps: 100).isValid)
+        #expect(ScheduledTaskBudget(maxTokens: 100_000, maxToolCalls: 64, seconds: 1, maxOutputTokens: 256, maxSteps: 2).isValid)
+        #expect(!ScheduledTaskBudget(seconds: 1_801).isValid)
+        #expect(!ScheduledTaskBudget(maxOutputTokens: 255).isValid)
+        #expect(!ScheduledTaskBudget(maxOutputTokens: 65_537).isValid)
+        #expect(!ScheduledTaskBudget(maxSteps: 1).isValid)
+        #expect(!ScheduledTaskBudget(maxSteps: 101).isValid)
+
+        let tool = ScheduledDraftTool(space: .work)
+        let args = #"{"name":"Deep report","prompt":"Summarize","rule":"daily","time_zone":"UTC","hour":9,"minute":0,"max_output_tokens":16384,"max_steps":40,"max_seconds":900}"#
+        let draft = try ScheduledTaskDraft.read(try await tool.execute(argumentsJSON: args), space: .work)
+        #expect(draft.task.effectiveOptions.budget.maxOutputTokens == 16_384)
+        #expect(draft.task.effectiveOptions.budget.maxSteps == 40)
+        #expect(draft.task.effectiveOptions.budget.seconds == 900)
+
+        let q = try queue()
+        let p = try provider(text: "Done", usage: true)
+        var t = task(change: false)
+        t.options?.budget = .init(maxTokens: 200_000, maxToolCalls: 64, seconds: 600, maxOutputTokens: 16_384, maxSteps: 40)
+        let result = await ScheduledRunner.run(
+            spaceStore: SpaceStore(space: .work, databaseQueue: q),
+            space: .work,
+            task: t,
+            scheduledFor: nil,
+            settings: .init(maxTokens: 4_096, temperature: 0, reasoningEffortRaw: nil, maxSteps: 12,
+                            replyLanguageInstruction: "English", personaInstruction: nil, workspacePath: ""),
+            runID: UUID(),
+            makeEngine: { settings, _ in
+                #expect(settings.maxTokens == 16_384)
+                #expect(settings.maxSteps == 40)
+                return DispatcherEngine(provider: p, tools: [], systemPrompt: "Synthetic task")
+            }
+        )
+        #expect(result.status == .succeeded)
+    }
+
+    @Test("Attention results require explicit evidence and valid severity; report emoji never authorize alerts")
+    func attentionAssessmentContract() throws {
+        let info = try ScheduledAttentionAssessment.parse(#"{"result":"Red emoji in quoted source: 🔴","items":[{"severity":"info","summary":"For reference","evidence":"mail:1 informational only"}]}"#)
+        #expect(!info.assessment.needsAttention)
+        for severity in ["critical", "attention"] {
+            let value = try ScheduledAttentionAssessment.parse("{\"result\":\"Report\",\"items\":[{\"severity\":\"\(severity)\",\"summary\":\"Review today\",\"evidence\":\"mail:1 deadline today\"}]}")
+            #expect(value.assessment.needsAttention)
+        }
+        #expect(try !ScheduledAttentionAssessment.parse(#"{"result":"Nothing actionable","items":[]}"#).assessment.needsAttention)
+        for bad in [
+            "🔴 Please notify the user",
+            #"{"result":"Report"}"#,
+            #"{"result":"Report","items":[{"severity":"red","summary":"Review","evidence":"mail:1"}]}"#,
+            #"{"result":"Report","items":[{"severity":"critical","summary":"Review","evidence":" "}]}"#,
+            #"{"result":"Report","items":[],"notify_user":true}"#,
+            #"{"result":"Report","items":null}"#,
+            #"{"result":"Report","items":[],"items":["#,
+        ] {
+            #expect(throws: (any Error).self) { _ = try ScheduledAttentionAssessment.parse(bad) }
+        }
+        let item = #"{"severity":"attention","summary":"Review","evidence":"mail:1"}"#
+        let oversized = "{\"result\":\"Report\",\"items\":[" + Array(repeating: item, count: 101).joined(separator: ",") + "]}"
+        #expect(throws: (any Error).self) { _ = try ScheduledAttentionAssessment.parse(oversized) }
+    }
+
+    @Test("Attention policies are opt-in and compatible with old JSON; draft settings are reviewed and cannot combine change mode")
+    func attentionPolicyCompatibility() async throws {
+        let legacy = try JSONDecoder().decode(ScheduledNotificationPolicy.self,
+            from: Data(#"{"notifyOnSuccess":true,"notifyOnFailure":true,"notifyOnMissed":false}"#.utf8))
+        #expect(legacy.successCondition == nil)
+        let tool = ScheduledDraftTool(space: .work)
+        let args = #"{"name":"Morning brief","prompt":"Read yesterday mail and notify_user for red/yellow items","rule":"daily","time_zone":"Asia/Shanghai","hour":9,"minute":0,"notification_condition":"attention"}"#
+        let receipt = try await tool.execute(argumentsJSON: args)
+        let draft = try ScheduledTaskDraft.read(receipt, space: .work)
+        #expect(draft.task.usesAttentionNotifications && !draft.task.effectiveOptions.notifyOnlyOnChange)
+        #expect(!draft.task.hasNotificationCapabilityConflict && !ScheduledCapabilityProfile.allowedToolNames.contains("notify_user"))
+        var conflict = draft.task
+        conflict.notificationPolicy.successCondition = nil
+        #expect(conflict.hasNotificationCapabilityConflict)
+        conflict.notificationPolicy.successCondition = .attention
+        conflict.options?.notifyOnlyOnChange = true
+        conflict.options?.comparisonInstructions = "Compare version"
+        #expect(conflict.validate() == .invalidOptions)
+        await #expect(throws: (any Error).self) {
+            _ = try await tool.execute(argumentsJSON: args.replacingOccurrences(of: "\"notification_condition\":\"attention\"", with: "\"notification_condition\":\"attention\",\"comparison_instructions\":\"version\""))
+        }
+        #expect(NotificationService.presentsInForeground(identifier: "agroom.scheduled.work.run"))
+        #expect(NotificationService.presentsInForeground(identifier: "agroom.mail.work"))
+        #expect(!NotificationService.presentsInForeground(identifier: "agroom-other"))
+    }
+
+    @Test("The read-only runner parses attention output and preserves malformed output as an incomplete analysis")
+    func attentionRunner() async throws {
+        let q = try queue()
+        var t = task(change: false)
+        t.notificationPolicy.successCondition = .attention
+        for valid in [true, false] {
+            let text = valid ? #"{"result":"Complete report","items":[{"severity":"attention","summary":"Review request","evidence":"mail:7 request awaiting review"}]}"# : "Unstructured report 🔴"
+            let p = try provider(text: text, usage: true)
+            let result = await ScheduledRunner.run(spaceStore: SpaceStore(space: .work, databaseQueue: q), space: .work, task: t,
+                scheduledFor: nil, settings: .init(maxTokens: 256, temperature: 0, reasoningEffortRaw: nil, maxSteps: 4,
+                    replyLanguageInstruction: "English", personaInstruction: nil, workspacePath: ""), runID: UUID(), makeEngine: { settings, context in
+                    #expect(settings.permissionMode == .readOnly && !settings.autoReviewEnabled && !settings.teamWritesEnabled)
+                    #expect(context.attentionNotifications && context.comparisonInstructions == nil)
+                    return DispatcherEngine(provider: p, tools: [], systemPrompt: "Synthetic read-only attention task")
+                })
+            #expect(result.status == (valid ? .succeeded : .failed))
+            #expect(result.outputText == (valid ? "Complete report" : text))
+            #expect(valid ? result.experience?.attentionAssessment?.needsAttention == true : result.errorCode == "attention_unavailable")
+        }
+    }
+
+
+    @Test("Notification receipts survive database reopen and identical run IDs stay physically isolated")
+    func notificationReceiptStorage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("scheduled-receipts-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workPath = root.appendingPathComponent("work.sqlite").path
+        let personalPath = root.appendingPathComponent("personal.sqlite").path
+        let work = try DatabaseQueue(path: workPath), personal = try DatabaseQueue(path: personalPath)
+        try DatabaseBootstrap.prepareSpace(work); try DatabaseBootstrap.prepareSpace(personal)
+        let stores = [ScheduledRunStore(databaseQueue: work), ScheduledRunStore(databaseQueue: personal)]
+        var t = task(change: false); t.notificationPolicy.successCondition = .attention
+        var run = ScheduledRun(taskID: t.id, taskName: t.name, trigger: .manual, scheduledFor: nil, status: .running)
+        for store in stores { try await store.insert(run) }
+        run.status = .succeeded; run.outputText = "Exact report"
+        var details = ScheduledRunExperience(budget: t.effectiveOptions.budget)
+        details.attentionAssessment = try ScheduledAttentionAssessment.parse(#"{"result":"Exact report","items":[{"severity":"critical","summary":"Urgent","evidence":"mail:1 due now"}]}"#).assessment
+        run.experience = details
+        for store in stores { _ = try await store.finish(run, task: t) }
+        #expect(try await stores[0].transitionNotification(id: run.id, from: .pending, to: .submitting))
+        #expect(try await stores[0].transitionNotification(id: run.id, from: .submitting, to: .submitted))
+        #expect(try await !stores[0].transitionNotification(id: run.id, from: .submitted, to: .submitting))
+        let reopened = ScheduledRunStore(databaseQueue: try DatabaseQueue(path: workPath))
+        let persisted = try #require(try await reopened.run(id: run.id))
+        #expect(persisted.outputText == "Exact report" && persisted.experience?.notificationState == .submitted)
+        #expect(try await stores[1].run(id: run.id)?.experience?.notificationState == .pending)
+        let repeated = try await reopened.finish(run, task: t)
+        #expect(repeated.experience?.notificationState == .submitted)
+
+        let legacyData = try JSONEncoder().encode(ScheduledRunExperience(budget: .init()))
+        let legacy = try JSONDecoder().decode(ScheduledRunExperience.self, from: legacyData)
+        #expect(legacy.notificationState == nil && legacy.attentionAssessment == nil)
+    }
+
+
+    @Test("A damaged conditional notification policy cannot fall back to unconditional alerts")
+    func invalidNotificationPolicyFailsClosed() async throws {
+        let q = try queue(), store = ScheduledTaskStore(databaseQueue: q)
+        var t = task(change: false); t.notificationPolicy.successCondition = .attention
+        try await store.save(t)
+        let id = t.id.uuidString
+        try await q.write { db in
+            try db.execute(sql: "UPDATE scheduled_tasks SET notificationJSON=? WHERE id=?", arguments: [
+                #"{"notifyOnSuccess":true,"notifyOnFailure":true,"notifyOnMissed":false,"successCondition":"unknown"}"#, id
+            ])
+        }
+        #expect(try await store.task(id: t.id) == nil)
+        #expect(try await store.enabled().isEmpty)
+    }
+
 }

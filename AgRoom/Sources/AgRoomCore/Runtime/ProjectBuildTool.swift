@@ -4,6 +4,12 @@ import Foundation
 struct ProjectBuildTool: DispatcherTool {
     static let actions: Set<String> = ["swift_build", "swift_test", "xcode_build", "xcode_test"]
 
+    /// Guidance only: a registered tool and a compatible task/mode make a request possible,
+    /// not approved. The actual call still passes the permission and one-time approval gates.
+    static func canSuggestCheck(registered: Bool, mode: PermissionMode?, taskAllowsHostChecks: Bool) -> Bool {
+        registered && mode == .dangerFullAccess && taskAllowsHostChecks
+    }
+
     static func checkRequirement(_ args: [String: Any], reader: RepositoryReader) throws -> CodingCheckRequirement {
         let keys: Set<String> = ["action", "directory", "project", "workspace", "scheme", "configuration", "test_filter"]
         guard args.keys.allSatisfy(keys.contains), args.values.allSatisfy({ (($0 as? String)?.count ?? 2049) <= 2048 }),

@@ -4,7 +4,7 @@ import Testing
 @testable import AgRoomUI
 
 @MainActor
-@Suite("Actionable user errors")
+@Suite("Actionable user errors", .appKitHost)
 struct ActionableFailureTests {
     @Test("file, database, network, and team failures are localized without private diagnostics")
     func safeLocalizedFailures() {

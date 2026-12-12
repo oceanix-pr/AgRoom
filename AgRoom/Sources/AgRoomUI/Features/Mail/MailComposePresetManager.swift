@@ -239,7 +239,7 @@ struct MailComposePresetManagerView: View {
                 Spacer()
                 Button(L.string("common.close")) { model.close(); dismiss() }.disabled(model.busy || model.dirty).keyboardShortcut(.cancelAction)
             }
-        }.padding(20).frame(width: 700, height: 620)
+        }.padding(20).resizableSheet(minWidth: 620, idealWidth: 760, minHeight: 480, idealHeight: 620)
             .task { await model.load(openImport: true) }.onDisappear { imagePanel?.cancel(nil); model.close() }
             .sheet(item: $model.importAccount) { account in
                 MailSignatureImportView(account: account, makeService: model.makeSyncService) { text in

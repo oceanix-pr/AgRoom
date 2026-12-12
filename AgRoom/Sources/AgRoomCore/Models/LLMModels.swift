@@ -36,6 +36,8 @@ public struct LLMConfig: Codable, Equatable, Sendable {
     var requestOmitsStreamOptions: Bool? = nil
     /// Keep schemas bound to signed continuation while preventing new calls in terminal replies.
     var requestToolChoiceNone: Bool? = nil
+    /// Per-request hint for a confirmed arrangement; never an execution authorization.
+    var requestForcedTool: String? = nil
 
     public init(
         modelName: String = "",
@@ -193,6 +195,8 @@ public enum LLMError: LocalizedError {
     case imageUnsupported
     case responseTooLarge
     case contextBudgetExceeded
+    /// Final input could not be safely retained; the inference request was not sent.
+    case requestRecordingFailed
     case responseParsingFailed(reason: String)
     /// 流式连接静默超时（看门狗）：连续 N 秒未收到任何数据，判定连接已死。
     /// URLSession 超时放宽到 1 小时后，靠它兜底在分钟级发现断连
@@ -217,6 +221,7 @@ public enum LLMError: LocalizedError {
         switch self {
         case .responseTooLarge: return "The model response exceeded local resource limits. Reduce the requested output and retry."
         case .contextBudgetExceeded: return "The request exceeds the local context budget. Reduce project context or enabled tools and continue in a new conversation. File changes are preserved."
+        case .requestRecordingFailed: return "The complete LLM request could not be saved safely. Check available storage and reopen the conversation before retrying. The request was not sent."
         case .providerUnavailable:
             return "No LLM provider available. Please configure one in Settings."
         case .invalidAPIKey:

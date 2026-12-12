@@ -10,7 +10,7 @@ import Vision
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Native task center loading", .serialized)
+@Suite("Native task center loading", .serialized, .appKitHost)
 @MainActor
 struct ProductTaskCenterHostTests {
     @Test("The completed edit card groups paths, opens file diffs, and only undoes changes after confirmation")
@@ -1572,7 +1572,6 @@ struct ProductTaskCenterHostTests {
         #expect(request.template == "organize" && request.files.isEmpty && request.prompt.contains(L.string("product.setup.sample.organize")))
         setupWindow.close()
 
-        var selectedProvider: UUID?
         let store = try #require(host.hub.makeArtifactStore(for: .work))
         let model = ChatViewModel(hub: host.hub, workspaceRegistry: host.registry, observeHostServices: false, draftDefaults: nil,
             makeEngine: { context in
@@ -1583,13 +1582,13 @@ struct ProductTaskCenterHostTests {
                     tools: [FilesWriteTool(service: files, space: context.space)], systemPrompt: "Produce a Markdown report from the supplied evidence.",
                     fileAreaPolicy: policy, executionContext: .init(space: context.space, sessionID: context.sessionID, runID: context.runID,
                         permissionPolicy: PermissionPolicy(mode: context.settings.permissionMode, fileAreaPolicy: policy)), artifactStore: store)
-            }, selectProvider: { selectedProvider = $0 })
+            })
         await model.load()
         model.preferredPermissionMode = .workspaceWrite
         model.inputText = "Keep the previous draft"
         #expect(await model.startFirstTask(request))
         let sessionID = try #require(model.activeSessionId)
-        #expect(selectedProvider == config.id)
+        #expect(model.session(id: sessionID)?.providerID == config.id)
         let progress = try #require(try await preferences.load(FirstResultProgress.self, key: "first-result.progress"))
         #expect(progress.sessionID == sessionID && progress.startedAt == request.startedAt)
         #expect(try await SessionService(databaseQueue: host.queue).fetch(id: sessionID) != nil)
@@ -1817,7 +1816,11 @@ struct ProductTaskCenterHostTests {
         #expect(route?.contentID == item.id.uuidString && route?.page == "knowledge" && route?.space == .work)
         try await pressButton(L.string("search.space.quote"), in: window)
         try await wait(window) { quoted }
-        #expect(host.model.inputText.contains("> " + item.content) && host.model.inputText.hasPrefix("Existing instructions"))
+        #expect(host.model.inputText == "Existing instructions")
+        #expect(host.model.pendingReferences.count == 1)
+        #expect(host.model.pendingReferences.first?.content == item.content)
+        let renderedPrompt = ChatViewModel.engineText(for: ChatMessage(role: .user, content: host.model.inputText, references: host.model.pendingReferences))
+        #expect(renderedPrompt.contains("> " + item.content) && renderedPrompt.hasPrefix("Existing instructions"))
         #expect(host.model.pendingAttachments == [attachment] && !host.model.isAnyRunning)
         #expect(try await service.fetch(id: session.id)?.messages.isEmpty == true)
         model.query = ">"
@@ -1886,7 +1889,7 @@ struct ProductTaskCenterHostTests {
         let host = try fixture(), previousDelegate = NSApplication.shared.delegate, delegate = HostDelegate()
         NSApplication.shared.delegate = delegate
         defer { NSApplication.shared.delegate = previousDelegate; withExtendedLifetime(delegate) {}; try? FileManager.default.removeItem(at: host.root) }
-        let text = try await ScheduledDraftTool(space: .work).execute(argumentsJSON: #"{"name":"NATIVE SCHEDULE DRAFT 4321","prompt":"Inspect only the synthetic source","rule":"daily","time_zone":"UTC","hour":9,"minute":30,"max_tokens":20000,"max_seconds":30}"#)
+        let text = try await ScheduledDraftTool(space: .work).execute(argumentsJSON: #"{"name":"NATIVE SCHEDULE DRAFT 4321","prompt":"Inspect only the synthetic source","rule":"daily","time_zone":"UTC","hour":9,"minute":30,"max_tokens":20000,"max_seconds":30,"notification_condition":"attention"}"#)
         let draft = try ScheduledTaskDraft.read(text, space: .work)
         var message = ChatMessage(role: .assistant, content: "Synthetic schedule draft")
         message.trace = [.init(toolName: "schedule_draft", argumentsPreview: "", resultPreview: text, resultFull: text, duration: 0, succeeded: true)]
@@ -1916,6 +1919,7 @@ struct ProductTaskCenterHostTests {
         if confirm {
             #expect(stored.first?.id == draft.task.id && stored.first?.effectiveOptions.budget.maxTokens == 20_000)
             #expect(stored.first?.schedule.timeZoneIdentifier == "UTC")
+            #expect(stored.first?.usesAttentionNotifications == true)
         }
         #expect(try await host.hub.makeScheduledRunStore(for: .work)?.runs(taskID: draft.task.id).isEmpty == true)
     }
@@ -2057,6 +2061,125 @@ struct ProductTaskCenterHostTests {
         host.model.archiveSessionsIfSafe(session: session)
         #expect(host.model.sessions.first?.isArchived == false)
         #expect(host.model.errorMessage == L.string("workspace.archive.blocked"))
+    }
+
+    @Test("Workspace batch delete respects active/archived filter, hidden visibility, blocking work, and confirmation snapshot")
+    func workspaceBatchDeleteRespectsScopeAndBlocking() async throws {
+        let host = try fixture()
+        defer { try? FileManager.default.removeItem(at: host.root) }
+        let defaultWorkspace = try #require(host.registry.defaultWorkspace(for: .work))
+        let otherWorkspace = try host.registry.createWorkspace(named: "Other Project", for: .work)
+        let sessionService = SessionService(databaseQueue: host.queue)
+
+        func makeSession(
+            title: String,
+            workspace: ChatWorkspace,
+            archived: Bool = false,
+            hidden: Bool = false
+        ) -> ChatSession {
+            var session = ChatSession(
+                id: UUID(),
+                title: title,
+                workspaceId: workspace.id.uuidString
+            )
+            session.isHidden = hidden
+            session.isArchived = archived
+            session.messages = [ChatMessage(role: .user, content: "Message for \(title)")]
+            return session
+        }
+
+        var defaultActive1 = makeSession(title: "Default Active 1", workspace: defaultWorkspace)
+        let defaultActive2 = makeSession(title: "Default Active 2", workspace: defaultWorkspace)
+        let defaultActiveHidden = makeSession(title: "Default Active Hidden", workspace: defaultWorkspace, hidden: true)
+        let defaultArchived1 = makeSession(title: "Default Archived 1", workspace: defaultWorkspace, archived: true)
+        let defaultArchived2 = makeSession(title: "Default Archived 2", workspace: defaultWorkspace, archived: true)
+        let defaultArchivedLate = makeSession(title: "Default Archived Late", workspace: defaultWorkspace, archived: true)
+        let defaultArchivedHidden = makeSession(title: "Default Archived Hidden", workspace: defaultWorkspace, archived: true, hidden: true)
+        let otherArchived = makeSession(title: "Other Archived", workspace: otherWorkspace, archived: true)
+
+        for session in [
+            defaultActive1, defaultActive2, defaultActiveHidden,
+            defaultArchived1, defaultArchived2, defaultArchivedLate, defaultArchivedHidden,
+            otherArchived
+        ] {
+            try await sessionService.save(session)
+        }
+
+        await host.model.load()
+        host.model.setShowHiddenSessions(false)
+        host.model.setSessionFilter(.archived)
+        host.model.activeSessionId = defaultArchived1.id
+        host.model.drafts[defaultArchived1.id] = "archived draft"
+        host.model.drafts[defaultActive2.id] = "active draft"
+
+        // Blocking work on an active session in the same workspace must not block deleting archived sessions.
+        if let activeIdx = host.model.sessions.firstIndex(where: { $0.id == defaultActive1.id }) {
+            defaultActive1.pendingConfirmation = PendingConfirmationSnapshot(
+                messageId: UUID(), toolName: "files_write", argumentsDisplay: "{}"
+            )
+            host.model.sessions[activeIdx].pendingConfirmation = defaultActive1.pendingConfirmation
+        }
+
+        #expect(host.model.deletableSessionCount(in: defaultWorkspace) == 3)
+
+        // Confirmation snapshot only authorizes defaultArchived1 & defaultArchived2, not defaultArchivedLate.
+        let archivedTask = host.model.deleteSessions(
+            in: defaultWorkspace,
+            filter: .archived,
+            includeHidden: false,
+            onlySessionIDs: [defaultArchived1.id, defaultArchived2.id]
+        )
+        await archivedTask?.value
+
+        #expect(host.model.errorMessage == nil)
+        #expect(host.model.session(id: defaultArchived1.id) == nil)
+        #expect(host.model.session(id: defaultArchived2.id) == nil)
+        #expect(host.model.drafts[defaultArchived1.id] == nil)
+        #expect(try await sessionService.fetch(id: defaultArchived1.id) == nil)
+        #expect(try await sessionService.fetch(id: defaultArchived2.id) == nil)
+        #expect(try sessionService.testMessageRowCount(sessionId: defaultArchived1.id.uuidString) == 0)
+        #expect(try sessionService.testMessageRowCount(sessionId: defaultArchived2.id.uuidString) == 0)
+
+        // Unconfirmed, hidden, active, and other-workspace sessions must remain untouched.
+        #expect(host.model.session(id: defaultArchivedLate.id) != nil)
+        #expect(host.model.session(id: defaultArchivedHidden.id) != nil)
+        #expect(host.model.session(id: defaultActive1.id) != nil)
+        #expect(host.model.session(id: defaultActive2.id) != nil)
+        #expect(host.model.session(id: defaultActiveHidden.id) != nil)
+        #expect(host.model.session(id: otherArchived.id) != nil)
+        #expect(host.model.activeSessionId != defaultArchived1.id)
+
+        // Switching to active mode: pending confirmation on defaultActive1 must block batch deletion.
+        host.model.setSessionFilter(.active)
+        #expect(host.model.deletableSessionCount(in: defaultWorkspace) == 2)
+        let blockedTask = host.model.deleteSessions(in: defaultWorkspace)
+        await blockedTask?.value
+        #expect(host.model.errorMessage == L.string("workspace.delete_sessions.blocked"))
+        #expect(host.model.session(id: defaultActive1.id) != nil)
+        #expect(host.model.session(id: defaultActive2.id) != nil)
+        #expect(try await sessionService.fetch(id: defaultActive2.id) != nil)
+
+        // Once blocking work clears and hidden sessions are shown, active batch delete removes all 3 active sessions.
+        if let activeIdx = host.model.sessions.firstIndex(where: { $0.id == defaultActive1.id }) {
+            host.model.sessions[activeIdx].pendingConfirmation = nil
+        }
+        host.model.errorMessage = nil
+        host.model.setShowHiddenSessions(true)
+        #expect(host.model.deletableSessionCount(in: defaultWorkspace) == 3)
+        let activeTask = host.model.deleteSessions(in: defaultWorkspace)
+        await activeTask?.value
+
+        #expect(host.model.errorMessage == nil)
+        #expect(host.model.session(id: defaultActive1.id) == nil)
+        #expect(host.model.session(id: defaultActive2.id) == nil)
+        #expect(host.model.session(id: defaultActiveHidden.id) == nil)
+        #expect(host.model.drafts[defaultActive2.id] == nil)
+        #expect(try await sessionService.fetch(id: defaultActive1.id) == nil)
+        #expect(try await sessionService.fetch(id: defaultActive2.id) == nil)
+        #expect(try await sessionService.fetch(id: defaultActiveHidden.id) == nil)
+        #expect(host.model.session(id: defaultArchivedLate.id) != nil)
+        #expect(host.model.session(id: defaultArchivedHidden.id) != nil)
+        #expect(host.model.session(id: otherArchived.id) != nil)
     }
 
     @Test("Interrupted confirmation remains readable in a narrow dark native host",
@@ -2335,8 +2458,7 @@ struct ProductTaskCenterHostTests {
                     tools: tools + [FilesWriteTool(service: files, space: .work)], systemPrompt: "Read the supplied sources before writing the requested report.",
                     fileAreaPolicy: policy, executionContext: .init(space: .work, sessionID: context.sessionID, runID: context.runID,
                         permissionPolicy: PermissionPolicy(mode: context.settings.permissionMode, fileAreaPolicy: policy)), artifactStore: artifactStore)
-            }, attachmentStore: attachmentStore, importAttachment: { url,_ in try AttachmentService.importFile(at: url, destinationDirectory: host.root.appendingPathComponent("attachments")) },
-            selectProvider: { _ in })
+            }, attachmentStore: attachmentStore, importAttachment: { url,_ in try AttachmentService.importFile(at: url, destinationDirectory: host.root.appendingPathComponent("attachments")) })
         await model.load(); model.preferredPermissionMode = .workspaceWrite; model.inputText = "KEEP SCENARIO DRAFT"
         #expect(await model.startFirstTask(request))
         let sessionID = try #require(model.activeSessionId)
@@ -2514,7 +2636,7 @@ struct ProductTaskCenterHostTests {
             try await pressButton(L.string("chat.composer.less"), in: window, identifier: "chat.composer.advanced")
             try await pressButton(L.string("project.knowledge.none"), in: window, identifier: "chat.project.knowledge")
         } else {
-            try await pressButton(L.string("project.title"), in: window)
+            try await pressButton(L.string("workspace.settings.title"), in: window, identifier: "chat.workspace.settings")
         }
         try await wait(window) { window.attachedSheet != nil }
         let editor = try #require(window.attachedSheet)
@@ -2543,4 +2665,34 @@ struct ProductTaskCenterHostTests {
         #expect(host.registry.workspace(id: workspace.id, in: .work)?.folderURLs == folders)
         #expect(try String(contentsOf: attachment, encoding: .utf8) == "Keep original input")
     }
+
+    @Test("Scheduled run details render independent submission status and evidence in three languages")
+    func nativeScheduledAttentionReceipts() async throws {
+        _ = NSApplication.shared
+        let queue = try DatabaseQueue(); try DatabaseBootstrap.prepareSpace(queue)
+        let spaces = SpaceStore(space: .work, databaseQueue: queue)
+        let scope = Hub(spaceStore: spaces).scope(for: .work)
+        let previous = LanguageManager.shared.currentLanguage
+        defer { LanguageManager.shared.currentLanguage = previous }
+        for language in [AppLanguage.simplifiedChinese, .traditionalChinese, .english] {
+            LanguageManager.shared.currentLanguage = language
+            for state in [ScheduledNotificationState.submitted, .permissionDenied, .categoryDisabled, .submitting, .notNeeded] {
+                var details = ScheduledRunExperience(budget: .init())
+                details.notificationState = state
+                details.attentionAssessment = try ScheduledAttentionAssessment.parse(#"{"result":"Synthetic report","items":[{"severity":"critical","summary":"Urgent synthetic item","evidence":"fixture-mail:1 due today"},{"severity":"attention","summary":"Review synthetic request","evidence":"fixture-mail:2 awaiting review"}]}"#).assessment
+                let run = ScheduledRun(taskID: UUID(), taskName: "Synthetic brief", trigger: .manual, scheduledFor: nil, status: .succeeded, experience: details)
+                let window = mount(ScheduledRunInfoView(spaceScope: scope, space: .work, run: run).padding(), width: 760, height: 460)
+                defer { window.close() }
+                _ = try await waitRendered(window, containing: ScheduledResultText.notification(run))
+                _ = try await waitRendered(window, containing: L.format("scheduled.attention.counts", 1, 1))
+                if state == .submitted {
+                    _ = try await waitRendered(window, containing: L.string("scheduled.notification.submitted.help"))
+                }
+                if let directory = ProcessInfo.processInfo.environment["AGROOM_PRODUCT_SNAPSHOT_DIR"] {
+                    try snapshot(window, to: URL(fileURLWithPath: directory).appendingPathComponent("scheduled-attention-\(language.rawValue)-\(state.rawValue).png"))
+                }
+            }
+        }
+    }
+
 }

@@ -44,7 +44,7 @@ struct KnowledgeTreeSidebar: View {
                         count(model.snapshot.items.count)
                     }
                 } icon: { Image(systemName: "tray.full") }
-                .font(MeetTypography.navigation)
+                .meetIcon(.navigation)
                 .tag(KnowledgeSelection.all)
                 .padding(.vertical, MeetSpacing.xs)
 
@@ -56,7 +56,7 @@ struct KnowledgeTreeSidebar: View {
                         count(unfiled.count)
                     }
                 } icon: { Image(systemName: "tray") }
-                .font(MeetTypography.navigation)
+                .meetIcon(.navigation)
                 .tag(KnowledgeSelection.unfiled)
                 .padding(.vertical, MeetSpacing.xs)
                 .dropDestination(for: String.self) { values, _ in onDrop(values, nil, nil) }
@@ -110,7 +110,7 @@ struct KnowledgeTreeSidebar: View {
             if row.expandable, let node = row.selection.nodeID {
                 Button { model.toggle(node) } label: {
                     Image(systemName: model.expanded.contains(node) ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
+                        .meetIcon(.micro, weight: .semibold)
                         .frame(width: 12, height: 24)
                         .contentShape(Rectangle())
                 }
@@ -121,7 +121,7 @@ struct KnowledgeTreeSidebar: View {
                 Color.clear.frame(width: 12, height: 24)
             }
             Image(systemName: row.icon)
-                .font(MeetTypography.listTitle)
+                .meetIcon(.navigation)
                 .foregroundStyle(model.selection == row.selection ? Color.white : color(for: row.selection))
                 .frame(width: 18)
             Text(row.title)

@@ -8,6 +8,17 @@ enum KnowledgeImageInput: Sendable {
     case bytes(Data, String)
 }
 
+/// 暴露 NSTextView 插入能力给知识库图片插入等外部操作。
+@MainActor
+final class MarkdownEditorHandle {
+    weak var textView: NSTextView?
+
+    func insert(_ snippet: String) {
+        guard let textView else { return }
+        textView.insertText(snippet, replacementRange: textView.selectedRange())
+    }
+}
+
 /// Native text editing keeps the caret/undo stack and intercepts image paste and
 /// drops. Ordinary text, links and Markdown retain NSTextView's standard behavior.
 struct KnowledgeImageTextEditor: NSViewRepresentable {

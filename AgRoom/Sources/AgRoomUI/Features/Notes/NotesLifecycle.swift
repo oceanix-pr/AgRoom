@@ -9,6 +9,10 @@ public enum NotesLifecycle {
     static func setActive(_ model: NotesModel, active isActive: Bool) { active[ObjectIdentifier(model)] = isActive ? model : nil }
     static func retained(space: AppSpace, spaceScope: SpaceScope) -> NotesModel? { active.values.first { $0.space == space && $0.spaceScope.namespace == spaceScope.namespace } }
     static func register(_ model: NotesModel) { entries.removeAll { $0.model == nil }; entries.append(Entry(model)) }
+    public static var hasWorkPreventingUpdate: Bool {
+        entries.contains { $0.model?.recording == true || $0.model?.busy == true }
+    }
+
     public static func prepareForTermination() async -> Bool {
         entries.removeAll { $0.model == nil }
         for entry in entries { if let model = entry.model, !(await model.prepareForTermination()) { return false } }

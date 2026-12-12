@@ -123,11 +123,11 @@ struct AgRoomDaemonMain {
         }
         let sessionService = SessionService(databaseQueue: queue, expectedRestoreVersion:
             SessionRestoreVersion(id: recovered.sessionId, token: recovered.restorationToken))
-        do { try await sessionService.checkRestorationVersion() }
-        catch {
-            store.updateState(id: recovered.id, origin: origin,
-                to: .recoveryRequired(reason: "conversation was restored; old run cannot write back"))
-            HubLogger.shared.error("AgRoomDaemon: restored conversation; old run retained for recovery")
+        do {
+            try await sessionService.checkRestorationVersion()
+            try await sessionService.checkDaemonTarget(recovered)
+        } catch {
+            retain(recovered, origin: origin, store: store, error: error)
             return
         }
         let stableRunID = recovered.settings.taskAuthorization?.runID ?? recovered.id
@@ -148,9 +148,12 @@ struct AgRoomDaemonMain {
 
         // 日志损坏 / 不可读：无法判定是否有未决副作用，绝不能按「空日志」继续自动执行
         if journal.requiresManualRecovery {
-            store.updateState(id: record.id, origin: origin, to: .recoveryRequired(
+            guard store.updateState(id: record.id, origin: origin, to: .recoveryRequired(
                 reason: "side-effect journal could not be read; manual recovery required"
-            ))
+            )) != nil else {
+                HubLogger.shared.error("AgRoomDaemon: recovery state write failed; record retained")
+                return
+            }
             HubLogger.shared.error("AgRoomDaemon: side-effect journal unreadable; manual recovery required")
             return
         }
@@ -158,54 +161,49 @@ struct AgRoomDaemonMain {
         // 恢复规则：有 intent 无 receipt 的副作用结果不确定 → 绝不重放，转人工恢复
         let unresolved = journal.unresolvedOperationIDs()
         if !unresolved.isEmpty {
-            store.updateState(id: record.id, origin: origin, to: .recoveryRequired(
+            guard store.updateState(id: record.id, origin: origin, to: .recoveryRequired(
                 reason: "\(unresolved.count) side-effect operation(s) have no recorded receipt"
-            ))
+            )) != nil else {
+                HubLogger.shared.error("AgRoomDaemon: recovery state write failed; record retained")
+                return
+            }
             HubLogger.shared.error("AgRoomDaemon: unresolved side effects; manual recovery required")
+            return
+        }
+
+        // The transaction and terminal state already succeeded. A crash during
+        // cleanup must never turn a display-only card back into a live run.
+        if record.state == .awaitingInput || record.state == .awaitingConfirmation {
+            do {
+                let cards = try await sessionService.getPendingSnapshots(id: record.sessionId)
+                let target = record.state == .awaitingInput ? cards.question?.messageId : cards.confirmation?.messageId
+                guard target == record.assistantMessageId else { throw DaemonCommitError.incompleteCheckpoint }
+                if !store.removeRecord(id: record.id, origin: origin) {
+                    HubLogger.shared.error("AgRoomDaemon: suspended record cleanup deferred")
+                }
+            } catch {
+                retain(record, origin: origin, store: store, error: error)
+            }
             return
         }
 
         // 回执可能已落盘，但工具批完成快照尚未写回；消息仍有未配对的工具调用。
         // 即使日志无未决 intent，也不能让模型据此生成另一批并自动续跑。
-        if record.snapshot.journalUnavailable || record.snapshot.requiresManualToolRecovery {
-            store.updateState(id: record.id, origin: origin, to: .recoveryRequired(
+        if record.snapshot.journalUnavailable || (record.snapshot.requiresManualToolRecovery && !record.hasPersistedUserAction) {
+            guard store.updateState(id: record.id, origin: origin, to: .recoveryRequired(
                 reason: "side-effect journal or tool batch checkpoint is incomplete; manual recovery required"
-            ))
+            )) != nil else {
+                HubLogger.shared.error("AgRoomDaemon: recovery state write failed; record retained")
+                return
+            }
             HubLogger.shared.error("AgRoomDaemon: incomplete side-effect checkpoint; not auto-resuming")
             return
         }
 
-        // 已进入 committing 的崩溃残留：待提交结果已经保存，直接提交，不重新请求模型
-        if case .committing = record.state, let text = record.pendingFinalText {
-            let snapshot = record.snapshot
-            do {
-                let terminal = try await writeBack(
-                    .finished(
-                        text: text,
-                        thoughts: snapshot.thoughts,
-                        trace: snapshot.trace,
-                        tokens: snapshot.totalTokens,
-                        inputTokens: snapshot.totalInputTokens,
-                        outputTokens: snapshot.totalOutputTokens,
-                        // 完成评估随快照持久化；旧记录缺该字段时按「未评估」兼容
-                        completion: snapshot.completion ?? .unassessed
-                    ),
-                    finalSnapshot: snapshot,
-                    record: record,
-                    sessionService: sessionService
-                )
-                guard store.updateState(id: record.id, origin: origin, to: terminal) != nil else {
-                    throw DaemonStateWriteFailure(detail: "terminal state could not be persisted")
-                }
-                store.removeRecord(id: record.id, origin: origin)
-                ConversationAttachmentStore(space: record.space).discard(runID: stableRunID)
-                HubLogger.shared.info("AgRoomDaemon: committed from checkpoint (\(describe(terminal)))")
-            } catch {
-                // 提交失败：保留记录，下次启动继续提交
-                HubLogger.shared.error(
-                    "AgRoomDaemon: commit from checkpoint failed; record retained: "
-                        + HubLogger.safeErrorSummary(error))
-            }
+        if record.state == .committing || record.pendingFinalText != nil || record.pendingCommit != nil {
+            var pending = record
+            pending.state = .committing
+            await commit(pending, origin: origin, store: store, service: sessionService)
             return
         }
 
@@ -333,33 +331,11 @@ struct AgRoomDaemonMain {
                 HubLogger.shared.error("AgRoomDaemon: uncertain side-effect outcome; record retained")
                 return
             }
-            // 进入 committing 前先保存待提交结果：崩溃后可直接提交，不重跑模型
-            if case let .finished(text, _, _, _, _, _, _) = outcome {
-                checkpoints.setPendingFinalText(text, snapshot: finalSnapshot, budget: engine.budgetCheckpoint)
-            } else {
-                checkpoints.apply(finalSnapshot, budget: engine.budgetCheckpoint)
-            }
-            if checkpoints.writeFailed {
-                throw DaemonStateWriteFailure(detail: "pending commit could not be persisted")
-            }
-            guard store.updateState(id: record.id, origin: origin, to: .committing) != nil else {
-                throw DaemonStateWriteFailure(detail: "committing state could not be persisted")
-            }
-            try await writer.finish()
-            let terminal = try await writeBack(
-                outcome,
-                finalSnapshot: finalSnapshot,
-                record: checkpoints.current,
-                sessionService: sessionService
-            )
-            guard store.updateState(id: record.id, origin: origin, to: terminal) != nil else {
-                throw DaemonStateWriteFailure(detail: "terminal state could not be persisted")
-            }
-            // 终态与挂起态都已完整写入会话库后，才确认并删除记录
-            // （挂起态由 App 从会话库恢复，不依赖该记录）
-            store.removeRecord(id: record.id, origin: origin)
-            if case .completed = terminal { ConversationAttachmentStore(space: record.space).discard(runID: stableRunID) }
-            HubLogger.shared.info("AgRoomDaemon: run completed (\(describe(terminal)))")
+            var pending = checkpoints.current
+            pending.snapshot = finalSnapshot
+            pending.settings.taskBudget = engine.budgetCheckpoint ?? pending.settings.taskBudget
+            pending.stageCommit(outcome)
+            await persistAndCommit(pending, progress: writer, origin: origin, store: store, service: sessionService)
         } catch is DaemonStateWriteFailure {
             // 状态落盘失败：不写错误回执也不删记录——唯一凭证必须保留给下次恢复
             if let progress { try? await progress.finish() }
@@ -371,30 +347,66 @@ struct AgRoomDaemonMain {
                 engineJournalUnavailable: executingEngine?.isJournalUnavailable ?? false,
                 snapshot: latestSnapshot
             ) {
-                _ = store.updateState(id: record.id, origin: origin, to: .recoveryRequired(
+                guard store.updateState(id: record.id, origin: origin, to: .recoveryRequired(
                     reason: "side-effect outcome or checkpoint is uncertain; manual recovery required"
-                ))
+                )) != nil else {
+                    HubLogger.shared.error("AgRoomDaemon: recovery state write failed; record retained")
+                    return
+                }
                 HubLogger.shared.error("AgRoomDaemon: execution failed with uncertain side effects; record retained")
                 return
             }
-            do {
-                if let progress {
-                    try await progress.finish()
-                }
-                try await errorWriteBack(sessionService, record: record, error: error,
-                                         snapshot: executingEngine?.takeSnapshot())
-                store.removeRecord(id: record.id, origin: origin)
-                ConversationAttachmentStore(space: record.space).discard(runID: stableRunID)
-                HubLogger.shared.error(
-                    "AgRoomDaemon: execution failed and error was persisted: "
-                        + HubLogger.safeErrorSummary(error))
-            } catch {
-                // 写回失败时保留记录，下一次启动仍可发现并恢复，不能把唯一凭证删掉。
-                HubLogger.shared.error(
-                    "AgRoomDaemon: write-back failed; record retained: "
-                        + HubLogger.safeErrorSummary(error))
-            }
+            var pending = checkpoints.current
+            pending.snapshot = latestSnapshot
+            pending.state = .committing
+            pending.pendingCommit = .failure("Background execution failed: \(error.localizedDescription)", .classify(error))
+            await persistAndCommit(pending, progress: progress, origin: origin, store: store, service: sessionService)
         }
+    }
+
+    @MainActor
+    private static func persistAndCommit(_ result: DaemonRunRecord, progress: ProgressWriter?,
+                                         origin: DaemonRecordOrigin, store: DaemonHandoffStore, service: SessionService) async {
+        var pending = result
+        pending.updatedAt = Date()
+        let persisted = store.writeRecord(pending, origin: origin)
+        do { try await progress?.finish() }
+        catch {
+            retain(pending, origin: origin, store: store, error: error)
+            return
+        }
+        guard persisted else {
+            HubLogger.shared.error("AgRoomDaemon: result checkpoint write failed; record retained")
+            return
+        }
+        await commit(pending, origin: origin, store: store, service: service)
+    }
+
+    @MainActor
+    private static func commit(_ pending: DaemonRunRecord, origin: DaemonRecordOrigin,
+                               store: DaemonHandoffStore, service: SessionService) async {
+        do {
+            let terminal = try await pending.commit(to: service, store: store, origin: origin)
+            if terminal == .completed {
+                ConversationAttachmentStore(space: pending.space).discard(runID: pending.settings.taskAuthorization?.runID ?? pending.id)
+            }
+            HubLogger.shared.info("AgRoomDaemon: committed (\(describe(terminal)))")
+        } catch {
+            retain(pending, origin: origin, store: store, error: error)
+        }
+    }
+
+    private static func retain(_ record: DaemonRunRecord, origin: DaemonRecordOrigin,
+                               store: DaemonHandoffStore, error: Error) {
+        guard let reason = DaemonRunRecord.recoveryReason(for: error) else {
+            HubLogger.shared.error("AgRoomDaemon: database or checkpoint unavailable; record retained: " + HubLogger.safeErrorSummary(error))
+            return
+        }
+        guard store.updateState(id: record.id, origin: origin, to: .recoveryRequired(reason: reason)) != nil else {
+            HubLogger.shared.error("AgRoomDaemon: recovery state write failed; record retained")
+            return
+        }
+        HubLogger.shared.error("AgRoomDaemon: " + reason)
     }
 
     /// 状态可读名（日志用，不记录提示词/参数/正文）
@@ -410,164 +422,7 @@ struct AgRoomDaemonMain {
         }
     }
 
-    // MARK: - Outcome Write-back
-
-    /// 结果写回（与 App 的 handleOutcome 同语义）：
-    /// 完成 → 正文/思维链/轨迹/用量；挂起 → 持久化挂起快照列，等 App 重启恢复。
-    /// 返回该轮应当落到的持久化终态（completed / awaitingConfirmation / awaitingInput）
-    @MainActor
-    private static func writeBack(
-        _ outcome: DispatcherOutcome,
-        finalSnapshot: EngineRunSnapshot,
-        record: DaemonRunRecord,
-        sessionService: SessionService
-    ) async throws -> DaemonRunState {
-        switch outcome {
-        case let .finished(text, _, trace, tokens, inputTokens, outputTokens, completion):
-            try await sessionService.updateMessage(
-                sessionId: record.sessionId,
-                messageId: record.assistantMessageId,
-                expectedTaskRunID: record.settings.taskAuthorization?.runID
-            ) { message in
-                message.content = text
-                message.providerTurn = completion.isIncomplete ? nil : finalSnapshot.completedProviderTurn?.bound(to: text)
-                // 引擎正常结束 ≠ 任务完成：产物缺失/脚本失败按未完成落库，界面据此展示阻塞原因
-                message.runStatus = completion.isIncomplete ? .incomplete : .succeeded
-                message.completion = completion.status == .unassessed ? nil : completion
-                if let report = finalSnapshot.contextReport {
-                    var merged = report
-                    if let source = message.contextReport { merged.mergeHistoryDisplay(from: source) }
-                    merged.attachments = message.contextReport?.attachments ?? []
-                    merged.attachmentWarnings = message.contextReport?.attachmentWarnings
-                    merged.omittedImages = message.contextReport?.omittedImages ?? []
-                    message.contextReport = merged
-                }
-                applyThoughts(finalSnapshot, to: &message)
-                message.trace = trace.isEmpty ? nil : trace
-                message.tokenCount = tokens
-                message.inputTokens = inputTokens
-                message.outputTokens = outputTokens
-                syncActiveVariation(&message)
-            }
-            return .completed
-
-        case let .needsConfirmation(toolName, argumentsDisplay, changePreview, requirement):
-            try await sessionService.updateMessage(sessionId: record.sessionId, messageId: record.assistantMessageId, expectedTaskRunID: record.settings.taskAuthorization?.runID) { $0.runStatus = .waitingForConfirmation }
-            // 挂起：续跑累计的思维链/轨迹写回消息 + 快照列持久化（App 重启重建确认卡续跑）
-            try await writeSuspensionState(
-                finalSnapshot: finalSnapshot,
-                record: record,
-                sessionService: sessionService
-            )
-            try await sessionService.setPending(
-                sessionId: record.sessionId,
-                confirmation: PendingConfirmationSnapshot(
-                    messageId: record.assistantMessageId,
-                    toolName: toolName,
-                    argumentsDisplay: argumentsDisplay,
-                    changePreview: changePreview,
-                    requirement: requirement
-                ),
-                question: nil
-            )
-            return .awaitingConfirmation
-
-        case .waitingForInput(let form):
-            try await sessionService.updateMessage(sessionId: record.sessionId, messageId: record.assistantMessageId, expectedTaskRunID: record.settings.taskAuthorization?.runID) { $0.runStatus = .waitingForInput }
-            try await writeSuspensionState(
-                finalSnapshot: finalSnapshot,
-                record: record,
-                sessionService: sessionService
-            )
-            try await sessionService.setPending(
-                sessionId: record.sessionId,
-                confirmation: nil,
-                question: PendingQuestionSnapshot(
-                    messageId: record.assistantMessageId,
-                    form: form
-                )
-            )
-            return .awaitingInput
-        }
-    }
-
-    /// 挂起态消息写回：思维链/轨迹落库（正文已在流式进度中落库，不动）
-    @MainActor
-    private static func writeSuspensionState(
-        finalSnapshot: EngineRunSnapshot,
-        record: DaemonRunRecord,
-        sessionService: SessionService
-    ) async throws {
-        let trace = finalSnapshot.trace
-        try await sessionService.updateMessage(
-            sessionId: record.sessionId,
-            messageId: record.assistantMessageId,
-            expectedTaskRunID: record.settings.taskAuthorization?.runID
-        ) { message in
-            applyThoughts(finalSnapshot, to: &message)
-            message.trace = trace.isEmpty ? nil : trace
-            syncActiveVariation(&message)
-        }
-    }
-
-    private static func applyThoughts(_ snapshot: EngineRunSnapshot, to message: inout ChatMessage) {
-        let transcript = snapshot.thoughts.joined(separator: "\n\n")
-        if let usage = snapshot.reasoningTokenUsage {
-            message.thoughts = transcript.isEmpty ? nil : transcript
-            message.reasoningTokenUsage = usage
-        } else if !transcript.isEmpty {
-            // 兼容尚未执行新版引擎的旧待提交记录。
-            let previous = message.thoughts ?? ""
-            message.thoughts = previous.isEmpty ? transcript : previous + "\n\n" + transcript
-        }
-    }
-
-    /// 失败写回（App 的 replaceAssistantWithError 同语义）：重建为错误消息，
-    /// 继承思考过程/轨迹/附件/版本记录
-    @MainActor
-    private static func errorWriteBack(
-        _ sessionService: SessionService,
-        record: DaemonRunRecord,
-        error: Error,
-        snapshot: EngineRunSnapshot? = nil
-    ) async throws {
-        let errorText = "Background execution failed: \(error.localizedDescription)"
-        try await sessionService.updateMessage(
-            sessionId: record.sessionId,
-            messageId: record.assistantMessageId,
-            expectedTaskRunID: record.settings.taskAuthorization?.runID
-        ) { message in
-            if let snapshot { applyThoughts(snapshot, to: &message) }
-            message = message.appendingError(errorText)
-        }
-    }
-
-    // MARK: - Helpers
-
-    /// 镜像 content/thoughts/trace/tokens 回当前激活版本
-    /// （维持「content 镜像 variations[active]」不变量，与 App 的 syncActiveVariationSnapshot 一致）
-    private static func syncActiveVariation(_ message: inout ChatMessage) {
-        guard var variations = message.variations, !variations.isEmpty,
-              message.activeVariationIndex >= 0,
-              message.activeVariationIndex < variations.count else { return }
-        variations[message.activeVariationIndex].content = message.content
-        variations[message.activeVariationIndex].providerTurn = message.providerTurn
-        variations[message.activeVariationIndex].thoughts = message.thoughts
-        variations[message.activeVariationIndex].reasoningTokenUsage = message.reasoningTokenUsage
-        variations[message.activeVariationIndex].trace = message.trace
-        variations[message.activeVariationIndex].tokenCount = message.tokenCount
-        variations[message.activeVariationIndex].inputTokens = message.inputTokens
-        variations[message.activeVariationIndex].outputTokens = message.outputTokens
-        variations[message.activeVariationIndex].runStatus = message.runStatus
-        variations[message.activeVariationIndex].contextReport = message.contextReport
-        variations[message.activeVariationIndex].completion = message.completion
-        variations[message.activeVariationIndex].taskRun = message.taskRun
-        variations[message.activeVariationIndex].sourceTaskRunID = message.sourceTaskRunID
-        message.variations = variations
-    }
 }
-
-// MARK: - Checkpoint Writer（工具批检查点持久化）
 
 /// 任务检查点写入器：把引擎在工具批边界给出的快照持久化到任务记录。
 /// 回调来自引擎运行线程（非 MainActor），独立串行 I/O 队列拥有记录副本；
@@ -595,17 +450,6 @@ private final class CheckpointWriter: @unchecked Sendable {
             record.updatedAt = Date()
             guard store.writeRecord(record, origin: origin) else { failed = true; return false }
             return true
-        }
-    }
-
-    /// committing 前保存待提交结果（正文 + 最终快照）
-    func setPendingFinalText(_ text: String, snapshot: EngineRunSnapshot, budget: ExecutionBudgetCheckpoint?) {
-        queue.sync {
-            record.pendingFinalText = text
-            record.snapshot = snapshot
-            record.settings.taskBudget = budget ?? record.settings.taskBudget
-            record.updatedAt = Date()
-            if !store.writeRecord(record, origin: origin) { failed = true }
         }
     }
 

@@ -28,6 +28,9 @@ extension CloudProvider {
         if shouldSendTemperature(config, omit: omitTemperature) { body["temperature"] = config.temperature }
         if !tools.isEmpty {
             if config.requestToolChoiceNone == true { body["tool_choice"] = "none" }
+            else if let name = config.requestForcedTool, tools.contains(where: { $0.name == name }) {
+                body["tool_choice"] = ["type": "function", "name": name]
+            }
             body["tools"] = try tools.map { tool -> [String: Any] in
                 ["type": "function", "name": tool.name, "description": tool.description,
                  "parameters": try validatedToolSchema(tool),
@@ -85,7 +88,8 @@ extension CloudProvider {
         let status = json["status"] as? String
         if status == "failed" || json["error"] is [String: Any] {
             let error = json["error"] as? [String: Any]
-            throw LLMError.networkError(statusCode: -1, message: String((error?["message"] as? String ?? "Responses generation failed").prefix(4096)))
+            let message = String((error?["message"] as? String ?? "Responses generation failed").prefix(4096))
+            throw LLMError.networkError(statusCode: Self.streamErrorStatusCode(errorObject: error, message: message), message: message)
         }
         guard status == "completed" || status == "incomplete",
               let output = json["output"] as? [[String: Any]] else {
@@ -251,7 +255,8 @@ extension CloudProvider {
                 return reply
             case "response.failed", "error":
                 let error = json["error"] as? [String: Any]
-                throw LLMError.networkError(statusCode: -1, message: String((error?["message"] as? String ?? json["message"] as? String ?? "Responses stream failed").prefix(4096)))
+                let message = String((error?["message"] as? String ?? json["message"] as? String ?? "Responses stream failed").prefix(4096))
+                throw LLMError.networkError(statusCode: Self.streamErrorStatusCode(errorObject: error, message: message), message: message)
             default: break
             }
             return nil

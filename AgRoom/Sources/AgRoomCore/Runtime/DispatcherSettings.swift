@@ -105,8 +105,12 @@ public enum DispatcherSettings {
     /// 团队写文件开关（默认关闭）：即使开启，每次写入仍需任务板逐次审批，
     /// 且只允许写当前会话工作区内的 UTF-8 文本文件。
     public static let teamWritesEnabledKey = "agroom.dispatcher.teamWritesEnabled"
+    /// 协作执行阶段是否允许在工作区内受控编辑/写入（默认开启，仍受会话只读模式、角色分级与逐次审批约束）
     public static var teamWritesEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: teamWritesEnabledKey) }
+        get {
+            guard UserDefaults.standard.object(forKey: teamWritesEnabledKey) != nil else { return true }
+            return UserDefaults.standard.bool(forKey: teamWritesEnabledKey)
+        }
         set { UserDefaults.standard.set(newValue, forKey: teamWritesEnabledKey) }
     }
 

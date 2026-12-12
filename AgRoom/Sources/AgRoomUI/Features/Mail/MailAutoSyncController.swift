@@ -5,15 +5,6 @@ import SwiftUI
 import UserNotifications
 import AgRoomCore
 
-/// Immutable delegate: only mailbox requests opt into foreground presentation.
-/// Other notification categories retain the default presentation behavior.
-private final class MailForegroundNotifications: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
-    static let shared = MailForegroundNotifications()
-    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        notification.request.identifier.hasPrefix("agroom.mail.") ? [.banner, .sound] : []
-    }
-}
-
 @MainActor @Observable
 final class MailAutoSyncController {
     private static var monitorOwners: [ObjectIdentifier: UUID] = [:]
@@ -190,7 +181,7 @@ final class MailAutoSyncController {
         content.subtitle = L.string(space.nameKey)
         content.body = L.format("mail.autoSync.notificationBody", count)
         content.sound = .default
-        if center.delegate == nil { center.delegate = MailForegroundNotifications.shared }
+        NotificationService.installForegroundPresentationIfNeeded()
         do { try await center.add(UNNotificationRequest(identifier: "agroom.mail." + space.rawValue, content: content, trigger: nil)) }
         catch { if generation == epoch { self.error = L.string("mail.autoSync.notificationFailed") } }
     }

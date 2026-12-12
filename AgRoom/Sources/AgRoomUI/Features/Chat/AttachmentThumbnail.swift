@@ -27,13 +27,17 @@ actor AttachmentThumbnailLoader {
     }
 
     func image(for request: Request) -> CGImage? {
-        guard !Task.isCancelled, (1...1024).contains(request.pixels), let key = version(of: request) else { return nil }
+        guard !Task.isCancelled, (1...1024).contains(request.pixels) else { return nil }
+        let url = URL(fileURLWithPath: request.path)
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let key = version(of: request) else { return nil }
         if let cached = cache.object(forKey: key as NSString) { return cached }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: request.pixels
         ]
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: request.path) as CFURL,
+        guard let source = CGImageSourceCreateWithURL(url as CFURL,
                                                       [kCGImageSourceShouldCache: false] as CFDictionary),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
               !Task.isCancelled, version(of: request) == key else { return nil }

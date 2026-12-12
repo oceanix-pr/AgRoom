@@ -29,7 +29,7 @@ struct ImageViewerSheet: View {
                 Spacer()
                 Button(action: { dismiss() }) {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
+                        .meetIcon(.navigation)
                         .foregroundColor(.secondary)
                 }
                 .buttonStyle(.plain)
@@ -99,10 +99,12 @@ struct ImageViewerSheet: View {
             .padding(.vertical, 10)
         }
         // 默认 16:10（960×600），Sheet 窗口居中于父窗口；可手动拖拽边缘自由调整大小
-        .frame(minWidth: 480, idealWidth: 960, maxWidth: .infinity, minHeight: 320, idealHeight: 600, maxHeight: .infinity)
-        .background(SheetResizeEnabler())
+        .resizableSheet(minWidth: 480, idealWidth: 960, minHeight: 320, idealHeight: 600)
         .task {
-            image = NSImage(contentsOfFile: attachment.path)
+            let url = URL(fileURLWithPath: attachment.path)
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            image = NSImage(contentsOf: url)
         }
     }
 
@@ -180,36 +182,6 @@ struct ImageViewerSheet: View {
             try png.write(to: url)
         } catch {
             HubLogger.shared.error("Image save failed: \(HubLogger.safeErrorSummary(error))")
-        }
-    }
-}
-
-// MARK: - Sheet Resize Enabler
-
-/// 让 SwiftUI Sheet 的宿主窗口支持手动拖拽调整大小
-/// （macOS 上 Sheet 默认固定尺寸，需在窗口样式掩码中补上 .resizable）
-struct SheetResizeEnabler: NSViewRepresentable {
-    func makeNSView(context: Context) -> HookView { HookView() }
-    func updateNSView(_ nsView: HookView, context: Context) {}
-
-    /// 让承载 Sheet 的 NSWindow 变为可拖拉调整大小。
-    /// 只在挂载到窗口时补插 .resizable：立即一次 + 主队列延迟一次
-    /// （SwiftUI 可能在内容挂载后才重置样式掩码，延迟重试可覆盖；
-    /// 绝不能在 layout() 里改窗口样式——那会在 AppKit 布局期触发
-    /// layoutSubtreeIfNeeded 递归，导致界面卡死）
-    final class HookView: NSView {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            applyResizable()
-            // 延迟到当前布局周期结束再补一次
-            DispatchQueue.main.async { [weak self] in
-                self?.applyResizable()
-            }
-        }
-
-        private func applyResizable() {
-            guard let window, !window.styleMask.contains(.resizable) else { return }
-            window.styleMask.insert(.resizable)
         }
     }
 }

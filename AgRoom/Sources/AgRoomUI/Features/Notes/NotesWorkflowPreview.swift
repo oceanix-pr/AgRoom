@@ -36,6 +36,6 @@ struct NotesWorkflowPreview: View {
                 Spacer()
                 Button(L.string("notes.pipeline.start")) { model.confirmWorkflow(languages: languageEdits); dismiss() }.buttonStyle(.borderedProminent).disabled(model.busy || plans.allSatisfy { $0.steps.isEmpty })
             }
-        }.padding(24).frame(width: 620, height: 580)
+        }.padding(24).resizableSheet(minWidth: 520, idealWidth: 640, minHeight: 420, idealHeight: 580)
     }
 }

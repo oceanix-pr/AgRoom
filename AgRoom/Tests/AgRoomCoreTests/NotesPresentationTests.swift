@@ -11,6 +11,7 @@ import Synchronization
 
 private final class EntryFixtureBundle {}
 
+@Suite(.appKitHost)
 @MainActor
 struct NotesPresentationTests {
     /// Coordinates are in points in the same 1480 × 900 host as the comparison images.
@@ -91,12 +92,20 @@ struct NotesPresentationTests {
             let top = host.isFlipped ? center.y : host.bounds.height - center.y
             return (0..<50).contains(top) && center.x < 320 && !(button is NSPopUpButton)
         }
-        let new = try #require(actions.first)
+        // The category and grouping controls precede New Note in the same row.
+        let label = L.string("notes.new")
+        let named = actions.first {
+            $0.accessibilityLabel() == label || $0.accessibilityTitle() == label || $0.toolTip == label
+        }
+        // SwiftUI can expose the label on a virtual node only. In that host
+        // use the third toolbar button and verify the actual sheet below.
+        let new = try #require(named ?? actions.dropFirst(2).first)
         let center = new.convert(NSPoint(x: new.bounds.midX, y: new.bounds.midY), to: nil)
         try window.sendTestClick(at: center)
         let deadline = ContinuousClock.now + .seconds(4)
         while window.attachedSheet == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         let sheet = try #require(window.attachedSheet)
+        try #require(model.captureDraft != nil)
         try await Task.sleep(for: .milliseconds(200))
         let content = try #require(sheet.contentView)
         let target = ProcessInfo.processInfo.environment["AGROOM_ENTRY_SNAPSHOT_DIR"]
@@ -170,9 +179,69 @@ struct NotesPresentationTests {
         }
         #expect(model.player === player && (2..<4).contains(player.currentTime().seconds) && player.rate > 0)
         #expect(player.currentItem?.forwardPlaybackEndTime.seconds == 4)
-        #expect(MeetingSection.availableTabs(professional: false, hasVideoAttachment: true) == [.transcript, .summary])
-        #expect(MeetingSection.availableTabs(professional: true, hasVideoAttachment: false) == [.transcript, .summary])
-        #expect(MeetingSection.availableTabs(professional: true, hasVideoAttachment: true) == [.transcript, .visual, .summary])
+        #expect(MeetingSection.availableTabs(professional: false, hasVideoAttachment: true) == [.transcript, .summary, .todos])
+        #expect(MeetingSection.availableTabs(professional: true, hasVideoAttachment: false) == [.transcript, .summary, .todos])
+        #expect(MeetingSection.availableTabs(professional: true, hasVideoAttachment: true) == [.transcript, .visual, .summary, .todos])
+    }
+
+    @Test func markdownTitlesAndRowPreviewsAvoidDuplication() async throws {
+        #expect(WorkNote.plainTitleLine("**角色** 你是面向全球开发者受众的专家") == "角色 你是面向全球开发者受众的专家")
+        #expect(WorkNote.plainTitleLine("## 周会纪要 [文档](https://example.com)") == "周会纪要 文档")
+        #expect(WorkNote.plainTitleLine("- [ ] 检查 `foo_bar_baz` 状态") == "检查 foo_bar_baz 状态")
+
+        let queue = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(queue)
+        let model = NotesModel(hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue)), space: .work)
+        let store = try #require(model.store)
+
+        let shortSingle = try await store.createQuickNote(text: "你好！我是阿吉。请问有什么可以帮你的吗？", image: nil, imageName: "", imageTitle: "")
+        #expect(shortSingle.title == "你好！我是阿吉。请问有什么可以帮你的吗？")
+        let shortRow = NoteRowPresentation(note: shortSingle, files: [], recording: nil, number: nil)
+        #expect(shortRow.preview.isEmpty)
+
+        let markdownMulti = try await store.createQuickNote(
+            text: "**角色** 你是面向全球开发者受众的资深产品设计师，负责制定长期体验规范\n下面是可直接复用的提示词",
+            image: nil,
+            imageName: "",
+            imageTitle: ""
+        )
+        #expect(!markdownMulti.title.contains("**"))
+        #expect(markdownMulti.title.hasSuffix("…"))
+        let multiRow = NoteRowPresentation(note: markdownMulti, files: [], recording: nil, number: nil)
+        #expect(multiRow.preview == "下面是可直接复用的提示词")
+
+        let longSingle = try await store.createQuickNote(
+            text: "这是一段超过三十个字符的单行纯文字笔记内容，用来验证列表预览会继续展示后半段而不会把前半段标题再重复一遍",
+            image: nil,
+            imageName: "",
+            imageTitle: ""
+        )
+        let longRow = NoteRowPresentation(note: longSingle, files: [], recording: nil, number: nil)
+        #expect(longRow.preview.hasPrefix("…"))
+        #expect(!longRow.preview.contains("这是一段超过三十个字符"))
+    }
+
+    @Test func todoDraftSavePersistsWithoutSavingExplicitBodyDraft() async throws {
+        let queue = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(queue)
+        let model = NotesModel(hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue)), space: .work)
+        let store = try #require(model.store)
+        #expect(await model.create(.init(text: "纯文字笔记内容")))
+        let original = try #require(model.draft)
+        model.beginBodyEdit()
+        model.bodyEdit?.text = "未保存正文草稿"
+        model.draft?.todos.append(NoteTodo(title: "核对交付清单"))
+        #expect(model.hasUnsavedDraft)
+        model.scheduleDraftSave(immediate: true)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while model.hasUnsavedDraft && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(!model.hasUnsavedDraft)
+        let saved = try #require(try await store.get(id: original.id))
+        #expect(saved.todos.map(\.title) == ["核对交付清单"])
+        #expect(saved.text == "纯文字笔记内容")
+        #expect(model.bodyEdit?.text == "未保存正文草稿")
     }
 
     @Test func listKindsPreviewsDurationsAndRetainedVisuals() async throws {
@@ -404,6 +473,20 @@ struct NotesPresentationTests {
         #expect(model?.busy == false)
         model = nil
         #expect(observed == nil)
+    }
+
+    @Test func updateWaitsForNoteRecordingAndProcessing() throws {
+        let queue = try DatabaseQueue()
+        try DatabaseBootstrap.prepareSpace(queue)
+        let model = NotesModel(hub: Hub(spaceStore: SpaceStore(space: .work, databaseQueue: queue)), space: .work)
+        #expect(!NotesLifecycle.hasWorkPreventingUpdate)
+        model.recording = true
+        #expect(NotesLifecycle.hasWorkPreventingUpdate)
+        model.busy = true
+        model.recording = false
+        #expect(NotesLifecycle.hasWorkPreventingUpdate)
+        model.busy = false
+        #expect(!NotesLifecycle.hasWorkPreventingUpdate)
     }
 
     @Test func quittingStalledOperationHasDeadlineAndReleasesModelAfterCompletion() async throws {

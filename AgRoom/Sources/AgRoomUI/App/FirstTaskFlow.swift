@@ -46,6 +46,7 @@ final class FirstTaskSetupModel {
     private var providerLoadID = UUID()
     private var mailLoadID = UUID()
     private var visible = false
+    private var pendingAutoTestProviderID: UUID?
 
     init(scope: SpaceScope) {
         let space = scope.space
@@ -125,6 +126,13 @@ final class FirstTaskSetupModel {
         return task
     }
 
+    /// 快速接入保存后重载提供商并自动衔接显式连接验证，避免用户二次点击“验证连接”。
+    @discardableResult
+    func configurationChangedAndTest(preferredID: UUID?) -> Task<Void, Never> {
+        pendingAutoTestProviderID = preferredID
+        return configurationChanged()
+    }
+
     private func reloadProviders(ticket suppliedTicket: UUID? = nil) async {
         guard visible, isCurrentSpace(), !Task.isCancelled else { return }
         let ticket = suppliedTicket ?? UUID()
@@ -137,8 +145,17 @@ final class FirstTaskSetupModel {
             guard visible, providerLoadID == ticket, isCurrentSpace(), !Task.isCancelled else { return }
             let previous = provider
             providers = values
-            if !values.contains(where: { $0.id == selectedProvider }) { selectedProvider = values.first?.id }
+            if let preferred = pendingAutoTestProviderID, values.contains(where: { $0.id == preferred }) {
+                selectedProvider = preferred
+            } else if !values.contains(where: { $0.id == selectedProvider }) {
+                selectedProvider = values.first?.id
+            }
             if provider != previous { invalidateProbe() }
+            if let autoID = pendingAutoTestProviderID, selectedProvider == autoID, provider != nil {
+                pendingAutoTestProviderID = nil
+                loadingProviders = false
+                testConnection()
+            }
         } catch {
             if visible, isCurrentSpace(), providerLoadID == ticket, !Task.isCancelled {
                 providers = []
@@ -239,6 +256,7 @@ final class FirstTaskSetupModel {
 
     func cancel() {
         visible = false; presentationID = UUID(); providerLoadID = UUID(); mailLoadID = UUID(); loadingMail = false
+        pendingAutoTestProviderID = nil
         providerLoadTask?.cancel(); providerLoadTask = nil; loadingProviders = false
         invalidateProbe()
     }

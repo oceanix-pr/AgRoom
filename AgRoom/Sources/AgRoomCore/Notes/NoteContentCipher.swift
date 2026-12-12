@@ -94,6 +94,17 @@ public struct NoteContentCipher: Sendable {
                     }
                 }
             }
+            if try db.tableExists("product_preferences"),
+               let catData = try Data.fetchOne(db, sql: "SELECT value FROM product_preferences WHERE key = ?", arguments: [LogicalCategoryDomain.notes.categoriesPreferenceKey]) {
+                if catData.starts(with: marker) {
+                    _ = try cipher.open(catData, table: LogicalCategoryDomain.notes.categoriesPreferenceKey)
+                } else {
+                    _ = try JSONSerialization.jsonObject(with: catData)
+                    let sealed = try cipher.seal(catData, table: LogicalCategoryDomain.notes.categoriesPreferenceKey)
+                    try db.execute(sql: "UPDATE product_preferences SET value = ? WHERE key = ?", arguments: [sealed, LogicalCategoryDomain.notes.categoriesPreferenceKey])
+                    changed = true
+                }
+            }
             try db.execute(sql: "UPDATE notes SET title = '', searchText = '' WHERE title != '' OR searchText != ''")
             if changed || db.changesCount > 0 {
                 try db.execute(sql: "INSERT OR REPLACE INTO note_cipher_cleanup (id, generation) VALUES (1, ?)", arguments: [UUID().uuidString])

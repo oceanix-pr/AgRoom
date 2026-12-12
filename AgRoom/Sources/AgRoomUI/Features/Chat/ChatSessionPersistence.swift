@@ -29,15 +29,15 @@ extension ChatViewModel {
     }
 
     func replaceAssistantWithError(id: UUID, error: Error) {
-        replaceAssistantWithError(id: id, message: L.errorDescription(error))
+        replaceAssistantWithError(id: id, message: L.errorDescription(error), kind: ChatErrorKind.classify(error))
     }
 
-    func replaceAssistantWithError(id: UUID, message: String) {
+    func replaceAssistantWithError(id: UUID, message: String, kind: ChatErrorKind? = nil) {
         guard let loc = locate(id) else { return }
         let old = sessions[loc.sessionIndex].messages[loc.messageIndex]
         // 保持消息身份，并保留已经流出的正文。这样失败状态能用原 assistantId 立即落盘，
         // 用户也可以复制或基于半成品继续，而不是只看到最后一个错误串。
-        sessions[loc.sessionIndex].messages[loc.messageIndex] = old.appendingError(message)
+        sessions[loc.sessionIndex].messages[loc.messageIndex] = old.appendingError(message, kind: kind)
     }
 
     /// 把消息当前显示状态（content/trace/thoughts/tokens）同步回当前激活版本，
@@ -51,6 +51,7 @@ extension ChatViewModel {
         let message = sessions[loc.sessionIndex].messages[loc.messageIndex]
         variations[index].content = message.content
         variations[index].providerTurn = message.providerTurn
+        variations[index].modelSnapshot = message.modelSnapshot
         variations[index].attachments = message.attachments
         variations[index].trace = message.trace
         variations[index].thoughts = message.thoughts
@@ -133,9 +134,43 @@ extension ChatViewModel {
         }
     }
 
+    /// Capture the menu's session before scheduling the write. No key or transcript is copied to global defaults.
+    @discardableResult
+    func chooseProvider(_ providerID: UUID, for expectedID: UUID?) -> Task<Void, Never>? {
+        guard spaceScope.isCurrent, isLoaded, activeSessionId == expectedID, !isExecutionBlocked(expectedID),
+              !startingFirstTask, chatModels.contains(where: { $0.id == providerID }), let sessionService else { return nil }
+        if expectedID == nil {
+            guard loadingAttachmentBatches[nil] == nil else { return nil }
+            let draft = inputText
+            newSession()
+            claimUnassignedMemoryChoice()
+            inputText = draft
+            saveDraftForActive()
+        }
+        guard let id = activeSessionId, let session = session(id: id), session.isMessagesLoaded,
+              pendingProviderIDs[id] == nil, runState.current(for: id)?.isHandingOff != true else { return nil }
+        pendingProviderIDs[id] = providerID
+        savingCounts[id, default: 0] += 1
+        return Task {
+            defer { pendingProviderIDs[id] = nil; finishSessionSave(for: id) }
+            do {
+                try await sessionService.setProviderID(providerID, for: session)
+                guard let index = sessions.firstIndex(where: { $0.id == id }),
+                      sessions[index].restorationToken == session.restorationToken else { return }
+                sessions[index].providerID = providerID
+            } catch { errorMessage = L.string("model.parameters.save_failed") }
+        }
+    }
+
     private func finishSessionSave(for id: UUID) {
-        savingCounts[id, default: 0] -= 1
-        guard savingCounts[id] == 0, sendQueue.waitingForSave.contains(id) else { return }
+        guard let count = savingCounts[id] else { return }
+        if count > 1 {
+            savingCounts[id] = count - 1
+            return
+        }
+        savingCounts[id] = nil
+        // sendQueue 的 didSet 会调度附件清理，普通保存无需触发。
+        guard sendQueue.waitingForSave.contains(id) else { return }
         sendQueue.waitingForSave.remove(id)
         drainQueue(for: id)
     }

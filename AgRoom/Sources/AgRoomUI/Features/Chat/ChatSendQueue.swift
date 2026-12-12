@@ -19,10 +19,13 @@ extension ChatViewModel {
         let id = UUID()
         let text: String
         let attachments: [URL]
+        var references: [ChatMessageReference] = []
         /// 只发给模型的宿主指令，不显示在用户气泡中。
         let engineInstruction: String?
         var memoryExcluded = false
         var requireCompleteSources = false
+        var submittedModel: ChatModelChoice? = nil
+        var executionSpec: TurnExecutionSpec? = nil
     }
 
     /// 待发送队列：入队与出队都按会话隔离，避免「在 A 会话排队、切到 B 会话后
@@ -193,15 +196,18 @@ extension ChatViewModel {
     func enqueue(
         text: String,
         attachments: [URL],
+        references: [ChatMessageReference] = [],
         engineInstruction: String? = nil,
         for sessionId: UUID?,
-        requireCompleteSources: Bool = false
+        requireCompleteSources: Bool = false,
+        submittedModel: ChatModelChoice? = nil, executionSpec: TurnExecutionSpec? = nil
     ) -> Bool {
         guard let id = sessionId else { return false }
         guard !sendQueue.isFull(for: id) else { return false }
         sendQueue.enqueue(
-            QueuedMessage(text: text, attachments: attachments, engineInstruction: engineInstruction,
-                          memoryExcluded: memoryExclusion(for: id), requireCompleteSources: requireCompleteSources),
+            QueuedMessage(text: text, attachments: attachments, references: references, engineInstruction: engineInstruction,
+                          memoryExcluded: memoryExclusion(for: id), requireCompleteSources: requireCompleteSources,
+                          submittedModel: submittedModel ?? selectedChatModel(for: id), executionSpec: executionSpec),
             for: id
         )
         consumeMemoryExclusion(for: id)
@@ -224,7 +230,7 @@ extension ChatViewModel {
     ///   此时会话内存态比库里新，从库重载会丢掉尚未落盘的流式正文。
     func drainQueue(for sessionId: UUID, loadMessages: Bool = false) {
         // 判定与动作都只针对目标会话：其他会话在跑/挂起不冻结本会话队列
-        guard canAcceptSend(for: sessionId), runState.current(for: sessionId) == nil,
+        guard !isPreparingToQuit, canAcceptSend(for: sessionId), runState.current(for: sessionId) == nil,
               sendQueue.hasPending(for: sessionId), !preparingGoalSessions.contains(sessionId),
               pendingConfirmations[sessionId] == nil, pendingQuestions[sessionId] == nil else { return }
         guard savingCounts[sessionId, default: 0] == 0 else {
@@ -244,8 +250,10 @@ extension ChatViewModel {
         let sent = performSend(
             text: next.text,
             rawAttachments: next.attachments,
+            references: next.references,
             engineInstruction: next.engineInstruction,
             sessionId: sessionId,
+            submittedModel: next.submittedModel, executionSpec: next.executionSpec,
             requireCompleteSources: next.requireCompleteSources,
             memoryExcluded: next.memoryExcluded
         )

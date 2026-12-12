@@ -6,7 +6,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Existing product workflows")
+@Suite("Existing product workflows", .appKitHost)
 @MainActor
 struct ProductWorkflowImprovementsTests {
     private func database() throws -> DatabaseQueue {

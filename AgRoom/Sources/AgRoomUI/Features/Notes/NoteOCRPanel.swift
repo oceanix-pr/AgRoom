@@ -7,6 +7,7 @@ final class NoteOCRPanel {
     func show(text: String) {
         close()
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 400), styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: false)
+        panel.contentMinSize = NSSize(width: 300, height: 200)
         panel.title = L.string("notes.ocr.pinned"); panel.level = .floating
         panel.isReleasedWhenClosed = false
         panel.contentView = NSHostingView(rootView: NoteOCRPanelContent(text: text))

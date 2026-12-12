@@ -8,6 +8,7 @@ struct ProductTaskDetailView: View {
     let item: ProductTaskCenterItem
     let job: BackgroundJob?
     var jobCenter: JobCenter = .shared
+    var embedded: Bool = false
     var copyResult: (String) -> Void = {
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString($0, forType: .string)
     }
@@ -18,6 +19,7 @@ struct ProductTaskDetailView: View {
     let onContinue: (TaskArtifact, ProductTaskRun) -> Void
     let onContinueSnapshot: (TaskArtifact, ProductTaskRun, URL) -> Void
     let onFollowUp: @MainActor (String) -> Void
+    var onFollowUpReference: (@MainActor (String, ChatMessageReference) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var run: ProductTaskRun?
     @State private var team: TeamTaskRecord?
@@ -26,16 +28,21 @@ struct ProductTaskDetailView: View {
     @State private var error: String?
     @State private var loading = true
     @State private var updatingJobHistory = false
+    @State private var showRawAnswer = false
+    @State private var knowledgeDraft: KnowledgeItem?
+    @State private var savedFeedback: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(item.title.isEmpty ? L.string("chat.new") : item.title).font(.title2.bold()).lineLimit(2)
+                    Text(item.title.isEmpty ? L.string("chat.new") : item.title).font(embedded ? .headline : .title2.bold()).lineLimit(2)
                     Label(item.source == .scheduled ? L.string("scheduled.status." + (scheduled?.status.rawValue ?? item.sourceStatus)) : ((currentJob ?? job)?.state.taskCenterLabel ?? currentStatus.label), systemImage: currentStatus.icon).font(.callout)
                 }
                 Spacer()
-                Button(L.string("common.close")) { dismiss() }.keyboardShortcut(.cancelAction)
+                if !embedded {
+                    Button(L.string("common.close")) { dismiss() }.keyboardShortcut(.cancelAction)
+                }
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -51,27 +58,63 @@ struct ProductTaskDetailView: View {
                     if let error { Text(error).foregroundStyle(.red) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack {
+            if let savedFeedback {
+                Label(savedFeedback, systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
+            WrappingControlsLayout(spacing: 8, rowSpacing: 8) {
                 Button(L.string("product.tasks.open_source"), action: onOpen)
                 if let run { Button(L.string("product.tasks.reuse_request")) { onReuse(run) } }
-                Spacer()
                 if let text = resultText, !text.isEmpty {
+                    Button {
+                        saveResultAsNote(text)
+                    } label: {
+                        Label(L.string("product.artifact.save_to_note"), systemImage: "note.text")
+                    }
+                    Button {
+                        prepareKnowledgeDraft(text)
+                    } label: {
+                        Label(L.string("product.artifact.save_to_knowledge"), systemImage: "books.vertical")
+                    }
                     Button(L.string("product.tasks.copy_result")) {
                         copyResult(text)
                     }
                     Button(L.string("product.tasks.follow_up")) { followUp(text) }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             Text(L.string("product.tasks.reuse.help")).font(.caption).foregroundStyle(.secondary)
-        }.padding(24).frame(width: 700, height: 650)
-        .task {
+        }
+        .padding(embedded ? 14 : 24)
+        .resizableSheet(enabled: !embedded, minWidth: 580, idealWidth: 760, minHeight: 460, idealHeight: 660)
+        .sheet(item: $knowledgeDraft) { draft in
+            let space = model.space
+            KnowledgeFormSheet(
+                item: draft,
+                sourceContext: .scoped(to: space),
+                imageService: spaceScope.makeKnowledgeService(),
+                space: space,
+                isNewDraft: true,
+                isCurrentSpace: { spaceScope.isCurrent && spaceScope.space == space }
+            ) { savedItem, assets in
+                guard spaceScope.isCurrent, spaceScope.space == space,
+                      let service = spaceScope.makeKnowledgeService() else {
+                    throw SpaceServiceError.encodingFailed
+                }
+                try await service.saveWithAssets(savedItem, assets: assets)
+                showSavedFeedback(L.string("team.artifacts.saved_to_knowledge"))
+            }
+        }
+        .task(id: item.id) {
+            run = nil; team = nil; scheduled = nil; currentJob = nil; error = nil; loading = true
             await load()
             while !Task.isCancelled && (team?.isFinished == false || scheduled?.status.isTerminal == false) {
                 do { try await Task.sleep(for: .seconds(3)) } catch { break }
                 await load()
             }
         }
-        .task {
+        .task(id: item.id) {
             guard item.source == .job else { return }
             let space = model.space
             for await values in jobCenter.stream(space: space) {
@@ -130,15 +173,35 @@ struct ProductTaskDetailView: View {
             if run.contentTruncated { Text(L.string("product.tasks.truncated")).font(.caption).foregroundStyle(.orange) }
             DisclosureGroup(L.string("product.tasks.request")) { Text(run.prompt).textSelection(.enabled) }
             if let context = run.resourceContext { RunResourceContextView(context: context) }
-            Text(L.string("product.tasks.result")).font(.headline)
-            Text(run.answer.isEmpty ? L.string("product.tasks.no_result") : run.answer).textSelection(.enabled)
+            HStack {
+                Text(L.string("product.tasks.result")).font(.headline)
+                Spacer()
+                if !run.answer.isEmpty {
+                    Button(L.string(showRawAnswer ? "product.tasks.view_formatted" : "product.tasks.view_raw")) {
+                        showRawAnswer.toggle()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
+            }
+            renderedAnswerView(run.answer)
             LabeledContent(L.string("product.tasks.tokens"), value: tokenText(run))
             if !run.trace.isEmpty {
                 DisclosureGroup(L.format("product.steps", run.toolCount)) {
-                    ForEach(Array(run.trace.enumerated()), id: \.offset) { _, entry in
+                    ForEach(Array(run.trace.enumerated()), id: \.offset) { index, entry in
                         VStack(alignment: .leading, spacing: 4) {
-                            Label(entry.toolName, systemImage: entry.succeeded ? "checkmark" : "xmark")
-                            Text(entry.resultFull ?? entry.resultPreview).font(.caption).textSelection(.enabled)
+                            HStack(spacing: 6) {
+                                Image(systemName: entry.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .meetIcon(.micro, weight: .regular)
+                                    .foregroundStyle(entry.succeeded ? .green : .red)
+                                Text("\(index + 1). \(ChatView.localizedToolName(entry.toolName, agentDisplayName: { model.agentDisplayName(forToolName: $0) }))")
+                                    .font(.caption.weight(.medium))
+                                Spacer(minLength: 4)
+                                Text(String(format: "%.2fs", entry.duration))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(entry.localizedResultDisplay).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                         }.padding(.vertical, 4)
                     }
                 }
@@ -182,7 +245,8 @@ struct ProductTaskDetailView: View {
             if let error = ScheduledResultText.error(run) { Text(error).font(.caption).foregroundStyle(.orange) }
             ScheduledRunInfoView(spaceScope: spaceScope, space: model.space, run: run)
             if run.isTerminal, !(run.outputText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ScheduledResultActionsView(spaceScope: spaceScope, space: model.space, run: run, onDraft: onFollowUp)
+                ScheduledResultActionsView(spaceScope: spaceScope, space: model.space, run: run,
+                    onDraftReference: onFollowUpReference, onDraft: onFollowUp)
             }
             if !run.toolNames.isEmpty { Text(run.toolNames.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
         }
@@ -252,8 +316,98 @@ struct ProductTaskDetailView: View {
         jobCenter.snapshot(space: space).first { $0.id == item.sourceID && $0.state != .interrupted }
     }
 
+    @ViewBuilder
+    private func renderedAnswerView(_ answer: String) -> some View {
+        if answer.isEmpty {
+            Text(L.string("product.tasks.no_result"))
+                .foregroundStyle(.secondary)
+        } else if showRawAnswer {
+            Text(answer)
+                .font(.system(.callout, design: .monospaced))
+                .textSelection(.enabled)
+        } else if let attributed = Self.markdownAttributedText(answer) {
+            Text(attributed)
+                .readingBodyFont()
+                .textSelection(.enabled)
+        } else {
+            Text(answer)
+                .readingBodyFont()
+                .textSelection(.enabled)
+        }
+    }
+
+    static func markdownAttributedText(_ text: String) -> AttributedString? {
+        guard text.count <= 40_000 else { return nil }
+        return try? AttributedString(
+            markdown: text,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace,
+                failurePolicy: .returnPartiallyParsedIfPossible
+            )
+        )
+    }
+
+    private func showSavedFeedback(_ message: String) {
+        savedFeedback = message
+        Task {
+            try? await Task.sleep(for: .seconds(3))
+            if savedFeedback == message { savedFeedback = nil }
+        }
+    }
+
+    private func saveResultAsNote(_ text: String) {
+        let space = model.space
+        guard spaceScope.isCurrent, spaceScope.space == space,
+              let noteStore = spaceScope.makeNoteStore() else {
+            error = L.string("error.database")
+            return
+        }
+        let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = title.isEmpty ? text : "# \(title)\n\n\(text)"
+        Task {
+            do {
+                _ = try await noteStore.createQuickNote(text: body, image: nil, imageName: "", imageTitle: "")
+                guard !Task.isCancelled, spaceScope.isCurrent, spaceScope.space == space else { return }
+                showSavedFeedback(L.string("team.artifacts.saved_to_note"))
+            } catch {
+                guard !Task.isCancelled, spaceScope.isCurrent, spaceScope.space == space else { return }
+                self.error = L.actionableError(error, fallbackKey: "error.database")
+            }
+        }
+    }
+
+    private func prepareKnowledgeDraft(_ text: String) {
+        let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        knowledgeDraft = KnowledgeItem(
+            title: title.isEmpty ? L.string("product.tasks") : title,
+            content: String(text.prefix(60_000)),
+            kind: .document,
+            tags: ["Task"]
+        )
+    }
+
     private func followUp(_ text: String) {
-        onFollowUp(L.format("product.tasks.follow_up.prompt", item.title, String(text.prefix(60_000))))
+        if let onFollowUpReference {
+            let truncated = text.count > 16_000
+            let excerpt = truncated ? String(text.prefix(16_000)) : text
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let kind: String = switch item.source {
+            case .chat: "task"
+            case .team: "team"
+            case .scheduled: "scheduled"
+            case .job: "file"
+            }
+            let reference = ChatMessageReference(
+                kind: kind,
+                title: title.isEmpty ? L.string("product.tasks") : title,
+                content: excerpt,
+                truncated: truncated,
+                sourceID: item.sourceID.uuidString
+            )
+            onFollowUpReference(L.string("product.tasks.follow_up.short_prompt"), reference)
+        } else {
+            onFollowUp(L.format("product.tasks.follow_up.prompt", item.title, String(text.prefix(60_000))))
+        }
     }
 
     private func tokenText(_ run: ProductTaskRun) -> String {

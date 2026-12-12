@@ -141,7 +141,7 @@ struct ModelPricingTests {
     }
 }
 
-@Suite("ModelPricing native layout", .serialized)
+@Suite("ModelPricing native layout", .serialized, .appKitHost)
 struct ModelPricingRenderingTests {
     @MainActor @Test("Cost cards render with fetched prices and unlisted models in all three languages",
         .enabled(if: ProcessInfo.processInfo.environment["AGROOM_PRICING_SNAPSHOT_DIR"] != nil))

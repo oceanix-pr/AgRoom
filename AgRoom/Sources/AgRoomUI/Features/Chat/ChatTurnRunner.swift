@@ -18,7 +18,7 @@ extension ChatViewModel {
     /// 本轮建立独立运行上下文并分配 runID：所有回调携带该身份，
     /// 旧运行的迟到回调被丢弃，收尾只清自己的上下文
     func runEngineTurn(userEngineText: String, imagePrompt: String? = nil, history: [EngineMessage], assistantId: UUID, attachmentSource: ChatMessage? = nil,
-                               consumesMemoryChoice: Bool = false, goal: ExecutionGoal? = nil) {
+                               consumesMemoryChoice: Bool = false, goal: ExecutionGoal? = nil, submittedModel: ChatModelChoice?) {
         // 运行归属会话（按消息定位，切会话后仍准确）：停止按钮只在该会话出现
         let sessionID = locate(assistantId).flatMap { sessions[$0.sessionIndex].id }
             ?? activeSessionId
@@ -48,6 +48,7 @@ extension ChatViewModel {
         }
         if let loc = locate(assistantId) {
             var report = RequestContextReport()
+            report.executionSpec = attachmentSource?.executionSpec
             let candidates = sessions[loc.sessionIndex].messages.prefix(loc.messageIndex).dropLast().filter { $0.role == .user || $0.role == .assistant }
             let included = Array(candidates.suffix(history.count))
             report.includedHistory = included.map(\.id)
@@ -57,6 +58,10 @@ extension ChatViewModel {
             }
             report.attachments = (attachmentSource?.attachments ?? []).map(\.name)
             report.attachmentWarnings = (attachmentSource?.attachments ?? []).filter { $0.importWarning == true }.map(\.name)
+            // All sends, queued sends, retries and edited resubmissions share this entry point.
+            sessions[loc.sessionIndex].messages[loc.messageIndex].modelSnapshot = submittedModel.map {
+                TurnModelSnapshot(provider: $0.provider)
+            }
             sessions[loc.sessionIndex].messages[loc.messageIndex].contextReport = report
             sessions[loc.sessionIndex].messages[loc.messageIndex].memoryExcluded = memoryExcluded ? true : nil
             sessions[loc.sessionIndex].messages[loc.messageIndex].runStatus = .running
@@ -64,6 +69,7 @@ extension ChatViewModel {
             sessions[loc.sessionIndex].messages[loc.messageIndex].sourceTaskRunID = nil
             syncActiveVariationSnapshot(messageId: assistantId)
         }
+        if !foregroundChatVisible || activeSessionId != sessionID || !spaceScope.isCurrent { run.endInteractions() }
         beginRun(run)
         // 右侧轨迹：本轮从空开始，逐步追加工具执行步骤。
         // 只清内容并切到轨迹页签，不动显示形态：新一轮开始不改变聊天区宽度。
@@ -139,7 +145,7 @@ extension ChatViewModel {
                     throw MissingVisualInput(name: missing.name)
                 }
                 let engine = try await self.buildEngine(
-                    mode: self.mode(forMessageId: assistantId),
+                    mode: self.mode(forMessageId: assistantId), submittedModel: submittedModel,
                     workspacePath: self.workspacePath(forMessageId: assistantId),
                     permissionMode: run.permissionMode,
                     sessionID: run.sessionID,
@@ -185,14 +191,31 @@ extension ChatViewModel {
                 engine.onGenerationMetrics = { [weak self] snapshot in
                     self?.handleGenerationMetrics(snapshot, runID: runID)
                 }
+                engine.onTeamTaskStarted = { [weak self] taskID in
+                    self?.handleTeamTaskStarted(taskID, runID: runID)
+                }
                 func remap(_ text: String) -> String {
                     replacements.reduce(text) {
                         $0.replacingOccurrences(of: $1.key, with: $1.value)
                     }
                 }
+                if let loc = self.locate(assistantId), let model = engine.turnModelSnapshot {
+                    self.sessions[loc.sessionIndex].messages[loc.messageIndex].modelSnapshot = model
+                    self.syncActiveVariationSnapshot(messageId: assistantId)
+                }
+                // Persist the resolved request identity before streaming or a daemon handoff.
+                guard await self.persistSession(containing: assistantId) else {
+                    self.replaceAssistantWithError(id: assistantId, message: L.string("chat.persist.failed.before_run"))
+                    self.syncActiveVariationSnapshot(messageId: assistantId)
+                    await self.finishGoalRun(run, reason: run.goalRequestedStop ?? .persistenceFailed, sessionSaved: false)
+                    self.completeRun(run, saved: false, resumeQueue: false)
+                    return
+                }
+                try Task.checkCancellation()
+                guard self.isCurrentRun(run) else { self.finishRun(run: run); return }
                 let input = Self.appendingAttachments(selection.referenced, to: executionText)
                 let outcome = try await engine.run(userMessage: remap(input) + media.prompt, history: history, images: media.images,
-                    imagePrompt: request)
+                    imagePrompt: request, executionSpec: attachmentSource?.executionSpec)
                 try await self.handleOutcome(outcome, run: run)
                 // 队列续发已在 handleOutcome 落库收尾后立即触发（不被标题/记忆提炼拖后）
             } catch {
@@ -217,6 +240,7 @@ extension ChatViewModel {
     /// 本轮终结（完成/停止/失败/移交）：释放运行上下文与引擎。
     /// 只有仍是所属会话当前运行身份时才清理——旧运行的收尾不得触碰新运行
     func finishRun(run: ChatRunContext) {
+        run.endInteractions()
         guard runState.isCurrent(run) else { return }
         // Drain the engine's final snapshot before releasing it; its last
         // MainActor callback may still be queued when cancellation settles.
@@ -231,6 +255,7 @@ extension ChatViewModel {
         // 引擎已释放：本会话实时用量快照同步清空，此后累计口径只取消息里落库的用量
         // （失败轮不写用量，保留快照会把上一轮的消耗重复计入）
         liveTokenUsageBySession[run.sessionID] = nil
+        liveTeamTaskIDByMessage[run.messageID] = nil
         ChatRunRegistry.shared.remove(runID: run.id)
     }
 

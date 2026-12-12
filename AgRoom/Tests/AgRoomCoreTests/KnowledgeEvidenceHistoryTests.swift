@@ -16,7 +16,7 @@ private struct EvidenceEmbedder: KnowledgeEmbeddingProvider {
     }
 }
 
-@Suite("Knowledge evidence, history and restoration")
+@Suite("Knowledge evidence, history and restoration", .appKitHost)
 struct KnowledgeEvidenceHistoryTests {
     private func database() throws -> DatabaseQueue {
         let db = try DatabaseQueue(); try DatabaseBootstrap.prepareSpace(db); return db

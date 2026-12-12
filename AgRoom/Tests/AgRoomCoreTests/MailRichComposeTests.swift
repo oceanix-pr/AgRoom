@@ -6,7 +6,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Rich mail composition", .serialized)
+@Suite("Rich mail composition", .serialized, .appKitHost)
 struct MailRichComposeTests {
     private var image: MailDraftAttachment {
         .init(filename: "logo.png", mimeType: "image/png", data: Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9ZkAAAAASUVORK5CYII=")!, contentID: "logo@example.test")

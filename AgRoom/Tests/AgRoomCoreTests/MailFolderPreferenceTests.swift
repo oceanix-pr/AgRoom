@@ -6,7 +6,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Mail folder favorites and recent destinations")
+@Suite("Mail folder favorites and recent destinations", .appKitHost)
 struct MailFolderPreferenceTests {
     private struct Fixture {
         let queue: DatabaseQueue

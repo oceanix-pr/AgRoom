@@ -62,6 +62,7 @@ public struct FileAreaPolicy: Sendable {
         "files_copy": ["destination_dir"],
         "files_move": ["source", "destination_dir"],
         "team_write": ["path"],
+        "team_edit": ["path"],
         "skill_export_zip": ["destination_dir"]
     ]
 
@@ -244,6 +245,7 @@ public struct FilesListTool: DispatcherTool {
 }
 
 public struct FilesReadTool: DispatcherTool {
+    let documentCache = TeamDocumentInputPreparation.PageCache()
     let service: FileAreaService
     public init(service: FileAreaService) { self.service = service }
 
@@ -254,9 +256,9 @@ public struct FilesReadTool: DispatcherTool {
     public var definition: ToolDefinition {
         ToolDefinition(
             name: "files_read",
-            description: "Read a UTF-8 text file within the allowed roots: "
+            description: "Read a UTF-8 text file, native PPTX presentation (slides, tables, speaker notes), or native PDF document (text with OCR fallback) within the allowed roots: "
                 + service.readableRoots.map(\.path).joined(separator: ", ") + ". Other workspaces are not implicitly accessible. "
-                + "Streams UTF-8 files up to 32 MiB and returns a bounded JSON page with content, the complete file sha256, offset, total_characters and next_cursor. Continue using next_cursor until absent; it also accepts read_cursor from repo_search or next_cursor from files_read_range to start near a long-line match. If the file changes restart the read. Pages fit the model result budget, including JSON escaping. Use sha256 with files_edit for files up to 16 MiB. Binary or oversized files are rejected; do not retry the same read through Shell.",
+                + "Streams UTF-8 files up to 32 MiB and parses native PPTX/PDF up to 16 MiB in-process, returning a bounded JSON page with content, the complete file sha256, offset, total_characters, next_cursor, and (for PPTX/PDF) parser coverage notes and page_count. Continue using next_cursor until absent; it also accepts read_cursor from repo_search or next_cursor from files_read_range to start near a long-line match. If the file changes restart the read. Pages fit the model result budget, including JSON escaping. Use sha256 with files_edit for UTF-8 files up to 16 MiB. Unsupported binary or oversized files are rejected; do not retry the same read through Shell.",
             parametersSchemaJSON: #"{"type":"object","properties":{"path":{"type":"string","description":"Absolute file path inside the managed roots"},"cursor":{"type":"string","description":"Opaque next_cursor from the previous page; omit for first page"},"max_chars":{"type":"integer","minimum":1,"maximum":4000,"description":"Maximum content characters, default 3500; may be reduced to fit the result budget"}},"required":["path"]}"#
         )
     }
@@ -266,6 +268,10 @@ public struct FilesReadTool: DispatcherTool {
         let path = ToolArguments.string(args, "path")
         guard !path.isEmpty else {
             throw LLMError.configurationError(reason: "files_read requires a 'path' argument")
+        }
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        if TeamDocumentInputPreparation.isSupportedDocumentExtension(ext) {
+            return try await TeamDocumentInputPreparation.readDocumentPage(path: path, service: service, args: args, cache: documentCache)
         }
         return try await WorkspaceTextReader.perform {
             try WorkspaceTextReader.page(path: path, service: service, args: ToolArguments.parse(argumentsJSON))

@@ -1,25 +1,14 @@
 import SwiftUI
 import AgRoomCore
 
+/// 协作主视图：直接展示统一协作任务板（讨论已作为第五种协作模式融入协作流程）。
 struct TeamWorkspaceView: View {
     let spaceScope: SpaceScope
     let source: ProductRoute?
-    @State private var section = "tasks"
     private var validSource: ProductRoute? { source?.space == spaceScope.selectedSpace ? source : nil }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Picker(L.string("nav.team"), selection: $section) {
-                Text(L.string("team.section.tasks")).tag("tasks")
-                Text(L.string("team.section.discussions")).tag("discussions")
-            }
-            .pickerStyle(.segmented).frame(maxWidth: 380).padding(10)
-            Divider()
-            if section == "tasks" { TeamTasksView(spaceScope: spaceScope, source: validSource) }
-            else { TeamDiscussionView(spaceScope: spaceScope, space: spaceScope.space,
-                requestedID: validSource?.contentID.flatMap(UUID.init(uuidString:))) }
-        }
-        .task(id: validSource?.id) { section = validSource?.contentID.flatMap(UUID.init(uuidString:)) == nil ? "tasks" : "discussions" }
+        TeamTasksView(spaceScope: spaceScope, source: validSource)
     }
 }
 
@@ -27,6 +16,8 @@ struct TeamDiscussionView: View {
     let spaceScope: SpaceScope
     let space: AppSpace
     let requestedID: UUID?
+    let seed: DiscussionComposerSeed?
+    @State private var pendingSeed: DiscussionComposerSeed?
     @State private var model: TeamDiscussionModel
     @Environment(\.globalSearchText) private var search
     @State private var showSetup = false
@@ -37,7 +28,8 @@ struct TeamDiscussionView: View {
     @State private var workspaceID: UUID?
     @State private var workspaces: [ChatWorkspace] = []
 
-    init(spaceScope: SpaceScope, space: AppSpace, requestedID: UUID? = nil) {
+    init(spaceScope: SpaceScope, space: AppSpace, requestedID: UUID? = nil, seed: DiscussionComposerSeed? = nil) {
+        self.seed = seed
         self.spaceScope = spaceScope; self.space = space; self.requestedID = requestedID
         _model = State(initialValue: TeamDiscussionModel(spaceScope: spaceScope, space: space))
     }
@@ -124,8 +116,10 @@ struct TeamDiscussionView: View {
                 actions: { Button(L.string("team.discussion.new")) { creating = true; showSetup = true } }
             }
         }
-        .task(id: requestedID) {
+        .task(id: seed?.id ?? requestedID) {
             await model.load(requestedID: requestedID)
+            guard !Task.isCancelled, spaceScope.isCurrent, spaceScope.space == space else { return }
+            if let seed, !model.isRunning { pendingSeed = seed; creating = true; showSetup = true }
             workspaces = WorkspaceRegistry.shared.workspaces(for: space)
             workspaceID = workspaces.first(where: \.isDefault)?.id ?? workspaces.first?.id
         }
@@ -134,7 +128,9 @@ struct TeamDiscussionView: View {
             if let target, members?.contains(target) != true { self.target = nil }
         }
         .onDisappear { model.stop() }
-        .sheet(isPresented: $showSetup) { TeamDiscussionSetupView(model: model, creating: creating) }
+        .sheet(isPresented: $showSetup, onDismiss: { pendingSeed = nil }) {
+            TeamDiscussionSetupView(model: model, creating: creating, seed: pendingSeed)
+        }
         .confirmationDialog(L.string("team.discussion.delete_confirm"), isPresented: Binding(
             get: { deleteID != nil }, set: { if !$0 { deleteID = nil } })) {
             Button(L.string("common.delete"), role: .destructive) { if let deleteID { Task { await model.delete(deleteID) } }; deleteID = nil }
@@ -172,9 +168,23 @@ struct TeamDiscussionView: View {
             guard spaceScope.isCurrent && spaceScope.space == space, let workspaceID,
                   let original = workspaces.first(where: { $0.id == workspaceID }),
                   WorkspaceRegistry.shared.workspaces(for: space).contains(original) else { throw TeamDiscussionError.unavailable }
-            let reference = try discussion.executionReference()
-            ProductRoute.open(space: space, page: "chat",
-                draft: L.string("team.discussion.execution_prompt") + "\n\n" + reference, workspaceID: workspaceID)
+            let referenceText = try discussion.executionReference()
+            let truncated = referenceText.count > 16_000
+            let excerpt = truncated ? String(referenceText.prefix(16_000)) : referenceText
+            let reference = ChatMessageReference(
+                kind: "discussion",
+                title: discussion.title.isEmpty ? L.string("team.section.discussions") : discussion.title,
+                content: excerpt,
+                truncated: truncated,
+                sourceID: discussion.id.uuidString
+            )
+            ProductRoute.open(
+                space: space,
+                page: "chat",
+                draft: L.string("team.discussion.execution_prompt"),
+                workspaceID: workspaceID,
+                references: [reference]
+            )
         } catch { model.error = L.actionableError(error, fallbackKey: "team.discussion.error") }
     }
 }
@@ -187,10 +197,12 @@ private struct TeamDiscussionSetupView: View {
     @State private var members: [UUID]
     @State private var saving = false
 
-    init(model: TeamDiscussionModel, creating: Bool) {
+    let seed: DiscussionComposerSeed?
+    init(model: TeamDiscussionModel, creating: Bool, seed: DiscussionComposerSeed? = nil) {
+        self.seed = seed
         self.model = model; self.creating = creating
-        _title = State(initialValue: creating ? "" : (model.selected?.title ?? ""))
-        _members = State(initialValue: creating ? [] : (model.selected?.memberIDs ?? []).filter { id in model.agents.contains { $0.id == id } })
+        _title = State(initialValue: creating ? String((seed?.text ?? "").prefix(100)) : (model.selected?.title ?? ""))
+        _members = State(initialValue: creating ? (seed?.members ?? []) : (model.selected?.memberIDs ?? []).filter { id in model.agents.contains { $0.id == id } })
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -215,10 +227,12 @@ private struct TeamDiscussionSetupView: View {
                 Button(L.string("common.save")) {
                     saving = true
                     Task {
-                        if await model.configure(title: title.trimmingCharacters(in: .whitespacesAndNewlines), members: members, creating: creating) { dismiss() }
+                        if await model.configure(title: title.trimmingCharacters(in: .whitespacesAndNewlines), members: members, creating: creating) {
+                            if creating, let seed { model.input = seed.text }; dismiss()
+                        }
                         saving = false
                     }
-                }.buttonStyle(.borderedProminent).disabled(saving || members.isEmpty || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.count > 200)
+                }.buttonStyle(.borderedProminent).disabled(saving || members.isEmpty || !Set(members).isSubset(of: Set(model.agents.map(\.id))) || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.count > 200)
             }
         }.padding(22).frame(width: 480)
     }

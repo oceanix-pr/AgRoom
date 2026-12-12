@@ -35,17 +35,10 @@ public final class PythonRuntimeManager: @unchecked Sendable {
             : "Miniforge3-\(miniforgeVersion)-MacOSX-x86_64.sh"
     }
 
-    /// 线程安全的输出累积器（readabilityHandler 在独立队列回调）
-    private final class ProcessOutputCollector: @unchecked Sendable {
-        private let lock = NSLock()
-        private var buffer = Data()
-        func append(_ data: Data) { lock.withLock { buffer.append(data) } }
-        var data: Data { lock.withLock { buffer } }
-    }
-
     public enum RuntimeError: LocalizedError {
         case downloadFailed(String)
         case installFailed(String)
+        case recoveryRequired(backup: String, activation: Error, rollback: Error)
         case alreadyInstalling
 
         public var errorDescription: String? {
@@ -54,6 +47,8 @@ public final class PythonRuntimeManager: @unchecked Sendable {
                 return "Failed to download Python runtime: \(reason)"
             case .installFailed(let reason):
                 return "Failed to install Python runtime: \(reason)"
+            case .recoveryRequired(let backup, let activation, let rollback):
+                return "Runtime activation and recovery failed (\(backup)): \(HubLogger.safeErrorSummary(activation)), \(HubLogger.safeErrorSummary(rollback))"
             case .alreadyInstalling:
                 return "Installation already in progress."
             }
@@ -157,6 +152,8 @@ public final class PythonRuntimeManager: @unchecked Sendable {
         }
         defer { installLock.withLock { _installing = false } }
 
+        try Task.checkCancellation()
+        try Self.recoverActivation(target: managedRuntimeDir)
         let arch = ProcessInfo.processInfo.machineArchitecture
         let assetName = Self.miniforgeAssetName(architecture: arch)
         let base = "https://github.com/conda-forge/miniforge/releases/download/\(Self.miniforgeVersion)"
@@ -203,75 +200,24 @@ public final class PythonRuntimeManager: @unchecked Sendable {
             .appendingPathComponent("python-runtime-staging-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: stagingDir) }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [downloadPath.path, "-b", "-p", stagingDir.path]
-        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
-                               "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
-                               "TMPDIR": downloadDir.path]
-        let stderrPipe = Pipe()
-        process.standardError = stderrPipe
-        process.standardOutput = FileHandle.nullDevice
-
-        // 执行期间持续抽取 stderr：管道缓冲（64KB）写满会卡死安装器，
-        // 安装器异常时的输出量不可预知，不能等退出后再读
-        let stderrCollector = ProcessOutputCollector()
-        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-            } else {
-                stderrCollector.append(data)
-            }
-        }
-
-        // 取消传播：用户中止安装时主动终止安装器进程树
-        let gate = CancellationGate()
-        do {
-            // 续体桥接退出 + 超时熔断：安装器正常分钟级，卡死则 SIGTERM→SIGKILL 兜底，
-            // 避免 async 任务永久挂起（与 shell_run/python_execute 同一熔断语义）
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    process.terminationHandler = { _ in continuation.resume() }
-                    do {
-                        try process.run()
-                        // 取消可能先于 run 抵达（此时 terminate 无进程可杀），启动后补判断
-                        if gate.isCancelled {
-                            ProcessTerminator.terminate(process: process, label: "python-runtime-install")
-                        }
-                    } catch {
-                        continuation.resume(throwing: error)
-                        return
-                    }
-                    ProcessTerminator.scheduleTimeout(
-                        process: process,
-                        timeout: Self.installTimeout,
-                        label: "python-runtime-install"
-                    ) {}
-                }
-            } onCancel: {
-                gate.markCancelled()
-                ProcessTerminator.terminate(process: process, label: "python-runtime-install")
-            }
-        } catch {
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-            throw RuntimeError.installFailed(error.localizedDescription)
-        }
-
-        // 收尾：清空处理器并读取残余数据
-        stderrPipe.fileHandleForReading.readabilityHandler = nil
-        stderrCollector.append(stderrPipe.fileHandleForReading.readDataToEndOfFile())
-        // 取消导致的非零退出不应报成安装失败：先判取消，让上层按中止处理
-        if gate.isCancelled { throw CancellationError() }
-        guard process.terminationStatus == 0 else {
-            let message = String(data: stderrCollector.data, encoding: .utf8)?.suffix(300) ?? ""
-            throw RuntimeError.installFailed("exit \(process.terminationStatus): \(message)")
+        try Task.checkCancellation()
+        let result = await ChildProcessRunner.run(.init(
+            executable: URL(fileURLWithPath: "/bin/bash"),
+            arguments: [downloadPath.path, "-b", "-p", stagingDir.path],
+            environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
+                          "HOME": FileManager.default.homeDirectoryForCurrentUser.path, "TMPDIR": downloadDir.path],
+            timeout: Self.installTimeout, outputLimit: 8192, label: "python-runtime-install"))
+        try Task.checkCancellation()
+        if result.outcome.isCancelled { throw CancellationError() }
+        guard result.succeeded else {
+            throw RuntimeError.installFailed("\(result.outcome): \(result.stderr.suffix(300))")
         }
 
         // 3. 先验证新目录确实可用，再切换；切换失败自动退回原运行时
-        guard Self.probeRuntime(in: stagingDir) else {
+        guard try await Self.probeRuntime(in: stagingDir) else {
             throw RuntimeError.installFailed("freshly installed python3 failed to run")
         }
+        try Task.checkCancellation()
         try Self.activate(staging: stagingDir, target: targetDir)
         guard isManagedInterpreter(managedPythonPath) else {
             throw RuntimeError.installFailed("python3 not found after install")
@@ -325,48 +271,108 @@ public final class PythonRuntimeManager: @unchecked Sendable {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    /// 验证新目录里的 python3 能启动并报版本（短命进程，毫秒级）
-    static func probeRuntime(in directory: URL) -> Bool {
+    static func probeRuntime(in directory: URL, timeout: TimeInterval = 10) async throws -> Bool {
+        try Task.checkCancellation()
         let python = directory.appendingPathComponent("bin/python3")
-        guard FileManager.default.isExecutableFile(atPath: python.path) else { return false }
-        let process = Process()
-        process.executableURL = python
-        process.arguments = ["-I", "-S", "--version"]
-        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return false
-        }
-        process.waitUntilExit()
-        return process.terminationStatus == 0
+        guard isUnredirectedDirectory(directory, in: directory.deletingLastPathComponent()),
+              contains(python, in: directory), FileManager.default.isExecutableFile(atPath: python.path) else { return false }
+        let result = await ChildProcessRunner.run(.init(executable: python, arguments: ["-I", "-S", "--version"],
+            environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"],
+            timeout: timeout, outputLimit: 1024, label: "python-runtime-probe"))
+        try Task.checkCancellation()
+        if result.outcome.isCancelled { throw CancellationError() }
+        return result.succeeded
     }
 
-    /// 切换运行时：旧目录先改名为备份、新目录就位；就位失败则把备份改回来。
-    /// 同一父目录内的改名是原子的，不会出现「一半新一半旧」的中间态
-    static func activate(staging: URL, target: URL) throws {
-        let fileManager = FileManager.default
-        let backup = target.deletingLastPathComponent()
-            .appendingPathComponent("python-runtime-previous-\(UUID().uuidString)", isDirectory: true)
-        var movedExisting = false
-        if fileManager.fileExists(atPath: target.path) {
-            try fileManager.moveItem(at: target, to: backup)
-            movedExisting = true
-        }
-        do {
-            try fileManager.moveItem(at: staging, to: target)
-        } catch {
-            if movedExisting {
-                try? fileManager.moveItem(at: backup, to: target)
+    private struct DirectoryID: Codable, Equatable {
+        let device: Int32
+        let inode: UInt64
+
+        static func read(_ url: URL) throws -> Self? {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else {
+                if errno == ENOENT { return nil }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-            throw RuntimeError.installFailed("failed to activate runtime: \(error.localizedDescription)")
-        }
-        if movedExisting {
-            try? fileManager.removeItem(at: backup)
+            guard info.st_mode & S_IFMT == S_IFDIR else { throw CocoaError(.fileReadInvalidFileName) }
+            return Self(device: info.st_dev, inode: info.st_ino)
         }
     }
+
+    private struct Activation: Codable {
+        let id: UUID
+        let previous: DirectoryID
+        let incoming: DirectoryID
+        var backupName: String { "python-runtime-previous-\(id.uuidString)" }
+    }
+
+    private static func marker(for target: URL) -> URL {
+        target.deletingLastPathComponent().appendingPathComponent(".\(target.lastPathComponent)-activation.json")
+    }
+
+    /// 只处理本次改名留下的记录；未知目录或身份冲突保留原件。
+    static func recoverActivation(target: URL) throws {
+        let marker = marker(for: target)
+        var info = stat()
+        guard lstat(marker.path, &info) == 0 else {
+            if errno == ENOENT { return }
+            throw CocoaError(.fileReadNoPermission)
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size <= 4096 else { throw CocoaError(.fileReadCorruptFile) }
+        let transaction = try JSONDecoder().decode(Activation.self, from: Data(contentsOf: marker))
+        let backup = target.deletingLastPathComponent().appendingPathComponent(transaction.backupName)
+        let current = try DirectoryID.read(target)
+        let saved = try DirectoryID.read(backup)
+        let fm = FileManager.default
+        if current == nil, saved == transaction.previous {
+            try fm.moveItem(at: backup, to: target)
+        } else if current == transaction.incoming, saved == transaction.previous {
+            try fm.removeItem(at: backup)
+        } else if saved != nil || (current != transaction.previous && current != transaction.incoming) {
+            throw RuntimeError.installFailed("Unrecognized runtime directories: \(transaction.backupName)")
+        }
+        try fm.removeItem(at: marker)
+    }
+
+    static func activate(staging: URL, target: URL,
+                         move: (URL, URL) throws -> Void = FileManager.default.moveItem(at:to:),
+                         remove: (URL) throws -> Void = FileManager.default.removeItem(at:)) throws {
+        try recoverActivation(target: target)
+        guard let incoming = try DirectoryID.read(staging) else { throw CocoaError(.fileNoSuchFile) }
+        guard let previous = try DirectoryID.read(target) else {
+            try move(staging, target)
+            return
+        }
+        let transaction = Activation(id: UUID(), previous: previous, incoming: incoming)
+        let backup = target.deletingLastPathComponent().appendingPathComponent(transaction.backupName)
+        let marker = marker(for: target)
+        try JSONEncoder().encode(transaction).write(to: marker, options: .atomic)
+        try move(target, backup)
+        do {
+            try move(staging, target)
+        } catch let activation {
+            do {
+                guard try DirectoryID.read(backup) == previous, try DirectoryID.read(target) == nil else {
+                    throw CocoaError(.fileWriteFileExists)
+                }
+                try move(backup, target)
+            } catch {
+                throw RuntimeError.recoveryRequired(backup: transaction.backupName, activation: activation, rollback: error)
+            }
+            do { try remove(marker) } catch { HubLogger.shared.warning("Runtime rollback marker cleanup deferred") }
+            throw activation
+        }
+        guard try DirectoryID.read(target) == incoming, try DirectoryID.read(backup) == previous else {
+            throw RuntimeError.installFailed("Runtime identity changed: \(transaction.backupName)")
+        }
+        do {
+            try remove(backup)
+            try remove(marker)
+        } catch {
+            HubLogger.shared.warning("Runtime activated; cleanup deferred for \(transaction.backupName)")
+        }
+    }
+
 }
 
 // MARK: - ProcessInfo Architecture Helper

@@ -48,9 +48,9 @@ extension DispatcherEngine {
                 message: EngineMessage(role: .toolResult, text: blocked, toolCallId: call.id),
                 entry: DispatcherTraceEntry(
                     toolName: call.name,
-                    argumentsPreview: Self.preview(call.argumentsJSON),
+                    argumentsPreview: Self.preview(call.traceArguments),
                     resultPreview: blocked,
-                    argumentsFull: Self.fullText(call.argumentsJSON),
+                    argumentsFull: Self.fullText(call.traceArguments),
                     resultFull: blocked,
                     duration: Date().timeIntervalSince(start),
                     succeeded: false
@@ -67,9 +67,9 @@ extension DispatcherEngine {
                 message: EngineMessage(role: .toolResult, text: unknown, toolCallId: call.id),
                 entry: DispatcherTraceEntry(
                     toolName: call.name,
-                    argumentsPreview: Self.preview(call.argumentsJSON),
+                    argumentsPreview: Self.preview(call.traceArguments),
                     resultPreview: unknown,
-                    argumentsFull: Self.fullText(call.argumentsJSON),
+                    argumentsFull: Self.fullText(call.traceArguments),
                     resultFull: unknown,
                     duration: Date().timeIntervalSince(start),
                     succeeded: false
@@ -82,6 +82,8 @@ extension DispatcherEngine {
 
         do {
             try tool.validateArguments(argumentsJSON: Self.resolvedPermissionArguments(call, toolsByName: toolsByName))
+        } catch let failure as ComputerDiagnostic {
+            return rejectedToolRecord(call, message: failure.localizedDescription, start: start)
         } catch let failure as ToolExecutionFailure {
             return rejectedToolRecord(call, message: failure.message, start: start)
         } catch {
@@ -129,7 +131,7 @@ extension DispatcherEngine {
                     message: EngineMessage(role: .toolResult, text: denial.message, toolCallId: call.id),
                     entry: DispatcherTraceEntry(
                         toolName: call.name,
-                        argumentsPreview: Self.preview(call.argumentsJSON),
+                        argumentsPreview: Self.preview(call.traceArguments),
                         resultPreview: Self.preview(denial.message),
                         argumentsFull: Self.fullText(argumentsJSON),
                         resultFull: Self.fullText(denial.message),
@@ -158,9 +160,9 @@ extension DispatcherEngine {
                     message: EngineMessage(role: .toolResult, text: violation, toolCallId: call.id),
                     entry: DispatcherTraceEntry(
                         toolName: call.name,
-                        argumentsPreview: Self.preview(call.argumentsJSON),
+                        argumentsPreview: Self.preview(call.traceArguments),
                         resultPreview: Self.preview(violation),
-                        argumentsFull: Self.fullText(call.argumentsJSON),
+                        argumentsFull: Self.fullText(call.traceArguments),
                         resultFull: Self.fullText(violation),
                         duration: Date().timeIntervalSince(start),
                         succeeded: false
@@ -257,13 +259,28 @@ extension DispatcherEngine {
                 return accepted && self.publishCheckpoint()
             }
         } else { childWriter = nil }
+        let teamStarted: (@Sendable (UUID) -> Void)?
+        if tool is TeamRunTool {
+            teamStarted = { [weak self] id in
+                guard let self else { return }
+                let handler: (@MainActor (UUID) -> Void)? = self.stateLock.withLock {
+                    guard self._inFlightToolCallIds.contains(call.id) else { return nil }
+                    self._requestReport.teamTaskID = id
+                    return self._onTeamTaskStarted
+                }
+                if let handler {
+                    Task { @MainActor in handler(id) }
+                }
+            }
+        } else { teamStarted = nil }
         let capture = ToolArtifactCapture(store: store, origin: .init(space: artifactSpace,
             sessionID: scope?.sessionID ?? executionContext?.sessionID ?? parentOrigin?.sessionID,
             runID: scope?.runID ?? executionContext?.runID ?? artifactRunID,
             workspaceID: scope?.workspaceID?.uuidString ?? parentOrigin?.workspaceID,
             operationID: call.id, tool: call.name, inputVersionIDs: stateLock.withLock { _inputArtifactVersionIDs },
             writeRootIdentities: scope?.writeRootIdentities ?? parentOrigin?.writeRootIdentities ?? [:]),
-            mailTarget: scope?.mailTarget, checkpointChild: childWriter)
+            mailTarget: scope?.mailTarget, executionSpec: stateLock.withLock { _requestReport.executionSpec },
+            teamStarted: teamStarted, checkpointChild: childWriter)
         var restoredArtifacts: [TaskArtifact] = []
         if permittedSideEffectClass != .readOnly && isJournalUnavailable {
             result = Self.journalHaltedError
@@ -350,6 +367,13 @@ extension DispatcherEngine {
                 suspension = error.suspension
                 result = ""
                 succeeded = true
+            } catch let failure as ComputerDiagnostic {
+                result = failure.localizedDescription
+                succeeded = false
+                HubLogger.shared.warning("Desktop failure: reason=\(failure.reason.rawValue) stage=\(failure.stage.rawValue) ax=\(failure.ax_error.map(String.init) ?? "none")")
+            } catch let failure as InteractionError {
+                result = failure.localizedDescription
+                succeeded = false
             } catch let failure as ToolExecutionFailure {
                 // 命令已执行但退出码非零：保留输出，同时让轨迹反映失败
                 result = failure.message
@@ -421,17 +445,18 @@ extension DispatcherEngine {
             ? Self.suspensionPlaceholder
             : ((toolCatalog != nil && call.name == ToolCatalog.searchName) || capture.evidence?.delegation != nil ? result
                 : Self.modelClippedResult(result, limit: tool.modelResultCharacterLimit(argumentsJSON: call.argumentsJSON)))
-        let resultPreview = suspension != nil ? Self.suspensionPreview : Self.preview(result)
-        let resultFull = suspension != nil ? Self.suspensionPlaceholder : Self.fullText(result)
+        let traceResult = ["browser_list", "browser_read", "browser_evaluate", "computer_observe"].contains(call.name) && succeeded ? "{}" : result
+        let resultPreview = suspension != nil ? Self.suspensionPreview : Self.preview(traceResult)
+        let resultFull = suspension != nil ? Self.suspensionPlaceholder : Self.fullText(traceResult)
 
         return ToolRecord(
             message: EngineMessage(role: .toolResult, text: modelText, toolCallId: call.id,
                                    images: succeeded && suspension == nil ? capture.modelImages : []),
             entry: DispatcherTraceEntry(
                 toolName: call.name,
-                argumentsPreview: Self.preview(call.argumentsJSON),
+                argumentsPreview: Self.preview(call.traceArguments),
                 resultPreview: resultPreview,
-                argumentsFull: Self.fullText(call.argumentsJSON),
+                argumentsFull: Self.fullText(call.traceArguments),
                 resultFull: resultFull,
                 artifacts: restoredArtifacts + capture.artifacts,
                 duration: Date().timeIntervalSince(start),

@@ -508,7 +508,13 @@ public final class FileAreaService: @unchecked Sendable {
 
     /// 创建多级目录（受管根内）
     public func createDirectory(at path: String) throws -> URL {
+        try createDirectory(at: path, parents: true, exactTarget: false)
+    }
+
+    /// Shell mkdir must preserve EEXIST/ENOENT and cannot follow a retargeted link.
+    func createDirectory(at path: String, parents: Bool, exactTarget: Bool) throws -> URL {
         let url = try resolveManaged(path)
+        if exactTarget, scopedRoots == nil || url.path != path { throw AreaError.unsafePath }
         do {
             if let roots = scopedRoots {
                 guard let root = roots.filter({ Self.isInside(url, root: $0) }).max(by: { $0.path.count < $1.path.count }),
@@ -517,9 +523,13 @@ public final class FileAreaService: @unchecked Sendable {
                 var info = stat()
                 guard fstat(folder.fd, &info) == 0, UInt64(bitPattern: Int64(info.st_dev)) == identity.device,
                       UInt64(info.st_ino) == identity.inode else { throw AreaError.unsafePath }
-                for component in url.pathComponents.dropFirst(root.pathComponents.count) {
-                    if mkdirat(folder.fd, component, 0o777) != 0, errno != EEXIST {
-                        throw AreaError.operationFailed(component)
+                let components = url.pathComponents.dropFirst(root.pathComponents.count)
+                if !parents, components.isEmpty { throw AreaError.alreadyExists(url.lastPathComponent) }
+                for (index, component) in components.enumerated() {
+                    if parents || index == components.count - 1 {
+                        if mkdirat(folder.fd, component, 0o777) != 0, !parents || errno != EEXIST {
+                            throw AreaError.operationFailed(component)
+                        }
                     }
                     folder = try folder.child(component, create: false)
                 }

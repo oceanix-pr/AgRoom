@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep release versions in project.yml; verify generated projects and built bundles."""
+"""Keep release versions in Config/Version.xcconfig; verify project config and built bundles."""
 
 import argparse
 from contextlib import contextmanager
@@ -16,6 +16,7 @@ import tempfile
 
 PROJECT = Path(__file__).resolve().parents[1]
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+BUILD_RE = re.compile(r"[1-9][0-9]*")
 
 
 @dataclass(frozen=True)
@@ -28,27 +29,69 @@ class Version:
         return "v" + self.marketing
 
 
-def read_version(project):
-    text = (project / "project.yml").read_text()
-    settings = re.search(r"(?ms)^settings:\n(.*?)(?=^\S|\Z)", text)
-    base = re.search(r"(?ms)^  base:\n(.*?)(?=^  \S|\Z)", settings.group(1)) if settings else None
-    if base is None:
-        raise ValueError("project.yml must define settings.base")
+def _version_xcconfig(project):
+    return project / "Config/Version.xcconfig"
+
+
+def _local_version_xcconfig(project):
+    return project / "Config/Version.local.xcconfig"
+
+
+def _parse_xcconfig_values(path):
     values = {}
-    for key in ("MARKETING_VERSION", "CURRENT_PROJECT_VERSION"):
-        # Reject target/config overrides: each field has a single owner.
-        definitions = re.findall(r'(?m)^\s*' + key + r'\s*:\s*([^\n]+)', text)
-        concrete = [value for value in definitions if value.strip() != '"$(inherited)"']
-        if len(concrete) != 1:
-            raise ValueError(f"project.yml must define {key} exactly once")
-        match = re.search(r'(?m)^    ' + key + r': "([^"\n]+)"$', base.group(1))
+    for raw_line in path.read_text().splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line or line.startswith("#include"):
+            continue
+        match = re.fullmatch(r"([A-Z0-9_]+)\s*=\s*(.+)", line)
         if not match:
-            raise ValueError(f"{key} must be a quoted value in settings.base")
-        values[key] = match.group(1)
-    marketing, build = values["MARKETING_VERSION"], values["CURRENT_PROJECT_VERSION"]
-    if not SEMVER.fullmatch(marketing) or not re.fullmatch(r"[1-9][0-9]*", build):
-        raise ValueError("Invalid release version or build number in project.yml")
+            continue
+        key, value = match.group(1), match.group(2).strip()
+        if key in values:
+            raise ValueError(f"{path.name} must define {key} at most once")
+        values[key] = value
+    return values
+
+
+def _check_project_yml_has_no_concrete_overrides(project):
+    spec = project / "project.yml"
+    if not spec.exists():
+        raise ValueError("project.yml is missing")
+    text = spec.read_text()
+    for key in ("MARKETING_VERSION", "CURRENT_PROJECT_VERSION"):
+        definitions = re.findall(r'(?m)^\s*' + key + r'\s*:\s*([^\n]+)', text)
+        concrete = [value for value in definitions if value.strip() not in ('"$(inherited)"', "$(inherited)")]
+        if concrete:
+            raise ValueError(f"project.yml must not hardcode {key}; maintain it in Config/Version.xcconfig")
+    for config_name, expected_path in (("Debug", "Config/Debug.xcconfig"), ("Release", "Config/Release.xcconfig")):
+        if not re.search(r'(?m)^\s*' + config_name + r'\s*:\s*' + re.escape(expected_path) + r'\s*$', text):
+            raise ValueError(f"project.yml configFiles.{config_name} must point to {expected_path}")
+
+
+def read_version(project):
+    version_file = _version_xcconfig(project)
+    if not version_file.exists():
+        raise ValueError("Config/Version.xcconfig is missing")
+    _check_project_yml_has_no_concrete_overrides(project)
+    values = _parse_xcconfig_values(version_file)
+    marketing = values.get("MARKETING_VERSION", "")
+    build = values.get("CURRENT_PROJECT_VERSION", "")
+    if not SEMVER.fullmatch(marketing) or not BUILD_RE.fullmatch(build):
+        raise ValueError("Invalid release version or build number in Config/Version.xcconfig")
     return Version(marketing, int(build))
+
+
+def read_local_build(project):
+    local_file = _local_version_xcconfig(project)
+    if not local_file.exists():
+        return None
+    values = _parse_xcconfig_values(local_file)
+    build = values.get("CURRENT_PROJECT_VERSION", "")
+    if not build:
+        return None
+    if not BUILD_RE.fullmatch(build):
+        raise ValueError("Invalid local build number in Config/Version.local.xcconfig")
+    return int(build)
 
 
 def next_version(current, mode):
@@ -72,7 +115,8 @@ def next_version(current, mode):
 
 
 def atomic_write(path, data):
-    mode = path.stat().st_mode
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = path.stat().st_mode if path.exists() else 0o644
     fd, temporary = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as output:
@@ -94,46 +138,80 @@ def version_lock(project):
 
 def check_project(project):
     expected = read_version(project)
-    text = (project / "AgRoom.xcodeproj/project.pbxproj").read_text()
-    for key, value in (("MARKETING_VERSION", expected.marketing),
-                       ("CURRENT_PROJECT_VERSION", str(expected.build))):
-        matches = re.findall(r"\b" + key + r" = \"?([^;\"\n]+)\"?;", text)
-        if value not in matches or any(item not in (value, "$(inherited)") for item in matches):
-            raise ValueError(f"Generated {key} is stale; run xcodegen generate")
+    debug_cfg = project / "Config/Debug.xcconfig"
+    release_cfg = project / "Config/Release.xcconfig"
+    if not debug_cfg.exists() or '#include "Version.xcconfig"' not in debug_cfg.read_text():
+        raise ValueError('Config/Debug.xcconfig must include "Version.xcconfig"')
+    if not release_cfg.exists() or '#include "Version.xcconfig"' not in release_cfg.read_text():
+        raise ValueError('Config/Release.xcconfig must include "Version.xcconfig"')
+    if "Version.local.xcconfig" in release_cfg.read_text():
+        raise ValueError("Config/Release.xcconfig must not include Version.local.xcconfig")
+
+    pbx = project / "AgRoom.xcodeproj/project.pbxproj"
+    text = pbx.read_text()
+    for name in ("Debug.xcconfig", "Release.xcconfig"):
+        if name not in text:
+            raise ValueError(f"Generated project is missing {name}; run xcodegen generate")
+    for key in ("MARKETING_VERSION", "CURRENT_PROJECT_VERSION"):
+        matches = re.findall(r"\b" + key + r' = "?([^;"\n]+)"?;', text)
+        if any(item != "$(inherited)" for item in matches):
+            raise ValueError(f"Generated {key} overrides Config/Version.xcconfig; run xcodegen generate")
     return expected
 
 
-def bump(project, mode, dry_run=False):
+def _format_version_xcconfig(version):
+    return (
+        "// Single source of truth for AgRoom release version and build number.\n"
+        "// Updated via ./bump_version.sh, scripts/package.sh, or Release/Archive builds.\n"
+        f"MARKETING_VERSION = {version.marketing}\n"
+        f"CURRENT_PROJECT_VERSION = {version.build}\n"
+    )
+
+
+def bump(project, mode, dry_run=False, expected=None):
     with version_lock(project):
         updated = next_version(read_version(project), mode)
+        if expected is not None and updated != expected:
+            raise ValueError("Release version changed during packaging; retry with the new baseline")
         if dry_run:
             return updated
-        spec = project / "project.yml"
-        pbx = project / "AgRoom.xcodeproj/project.pbxproj"
-        original_spec = spec.read_bytes()
-        original_pbx = pbx.read_bytes() if pbx.exists() else None
-        text = original_spec.decode()
-        for key, value in (("MARKETING_VERSION", updated.marketing),
-                           ("CURRENT_PROJECT_VERSION", str(updated.build))):
-            text = re.sub(r'(?m)^(    ' + key + r': )"[^"\n]+"$',
-                          lambda match: match.group(1) + '"' + value + '"', text)
+        version_file = _version_xcconfig(project)
+        original = version_file.read_bytes()
         try:
-            atomic_write(spec, text.encode())
-            subprocess.run(["xcodegen", "generate", "--spec", str(spec), "--quiet"],
-                           cwd=project, check=True, capture_output=True)
-            check_project(project)
+            atomic_write(version_file, _format_version_xcconfig(updated).encode())
+            if (project / "AgRoom.xcodeproj/project.pbxproj").exists():
+                check_project(project)
         except BaseException:
-            atomic_write(spec, original_spec)
-            if original_pbx is not None:
-                atomic_write(pbx, original_pbx)
-            elif pbx.exists():
-                pbx.unlink()
+            atomic_write(version_file, original)
             raise
         return updated
 
 
-def verify_app(project, app, distribution=None):
+def bump_local(project, dry_run=False):
+    with version_lock(project):
+        base = read_version(project)
+        current_local = read_local_build(project) or 0
+        next_build = max(base.build, current_local) + 1
+        updated = Version(base.marketing, next_build)
+        if dry_run:
+            return updated
+        content = (
+            "// Auto-generated local Debug build number (gitignored).\n"
+            f"CURRENT_PROJECT_VERSION = {next_build}\n"
+        )
+        atomic_write(_local_version_xcconfig(project), content.encode())
+        return updated
+
+
+def verify_app(project, app, distribution=None, allow_local_build=False, planned_bump=None):
     expected = check_project(project)
+    if planned_bump:
+        expected = next_version(expected, planned_bump)
+    expected_build = expected.build
+    if allow_local_build:
+        local_build = read_local_build(project)
+        if local_build is not None:
+            expected_build = local_build
     bundles = [app] + sorted(app.rglob("*.app")) + sorted(app.rglob("*.framework"))
     for bundle in bundles:
         candidates = [bundle / "Contents/Info.plist", bundle / "Resources/Info.plist"]
@@ -149,11 +227,11 @@ def verify_app(project, app, distribution=None):
         if not info.get("CFBundleIdentifier", "").startswith("com.agroom."):
             continue
         if (info.get("CFBundleShortVersionString"), info.get("CFBundleVersion")) != (
-                expected.marketing, str(expected.build)):
-            raise ValueError("Built AgRoom bundle version does not match project.yml")
+                expected.marketing, str(expected_build)):
+            raise ValueError("Built AgRoom bundle version does not match Config/Version.xcconfig")
         if bundle == app and distribution and info.get("AgRoomDistribution") != distribution:
             raise ValueError("Built App distribution marker does not match the requested mode")
-    return expected
+    return Version(expected.marketing, expected_build)
 
 
 def main():
@@ -164,18 +242,25 @@ def main():
     change = commands.add_parser("bump")
     change.add_argument("mode", nargs="?", default="build")
     change.add_argument("--dry-run", action="store_true")
+    local_change = commands.add_parser("bump-local")
+    local_change.add_argument("--dry-run", action="store_true")
     commands.add_parser("check")
     verify = commands.add_parser("verify-app")
     verify.add_argument("app", type=Path)
     verify.add_argument("--distribution", choices=("development", "unnotarized-test"))
+    builds = verify.add_mutually_exclusive_group()
+    builds.add_argument("--allow-local-build", action="store_true")
+    builds.add_argument("--planned-bump")
     args = parser.parse_args()
     try:
         if args.command == "bump":
             value = bump(PROJECT, args.mode, args.dry_run)
+        elif args.command == "bump-local":
+            value = bump_local(PROJECT, args.dry_run)
         elif args.command == "check":
             value = check_project(PROJECT)
         elif args.command == "verify-app":
-            value = verify_app(PROJECT, args.app, args.distribution)
+            value = verify_app(PROJECT, args.app, args.distribution, args.allow_local_build, args.planned_bump)
         else:
             value = read_version(PROJECT)
         if args.command == "show" and args.json:
@@ -183,7 +268,7 @@ def main():
         else:
             print(f"{value.marketing} ({value.build}) · {value.tag}")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        message = str(error) if isinstance(error, ValueError) else "Version operation failed; check XcodeGen and file access"
+        message = str(error) if isinstance(error, ValueError) else "Version operation failed; check file access"
         print("error: " + message, file=sys.stderr)
         return 1
     return 0

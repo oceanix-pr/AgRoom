@@ -8,7 +8,7 @@ import Testing
 
 /// Explicit opt-in: uses the selected provider and Keychain, with synthetic data and temporary stores.
 /// Nothing in this test installs into the user's application catalog or exports credentials.
-@Suite("Configured-provider native app flow", .serialized)
+@Suite("Configured-provider native app flow", .serialized, .appKitHost)
 struct NativeAppProviderFlowTests {
     @MainActor
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGROOM_TEST_NATIVE_APP_PROVIDER"] == "1"))

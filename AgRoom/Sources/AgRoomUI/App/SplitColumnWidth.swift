@@ -19,11 +19,17 @@ import Foundation
 /// 需要由布局实测值驱动的**可见**状态（按钮出现、缩放比）不能用这里的写法，
 /// 应改为延后一拍的主线程任务，见 `ChatView` 的回到底部按钮。
 enum SplitColumnWidth {
+    /// 读取已显式记录的栏宽；未记录、非有限值或越界时返回 nil（由调用方按容器比例计算默认宽度）。
+    static func stored(key: String, range: ClosedRange<Double>) -> Double? {
+        guard UserDefaults.standard.object(forKey: key) != nil else { return nil }
+        let value = UserDefaults.standard.double(forKey: key)
+        guard value.isFinite, range.contains(value) else { return nil }
+        return value
+    }
+
     /// 读取已记录的栏宽；缺失、非有限值或越界时回退默认值。
     static func snapshot(key: String, defaultValue: Double, range: ClosedRange<Double>) -> Double {
-        let value = UserDefaults.standard.double(forKey: key)
-        guard value.isFinite, range.contains(value) else { return defaultValue }
-        return value
+        stored(key: key, range: range) ?? defaultValue
     }
 
     /// 松手时保留最终栏宽的小数部分，重新打开页面时恢复同一位置。

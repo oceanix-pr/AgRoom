@@ -82,7 +82,7 @@ struct MailTransferView: View {
                 }
             }
         }
-        .padding(20).frame(width: 640, height: model.coverage == nil ? 440 : 740)
+        .padding(20).resizableSheet(minWidth: 560, idealWidth: 680, minHeight: 440, idealHeight: model.coverage == nil ? 480 : 680)
         .task { await model.prepare() }
         .onDisappear { model.close() }
     }

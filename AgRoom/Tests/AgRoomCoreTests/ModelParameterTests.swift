@@ -333,6 +333,24 @@ struct ModelParameterTests {
         #expect(prepared.last?.text == messages.last?.text)
     }
 
+    @Test func submittedPreferencesSurviveLaterEditsAndStillUseTheRoutedWorkflow() async throws {
+        let (_, providers, provider) = try await fixture()
+        let service = providers.modelParameters
+        let preferences = ModelParameterPreferences(maxTokens: 4096, temperature: 0.3, maxSteps: 12)
+        try await service.save(preferences, provider: provider, mode: .chat)
+        let submitted = try #require(try await providers.chatModelChoices().first)
+        try await service.save(.init(maxTokens: 8192, temperature: 0.8, maxSteps: 40), provider: provider, mode: .chat)
+        let result = try await service.resolve(provider: submitted.provider, mode: .coding, submitted: submitted.parameters)
+        #expect(result.providerID == provider.id && result.config.modelName == provider.model && result.workflowMode == .coding)
+        #expect(result.config.maxTokens == 4096 && result.config.temperature == 0.3 && result.maxSteps == 12)
+        let alternative = LLMProviderConfig(name: "Alternative", endpoint: provider.endpoint, model: provider.model)
+        try await providers.save(alternative, apiKey: nil)
+        var disabled = provider; disabled.isEnabled = false
+        try await providers.save(disabled, apiKey: nil)
+        #expect(try await providers.provider(matching: submitted.provider, usageRecorder: nil, mode: .chat, space: .work) == nil)
+        #expect(try await providers.activeConfiguration()?.id == alternative.id)
+    }
+
     @Test func frozenProviderSelectionDoesNotFollowTheComposerOrChangedEndpoint() async throws {
         let (queue, providers, provider) = try await fixture()
         let snapshot = try await ModelParameterService(databaseQueue: queue).resolve(provider: provider, mode: .coding)

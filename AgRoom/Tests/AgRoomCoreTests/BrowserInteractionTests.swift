@@ -1,14 +1,176 @@
 import AppKit
 import Foundation
+import JavaScriptCore
 import SwiftUI
 import Testing
 import WebKit
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Browser task authorization", .serialized)
+@Suite("Browser task authorization", .serialized, .appKitHost)
 @MainActor
 struct BrowserInteractionTests {
+    @Test func navigationTerminalsBelongToTheirRequest() throws {
+        _ = NSApplication.shared
+        let service = BrowserService(space: .personal, dataStore: .nonPersistent())
+        let tab = service.addTab()
+        defer { service.closeTab(tab) }
+        let view = tab.webView
+        let a = try #require(view.loadHTMLString("A", baseURL: nil))
+        let b = try #require(view.loadHTMLString("B", baseURL: nil))
+        tab.webView(view, didStartProvisionalNavigation: a)
+        tab.webView(view, didStartProvisionalNavigation: b)
+        tab.webView(view, didFail: a, withError: URLError(.cancelled))
+        tab.webView(view, didFinish: a)
+        tab.webView(view, didFailProvisionalNavigation: a, withError: URLError(.timedOut))
+        #expect(tab.navigationPending && tab.pageError == nil)
+        tab.webView(view, didFail: b, withError: URLError(.cancelled))
+        #expect(!tab.navigationPending && tab.navigationFailure == nil)
+        tab.webView(view, didStartProvisionalNavigation: b)
+        tab.webView(view, didFailProvisionalNavigation: b, withError: URLError(.notConnectedToInternet))
+        #expect(!tab.navigationPending && tab.pageError == .navigationFailed)
+        tab.webView(view, didStartProvisionalNavigation: a)
+        tab.stopLoading()
+        #expect(!tab.navigationPending && tab.pageError == nil)
+        tab.recordRead()
+        let generation = tab.taskAuthorizationGeneration
+        tab.webViewWebContentProcessDidTerminate(view)
+        tab.webView(view, didFinish: a)
+        #expect(tab.pageError == .processTerminated && tab.readSnapshotVersion == nil)
+        #expect(tab.taskAuthorizationGeneration != generation)
+    }
+
+    private final class ProbeAdapter: BrowserPageAdapter {
+        var calls = 0
+        func evaluate(_ view: WKWebView, script: String, world: WKContentWorld) async throws -> String? {
+            calls += 1
+            if calls == 1 { throw InteractionError.unavailable }
+            throw InteractionError.changedTarget
+        }
+        func capture(_ view: WKWebView, rect: CGRect, scale: Double) async throws -> CGImage {
+            throw InteractionError.unavailable
+        }
+    }
+
+    @Test func transientProbeRetriesButChangedTargetStops() async throws {
+        _ = NSApplication.shared
+        let adapter = ProbeAdapter()
+        let service = BrowserService(space: .work, dataStore: .nonPersistent(), adapter: adapter)
+        let tab = service.addTab()
+        defer { service.closeTab(tab) }
+        do {
+            _ = try await service.waitNavigation(tabId: tab.id)
+            Issue.record("Changed target unexpectedly succeeded")
+        } catch InteractionError.changedTarget {}
+        #expect(adapter.calls == 2 && tab.operationCount == 0)
+    }
+
+    @Test func browserScriptPrivacyAndSleepEligibility() throws {
+        let js = try #require(JSContext())
+        let setup = """
+        const field = {type:'text', placeholder:'驗證碼', value:'a+[b]', defaultValue:'a+[b]',
+                       getAttribute: () => '', matches: () => false};
+        const flag = {...field, type:'hidden', value:'1', defaultValue:'1'};
+        const document = {readyState:'complete', body:{innerText:'Order 101 a+[b]'}, querySelector:() => null,
+                          querySelectorAll:() => [field, flag]};
+        \(BrowserDOMScripts.redactionHelper)
+        """
+        js.evaluateScript(setup)
+        #expect(js.evaluateScript("redactedText(document, 8000)")?.toString() == "Order 101 [redacted]")
+        for name in ["api.key", "api_key", "passcode", "验证码", "驗證碼", "密碼", "cc-number"] {
+            #expect(name.range(of: BrowserSecurityPatterns.sensitiveAttributes, options: [.regularExpression, .caseInsensitive]) != nil)
+            #expect(js.evaluateScript("sensitive({...field, placeholder:'', name:'\(name)'})")?.toBool() == true)
+        }
+        #expect(js.evaluateScript(BrowserDOMScripts.sleepSafetyCheck)?.toString() == "true")
+        js.evaluateScript("field.value = 'edited'")
+        #expect(js.evaluateScript(BrowserDOMScripts.sleepSafetyCheck)?.toString() == "false")
+        js.evaluateScript("field.value = field.defaultValue; document.activeElement = field")
+        #expect(js.evaluateScript(BrowserDOMScripts.sleepSafetyCheck)?.toString() == "false")
+        #expect(js.exception == nil)
+    }
+
+    @Test func popupDeduplicationAndToolValidation() async throws {
+        let delegate = TabUIDelegate(canPresent: { _ in false }, onBlocked: {}, onCreatePopup: { _ in nil }, onClose: {})
+        let a = try #require(URL(string: "https://fixture.test/a"))
+        let b = try #require(URL(string: "https://fixture.test/b"))
+        let now = ContinuousClock.now
+        #expect(delegate.acceptPopup(a, now: now))
+        #expect(delegate.acceptPopup(b, now: now))
+        #expect(!delegate.acceptPopup(a, now: now.advanced(by: .seconds(1))))
+        #expect(delegate.acceptPopup(a, now: now.advanced(by: .seconds(2))))
+        let tools: [any DispatcherTool] = [
+            BrowserReadTool(space: .work), BrowserScreenshotTool(space: .work),
+            BrowserScrollTool(space: .work), BrowserEvaluateTool(space: .work)
+        ]
+        for tool in tools {
+            #expect(throws: ToolExecutionFailure.self) {
+                try tool.validateArguments(argumentsJSON: "{}")
+            }
+            await #expect(throws: ToolExecutionFailure.self) {
+                _ = try await tool.execute(argumentsJSON: "{}")
+            }
+        }
+        let other = BrowserService(space: .personal, dataStore: .nonPersistent())
+        let list = BrowserListTool(space: .work, service: { other })
+        await #expect(throws: InteractionError.changedTarget) {
+            _ = try await list.execute(argumentsJSON: "{}")
+        }
+    }
+
+    @Test func recoveryUsesRequestedURLAndRejectsLateFailure() throws {
+        _ = NSApplication.shared
+        let service = BrowserService(space: .work, dataStore: .nonPersistent())
+        let tab = service.addTab()
+        defer { service.closeTab(tab) }
+        let url = try #require(URL(string: "http://127.0.0.1:9/fixture"))
+        tab.navigate(to: url)
+        let request = try #require(tab.webView.loadHTMLString("fixture", baseURL: url))
+        tab.webView(tab.webView, didStartProvisionalNavigation: request)
+        tab.webView(tab.webView, didFailProvisionalNavigation: request, withError: URLError(.timedOut))
+        tab.urlText = "https://edited.test/"
+        #expect(tab.recoveryURL == url)
+        tab.reloadOrRecover()
+        tab.webView(tab.webView, didFail: request, withError: URLError(.cancelled))
+        #expect(tab.navigationPending && tab.pageError == nil)
+        #expect(tab.urlText == url.absoluteString)
+        tab.webViewWebContentProcessDidTerminate(tab.webView)
+        #expect(tab.recoveryURL == url)
+        tab.stopLoading()
+    }
+
+    @Test func fillReceiptsAreBoundToPlanAndStep() throws {
+        let js = try #require(JSContext())
+        let plan = UUID()
+        js.evaluateScript("""
+            const window = {__ahBrowserState: () => ({formScope: 'scope'})};
+            window.__ahFillPlan = {id:'\(plan)', next:0, hidden:'[]', formScope:'scope',
+                anchor:{isConnected:true}, form:{elements:[],isConnected:true}, steps:[{name:'pending'}]};
+            """)
+        func status(_ id: UUID, _ index: Int) throws -> String {
+            let json = try #require(js.evaluateScript(BrowserDOMScripts.fillStep(id, index: index))?.toString())
+            return try #require(ToolArguments.parse(json)["status"] as? String)
+        }
+        #expect(try status(plan, 0) == "wait")
+        #expect(try status(plan, 1) == "error")
+        #expect(try status(UUID(), 0) == "error")
+        js.evaluateScript(BrowserDOMScripts.finishFillPlan(UUID()))
+        #expect(try status(plan, 0) == "wait")
+        js.evaluateScript(BrowserDOMScripts.finishFillPlan(plan))
+        #expect(try status(plan, 0) == "error")
+        #expect(js.exception == nil)
+    }
+
+    @Test func invalidCaptureArgumentsAreRejectedBeforeWebKit() async throws {
+        _ = NSApplication.shared
+        let tab = BrowserService(space: .work, dataStore: .nonPersistent()).addTab()
+        defer { tab.close() }
+        for (rect, scale) in [(CGRect.zero, 1.0), (tab.webView.bounds, 0.0), (tab.webView.bounds, Double.nan)] {
+            await #expect(throws: InteractionError.unsafeCapture) {
+                _ = try await tab.adapter.capture(tab.webView, rect: rect, scale: scale)
+            }
+        }
+    }
+
     private func fixture() async throws -> (BrowserService, BrowserTabModel) {
         _ = NSApplication.shared
         let service = BrowserService(space: .work, dataStore: .nonPersistent())
@@ -35,8 +197,12 @@ struct BrowserInteractionTests {
             document.addEventListener('click', function() { window.effects.clicks++; });
             </script></body></html>
             """, baseURL: URL(string: "https://fixture.test/"))
-        let deadline = Date().addingTimeInterval(15)
-        while (tab.webView.isLoading || tab.webView.title != "Leave Request") && Date() < deadline {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while (tab.webView.isLoading || tab.webView.title != "Leave Request") && ContinuousClock.now < deadline {
+            if let failure = tab.navigationFailure {
+                service.closeTab(tab)
+                throw BrowserService.BrowserToolError.scriptError(failure)
+            }
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(tab.webView.title == "Leave Request")
@@ -69,6 +235,167 @@ struct BrowserInteractionTests {
             permissionPolicy: .init(mode: mode, fileAreaPolicy: nil))
     }
 
+    @Test("User forms are never reused or modified and takeover ends the agent lease")
+    func dedicatedAgentTabs() async throws {
+        let (service, userTab) = try await fixture()
+        let context = ForegroundInteractions(owner: .init(space: .work, sessionID: UUID(), runID: UUID()), desktopEnabled: false)
+        let agentTab = service.addTab(activate: false)
+        defer { context.revoke(); service.closeTab(agentTab); service.closeTab(userTab) }
+        let url = try #require(userTab.webView.url)
+        #expect(!service.followsAgent && service.activeTabId == userTab.id)
+        #expect(service.reusableTab(for: url, owner: context.run) == nil)
+        agentTab.assignAgent(context.run)
+        try await ForegroundInteractions.$current.withValue(context) {
+            try agentTab.requireAgentOwner()
+            await #expect(throws: ToolExecutionFailure.self) {
+                try await service.evaluate(tabId: userTab.id, script: "document.querySelector('#name').value='bad'")
+            }
+            #expect(try await userTab.webView.evaluateJavaScript("document.querySelector('#name').value") as? String == "Before")
+            agentTab.takeOver()
+            #expect(context.run.active && context.run.isPaused && !agentTab.controlledByAgent)
+            #expect(throws: (any Error).self) { try agentTab.requireAgentOwner() }
+            context.run.resumeControl()
+            try agentTab.requireAgentOwner()
+        }
+    }
+
+    @Test("An independent read does not overwrite the writer's approved DOM observation")
+    func readersPreserveWriterObservation() async throws {
+        let (service, tab) = try await fixture()
+        let owner = ForegroundInteractions(owner: .init(space: .work, sessionID: UUID(), runID: UUID()), desktopEnabled: false)
+        let reader = ForegroundInteractions(owner: .init(space: .work, sessionID: UUID(), runID: UUID()), desktopEnabled: false)
+        defer { owner.revoke(); reader.revoke(); service.closeTab(tab) }
+        try await ForegroundInteractions.$current.withValue(owner) {
+            tab.assignAgent(owner.run)
+            _ = try await service.readPage(tabId: tab.id)
+        }
+        let frozen = try #require(owner.browser.snapshot(tabID: tab.id, space: .work))
+        _ = try await ForegroundInteractions.$current.withValue(reader) { try await service.readPage(tabId: tab.id) }
+        #expect(owner.browser.snapshot(tabID: tab.id, space: .work)?.readVersion == frozen.readVersion)
+        #expect(tab.readSnapshotVersion == frozen.readVersion)
+        try ForegroundInteractions.$current.withValue(owner) { try tab.validateSnapshot(authorizationKey: frozen.pageKey) }
+        _ = try await tab.webView.evaluateJavaScript("document.querySelector('#name').value = 'changed'")
+        // The approved DOM state still rejects actual business changes.
+        let id = try await element("name", in: tab)
+        await ForegroundInteractions.$current.withValue(owner) {
+            await #expect(throws: (any Error).self) {
+                _ = try await service.fillPlan(BrowserInteractionArguments.fill(
+                    #"{"tab_id":"\#(tab.id)","fields":[{"element_id":\#(id),"value":"new"}]}"#, space: .work))
+            }
+        }
+    }
+
+    @Test("Reading from another run while a field is pending preserves the approved fill plan")
+    func independentReadDuringFill() async throws {
+        let (service, tab) = try await fixture()
+        let writer = ForegroundInteractions(owner: .init(space: .work, sessionID: UUID(), runID: UUID()), desktopEnabled: false)
+        let reader = ForegroundInteractions(owner: .init(space: .work, sessionID: UUID(), runID: UUID()), desktopEnabled: false)
+        defer { writer.revoke(); reader.revoke(); service.closeTab(tab) }
+        _ = try await tab.webView.evaluateJavaScript("""
+            document.getElementById('choice').disabled = true;
+            window.changedFields = [];
+            document.addEventListener('change', event => window.changedFields.push(event.target.id));
+            """)
+        try await ForegroundInteractions.$current.withValue(writer) {
+            tab.assignAgent(writer.run)
+            _ = try await service.readPage(tabId: tab.id)
+            let name = try await element("name", in: tab)
+            let choice = try await element("choice", in: tab)
+            let arguments = """
+                {"tab_id":"\(tab.id)","fields":[{"element_id":\(name),"value":"Alice"},
+                {"element_id":\(choice),"value":"b","wait_for_ready":true}]}
+                """
+            let tool = BrowserFillTool(space: .work, service: { service })
+            let key = try #require(tool.executionAuthorizationKey(argumentsJSON: arguments))
+            let fill = Task { try await tool.execute(argumentsJSON: arguments, authorizationKey: key) }
+            defer { fill.cancel() }
+            let deadline = ContinuousClock.now + .seconds(5)
+            while try await tab.webView.evaluateJavaScript("window.effects.inputs") as? Int != 1 {
+                try #require(.now < deadline)
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let plan = try #require(tab.activeFillPlan)
+            _ = try await ForegroundInteractions.$current.withValue(reader) { try await service.readPage(tabId: tab.id) }
+            #expect(tab.activeFillPlan == plan)
+            _ = try await tab.webView.evaluateJavaScript("document.getElementById('choice').disabled = false")
+            _ = try await fill.value
+            #expect(try await tab.webView.evaluateJavaScript("window.changedFields") as? [String] == ["name", "choice"])
+            #expect(try await tab.webView.evaluateJavaScript("document.getElementById('name').value") as? String == "Alice")
+            #expect(try await tab.webView.evaluateJavaScript("document.getElementById('choice').value") as? String == "b")
+            #expect(try await tab.webView.evaluateJavaScript("window.effects.submits") as? Int == 0)
+            #expect(tab.activeFillPlan == nil)
+        }
+    }
+
+    @Test("Coordinate fallback pins one isolated DOM node and stale observations fail closed")
+    func coordinateFallback() async throws {
+        let (service, tab) = try await fixture()
+        defer { service.closeTab(tab) }
+        tab.webView.frame = CGRect(x: 0, y: 0, width: 900, height: 600)
+        let ctx = ForegroundInteractions(owner: .init(space: .work, sessionID: UUID(), runID: UUID()), desktopEnabled: false)
+        defer { ctx.revoke() }
+        let tool = BrowserRunTool(base: BrowserClickTool(space: .work, service: { service }), context: ctx)
+        let text = try await ForegroundInteractions.$current.withValue(ctx) { try await service.readPage(tabId: tab.id) }
+        #expect(text.contains("observation_id=") && text.contains(" box="))
+        #expect(!text.contains("FIXTURE_PASSWORD") && !text.contains("FIXTURE_OTP"))
+        let snapshot = try #require(ctx.browser.snapshot(tabID: tab.id, space: .work))
+        let id = try await element("unknown", in: tab)
+        let box = try #require(snapshot.elements[id]?.bounds)
+        let json = #"{"tab_id":"\#(tab.id)","observation_id":"\#(snapshot.readVersion)","x":\#(box.midX),"y":\#(box.midY)}"#
+        let approval = try #require(requirement(tool, json))
+        #expect(approval.kind == .hard && approval.roundKey == nil)
+        #expect(tool.approvalRoute(argumentsJSON: json) == .manualOnly)
+        #expect(tool.autoReviewEvidence(argumentsJSON: json).isEmpty)
+        #expect(ctx.browser.snapshot(tabID: tab.id, space: .personal) == nil)
+        #expect(BrowserInteractionSnapshotCache.shared.snapshot(tabID: tab.id, space: .work) == nil)
+        let action = try ForegroundInteractions.$current.withValue(ctx) { try BrowserInteractionArguments.click(json, space: .work) }
+        _ = try await tab.webView.evaluateJavaScript("""
+            const cover = document.createElement('div');
+            cover.style.cssText='position:fixed;inset:0;z-index:9999;background:white';document.body.append(cover);
+            """)
+        await #expect(throws: (any Error).self) {
+            try await service.clickElement(tabId: tab.id, elementId: id, authorizationKey: snapshot.pageKey,
+                                           expectedElement: action.element, point: action.point)
+        }
+        #expect(try await tab.webView.evaluateJavaScript("window.effects.clicks") as? Int == 0)
+        _ = try await ForegroundInteractions.$current.withValue(ctx) { try await service.readPage(tabId: tab.id) }
+        #expect(throws: InteractionError.staleObservation) { try tool.validateArguments(argumentsJSON: json) }
+    }
+
+    @Test("Pending fetch and XHR delay readiness without exposing request contents")
+    func networkSilence() async throws {
+        _ = NSApplication.shared
+        let store = WKWebsiteDataStore.nonPersistent()
+        let service = BrowserService(space: .work, dataStore: store)
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController.addUserScript(.init(source: """
+            window.fetch = function() { return new Promise(resolve => { window.finishFixtureFetch = resolve; }); };
+            window.XMLHttpRequest = class extends EventTarget { send() {} };
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+        let tab = service.addTab(with: store, configuration: configuration)
+        defer { service.closeTab(tab) }
+        tab.webView.loadHTMLString("<title>Quiet</title><button>Read</button>", baseURL: URL(string: "https://fixture.test/"))
+        let deadline = ContinuousClock.now.advanced(by: InteractionLimits.step)
+        while tab.webView.title != "Quiet" || tab.webView.isLoading {
+            try #require(tab.pageError == nil)
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: InteractionLimits.probe)
+        }
+        func probe() async throws -> String? {
+            try await tab.webView.evaluateJavaScript(BrowserStability.probe, in: nil, contentWorld: .defaultClient) as? String
+        }
+        #expect(try await probe() != "loading")
+        _ = try await tab.webView.evaluateJavaScript("""
+            void fetch('https://fixture.test/not-requested');
+            window.fixtureXHR = new XMLHttpRequest(); fixtureXHR.send(); 'started';
+            """)
+        #expect(try await probe() == "loading")
+        _ = try await tab.webView.evaluateJavaScript("finishFixtureFetch(); 'finished fetch'")
+        #expect(try await probe() == "loading")
+        _ = try await tab.webView.evaluateJavaScript("fixtureXHR.dispatchEvent(new Event('loadend')); 'finished XHR'")
+        #expect(try await probe() != "loading")
+    }
+
     @Test func sleepingBackgroundTabReleasesWebViewAndRevokesSnapshot() async throws {
         _ = NSApplication.shared
         let dataStore = WKWebsiteDataStore.nonPersistent()
@@ -81,6 +408,7 @@ struct BrowserInteractionTests {
         page?.webView.loadHTMLString("<title>Fixture</title><input>", baseURL: url)
         let deadline = ContinuousClock.now.advanced(by: .seconds(8))
         while page?.title != "Fixture" || page?.isLoading == true {
+            try #require(page?.pageError == nil)
             try #require(.now < deadline); try await Task.sleep(for: .milliseconds(8))
         }
         page?.recordRead()
@@ -94,6 +422,8 @@ struct BrowserInteractionTests {
         #expect(service.lookupTab(id: id) != nil)
         page?.operationCount -= 1
         service.sleep(request)
+        service.sleep(request)
+        #expect(service.sleepingTabs.count == 1)
         #expect(service.lookupTab(id: id) == nil && service.sleepingTabs.first?.url == url)
         #expect(page?.readSnapshotVersion == nil)
         page = nil

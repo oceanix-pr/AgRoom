@@ -146,15 +146,18 @@ struct CodeBlockView: View {
                 Spacer()
                 Button(action: copyCode) {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .meetIcon(.inline)
                         .foregroundStyle(copied ? Color.green : .secondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(IconActionButtonStyle(.compact))
                 .help(L.string("common.copy"))
                 .accessibilityLabel(L.string("common.copy"))
             }
             .padding(.horizontal, 8)
-            .padding(.top, 6)
-            ScrollView(.horizontal, showsIndicators: false) {
+            .padding(.vertical, 4)
+            Divider()
+                .opacity(0.5)
+            ScrollView(.horizontal, showsIndicators: true) {
                 Text(code)
                     .font(.system(size: typography.codeSize, design: .monospaced))
                     .textSelection(.enabled)

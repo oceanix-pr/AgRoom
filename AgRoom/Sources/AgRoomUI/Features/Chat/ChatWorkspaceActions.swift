@@ -5,6 +5,13 @@ import UniformTypeIdentifiers
 import WebKit
 import AppKit
 
+struct WorkspaceSessionsPendingDeletion: Equatable {
+    let workspace: ChatWorkspace
+    let filter: SessionFilter
+    let includeHidden: Bool
+    let sessionIDs: [UUID]
+}
+
 extension ChatView {
 
     // MARK: - Workspace Actions
@@ -26,6 +33,28 @@ extension ChatView {
             viewModel.errorMessage = L.string("workspace.archive.blocked")
         } else {
             workspacePendingArchive = workspace
+        }
+    }
+
+    /// 批量删除工作区对话请求：有运行/挂起/待发送/后台任务时先阻止并提示原因，否则弹确认
+    func requestDeleteSessions(in workspace: ChatWorkspace) {
+        let filter = viewModel.sessionFilter
+        let includeHidden = viewModel.showHiddenSessions
+        let targets = viewModel.deletableSessions(
+            in: workspace,
+            filter: filter,
+            includeHidden: includeHidden
+        )
+        guard !targets.isEmpty else { return }
+        if viewModel.hasBlockingWork(for: targets) {
+            viewModel.errorMessage = L.string("workspace.delete_sessions.blocked")
+        } else {
+            workspacePendingSessionDeletion = WorkspaceSessionsPendingDeletion(
+                workspace: workspace,
+                filter: filter,
+                includeHidden: includeHidden,
+                sessionIDs: targets.map(\.id)
+            )
         }
     }
 
@@ -70,6 +99,8 @@ extension ChatView {
         let workspaceID = viewModel.workspace(forSession: sessionID)?.id
         let configuration = viewModel.permissionConfiguration(forSession: sessionID)
         let contextID = "\(sessionID?.uuidString ?? "draft")/\(session?.restorationToken ?? "")/\(workspaceID?.uuidString ?? "")"
+        let endpoint = viewModel.selectedChatModel(for: sessionID)?.provider.endpoint ?? ""
+        let isRemoteModel = !endpoint.isEmpty && URL(string: endpoint).map(EndpointSafety.isLoopback) != true
         return PermissionControl(
             configuration: configuration,
             isReviewing: viewModel.isAutoReviewing(sessionId: sessionID),
@@ -81,6 +112,13 @@ extension ChatView {
                       viewModel.workspace(forSession: sessionID)?.id == workspaceID,
                       viewModel.permissionConfiguration(forSession: sessionID) == configuration else { return }
                 viewModel.setPermissionPreset(preset, forSession: sessionID)
+            },
+            onSelectConfiguration: { next in
+                guard viewModel.activeSessionId == sessionID,
+                      viewModel.sessions.first(where: { $0.id == sessionID })?.restorationToken == session?.restorationToken,
+                      viewModel.workspace(forSession: sessionID)?.id == workspaceID,
+                      viewModel.permissionConfiguration(forSession: sessionID) == configuration else { return }
+                viewModel.setPermissionConfiguration(next, forSession: sessionID)
             },
             onOpenPermissions: { showingScriptPermissions = true },
             dataPolicy: session?.dataPolicy ?? viewModel.preferredDataPolicy,
@@ -97,7 +135,8 @@ extension ChatView {
                       viewModel.sessions.first(where: { $0.id == sessionID })?.restorationToken == session?.restorationToken else { return }
                 viewModel.setDataPolicy(session?.dataPolicy ?? viewModel.preferredDataPolicy,
                                         allowsHostExecution: allowed, forSession: sessionID)
-            }
+            },
+            isRemoteModelSelected: isRemoteModel
         )
         .id(contextID)
     }

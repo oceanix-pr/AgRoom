@@ -17,7 +17,7 @@ extension ChatViewModel {
         defer {
             if firstTaskPreparationID == ticket { preparingFirstTaskSessionID = nil; startingFirstTask = false }
         }
-        await load()
+        if isLoaded { await reloadChatModels() } else { await load() }
         guard isLoaded, !Task.isCancelled, firstTaskPreparationID == ticket, spaceScope.isCurrent && spaceScope.space == space else { return false }
         if activeSessionId == nil, !inputText.isEmpty || !pendingAttachments.isEmpty {
             let text = inputText
@@ -39,7 +39,7 @@ extension ChatViewModel {
         }
         setSessionFilter(.active)
         preferredMode = .chat
-        newSession()
+        newSession(providerID: request.providerID)
         guard let id = activeSessionId else { return false }
         preparingFirstTaskSessionID = id
         inputText = request.prompt
@@ -52,7 +52,6 @@ extension ChatViewModel {
             try await preferences.beginFirstResult(FirstResultProgress(template: request.template, sessionID: id, startedAt: request.startedAt))
             guard !Task.isCancelled, firstTaskPreparationID == ticket, activeSessionId == id, spaceScope.isCurrent && spaceScope.space == space,
                   inputText == request.prompt, pendingAttachments == request.files else { return false }
-            selectProvider(request.providerID)
             preparingFirstTaskSessionID = nil
             send(requireCompleteSources: true)
             if let preparation = attachmentPreparations[id] { _ = await preparation.value }
@@ -128,29 +127,107 @@ extension ChatViewModel {
                     return
                 }
                 try await sessionService.delete(id: id)
-                pendingConfirmations[id] = nil
-                generationMetricsBySession[id] = nil
-                pendingQuestions[id] = nil
-                autoReviewingSessionIds.remove(id)
-                sessions.removeAll { $0.id == id }
-                pendingBranchSources[id] = nil
-                draftAttachments[id] = nil
-                nextMemoryExclusions.remove(id)
-                drafts[id] = nil
-                persistDrafts()
-                // 成功落库后再清理待发送积压和在途加载标记。
-                sendQueue.removeAll(for: id)
-                loadingMessageSessionIds.remove(id)
-                skillGenerationOffers[id] = nil
-                pendingDistillPromptSessionIds.remove(id)
-                // 删除改变候选集合：从当前候选集合选择下一条。
-                reconcileSelection()
-                metadataMutationSessionIds.remove(id)
-                ChatRunRegistry.shared.scheduleAttachmentSweep(for: self)
+                cleanupDeletedSessions([id])
             } catch {
                 errorMessage = L.string("chat.session.delete_failed")
             }
         }
+    }
+
+    /// 批量删除指定工作区在目标筛选下的对话（单事务落库；全部成功后才清理内存与草稿）。
+    /// 提交时重新复核运行中、挂起、待发送、后台执行与守护进程归属，避免确认弹窗停留期间新启动的任务被删。
+    @discardableResult
+    func deleteSessions(
+        in workspace: ChatWorkspace,
+        filter: SessionFilter? = nil,
+        includeHidden: Bool? = nil,
+        onlySessionIDs: Set<UUID>? = nil
+    ) -> Task<Void, Never>? {
+        guard workspace.space == space else { return nil }
+        let effectiveFilter = filter ?? sessionFilter
+        let effectiveIncludeHidden = includeHidden ?? showHiddenSessions
+        let targets = deletableSessions(
+            in: workspace,
+            filter: effectiveFilter,
+            includeHidden: effectiveIncludeHidden
+        ).filter { session in
+            onlySessionIDs.map { $0.contains(session.id) } ?? true
+        }
+        guard !targets.isEmpty else { return nil }
+        let ids = targets.map(\.id)
+        let idSet = Set(ids)
+        guard !hasBlockingWork(for: targets) else {
+            errorMessage = L.string("workspace.delete_sessions.blocked")
+            return nil
+        }
+        guard let sessionService else {
+            errorMessage = L.string("error.database")
+            return nil
+        }
+        for id in ids {
+            attachmentPreparations[id]?.cancel()
+            sessionWriteGenerations[id, default: 0] &+= 1
+        }
+        metadataMutationSessionIds.formUnion(ids)
+        return Task { [weak self] in
+            guard let self else { return }
+            defer { self.metadataMutationSessionIds.subtract(ids) }
+            do {
+                while ids.contains(where: { self.savingCounts[$0, default: 0] > 0 }) {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                let liveTargets = self.sessions.filter { idSet.contains($0.id) }
+                guard !liveTargets.contains(where: self.hasActiveWorkExcludingMetadataMutation(for:)),
+                      !self.hasDurableOwnership(in: ids) else {
+                    self.errorMessage = L.string("workspace.delete_sessions.blocked")
+                    return
+                }
+                try await sessionService.delete(ids: ids)
+                self.cleanupDeletedSessions(idSet)
+            } catch {
+                self.errorMessage = L.string("workspace.delete_sessions.failed")
+            }
+        }
+    }
+
+    private func cleanupDeletedSessions(_ ids: Set<UUID>) {
+        var arrangementChanged = false
+        for id in ids {
+            pendingConfirmations[id] = nil
+            generationMetricsBySession[id] = nil
+            pendingQuestions[id] = nil
+            autoReviewingSessionIds.remove(id)
+            pendingBranchSources[id] = nil
+            draftAttachments[id] = nil
+            draftReferences[id] = nil
+            nextMemoryExclusions.remove(id)
+            drafts[id] = nil
+            if arrangements.removeValue(forKey: id) != nil {
+                arrangementChanged = true
+            }
+            sendQueue.removeAll(for: id)
+            invalidateMessageLoad(id)
+            failedMessageLoadSessionIds.remove(id)
+            skillGenerationOffers[id] = nil
+            pendingDistillPromptSessionIds.remove(id)
+            distillPromptedSessionIds.remove(id)
+            liveTokenUsageBySession[id] = nil
+            tracePanelBySession[id] = nil
+            goalsBySession[id] = nil
+            persistFailuresBySession[id] = nil
+            bodySearchMatches.remove(id)
+            lastMessageAccess[id] = nil
+            recentlyAddedMemories[id] = nil
+            undoneMemoryCounts[id] = nil
+        }
+        messageLocations.removeAll()
+        sessions.removeAll { ids.contains($0.id) }
+        if arrangementChanged { persistArrangements() }
+        persistDrafts()
+        // 删除改变候选集合：从当前候选集合选择下一条。
+        reconcileSelection()
+        metadataMutationSessionIds.subtract(ids)
+        ChatRunRegistry.shared.scheduleAttachmentSweep(for: self)
     }
 
     // MARK: - Session Title
@@ -253,19 +330,23 @@ extension ChatViewModel {
     /// 命中返回昵称/名称；未命中或缓存未就绪返回 nil（调用方回退工具名 slug），
     /// 并异步补缓存，加载完成后 @Observable 触发重渲染
     func agentDisplayName(forToolName toolName: String) -> String? {
-        guard let base = ChatView.agentToolBaseName(toolName) else { return nil }
+        guard spaceScope.isCurrent, spaceScope.space == space, let base = ChatView.agentToolBaseName(toolName) else { return nil }
         if let cache = agentDisplayNameCache,
            Date().timeIntervalSince(cache.loadedAt) < Self.agentDisplayNameCacheTTL {
             return cache.map[base]
         }
-        Task { await reloadAgentDisplayNameCache() }
+        guard !loadingAgentDisplayNames else { return nil }
+        loadingAgentDisplayNames = true
+        Task { [weak self] in await self?.reloadAgentDisplayNameCache() }
         return nil
     }
 
     private func reloadAgentDisplayNameCache() async {
-        guard let service = spaceScope.makeAgentService() else { return }
+        defer { loadingAgentDisplayNames = false }
+        guard spaceScope.isCurrent, spaceScope.space == space, let service = spaceScope.makeAgentService() else { return }
         let agents = (try? await service.getAll()) ?? []
-        // key 用工具名（由智体名称生成）：轨迹里只保留工具名，名称改动后旧轨迹仍按旧键回退
+        guard !Task.isCancelled, spaceScope.isCurrent, spaceScope.space == space else { return }
+        // Tool names use stable agent IDs, not display names.
         var map: [String: String] = [:]
         for agent in agents {
             map[agent.toolName] = agent.displayName

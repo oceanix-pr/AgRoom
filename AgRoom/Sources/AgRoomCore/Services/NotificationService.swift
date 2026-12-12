@@ -1,6 +1,15 @@
 import Foundation
 import UserNotifications
 
+/// Shared by mail and scheduled notifications; installing a second delegate would
+/// silently suppress foreground banners for whichever feature initialized first.
+private final class AgRoomForegroundNotifications: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    static let shared = AgRoomForegroundNotifications()
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        NotificationService.presentsInForeground(identifier: notification.request.identifier) ? [.banner, .sound] : []
+    }
+}
+
 // MARK: - Notification Service
 
 /// 系统通知桥层服务（UserNotifications）：
@@ -50,6 +59,15 @@ public final class NotificationService: @unchecked Sendable {
 
     public init() {}
 
+    public static func presentsInForeground(identifier: String) -> Bool {
+        identifier.hasPrefix("agroom.mail.") || identifier.hasPrefix("agroom.scheduled.")
+    }
+
+    public static func installForegroundPresentationIfNeeded() {
+        let center = UNUserNotificationCenter.current()
+        if center.delegate == nil { center.delegate = AgRoomForegroundNotifications.shared }
+    }
+
     // MARK: - Category Toggles
 
     /// 分类开关查询（UserDefaults 持久化；未设置视为开）
@@ -97,7 +115,8 @@ public final class NotificationService: @unchecked Sendable {
         title: String,
         body: String,
         delayMinutes: Double? = nil,
-        category: NotificationCategory = .agent
+        category: NotificationCategory = .agent,
+        identifier: String? = nil
     ) async throws -> String {
         guard Self.isEnabled(category) else {
             HubLogger.shared.info("Notification skipped: category=\(category.rawValue), reason=disabled")
@@ -108,6 +127,7 @@ public final class NotificationService: @unchecked Sendable {
             delay = try Self.validatedDelay(minutes) * 60
         }
 
+        Self.installForegroundPresentationIfNeeded()
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
         switch settings.authorizationStatus {
@@ -126,7 +146,7 @@ public final class NotificationService: @unchecked Sendable {
         content.body = body
         content.sound = .default
 
-        let identifier = "agroom-\(UUID().uuidString.prefix(8))"
+        let identifier = identifier ?? "agroom-\(UUID().uuidString.prefix(8))"
         let trigger = delay.map { UNTimeIntervalNotificationTrigger(timeInterval: $0, repeats: false) }
         let request = UNNotificationRequest(
             identifier: identifier,

@@ -29,7 +29,7 @@ extension CloudProvider {
         request.httpBody = body; request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         if !apiKey.isEmpty { request.setValue("Bearer " + apiKey, forHTTPHeaderField: "Authorization") }
         let frozen = request
-        return try await withUsage(model: modelName) {
+        return try await withUsage(request: frozen, model: modelName) {
             try Task.checkCancellation()
             let (data, response) = try await boundedData(for: frozen)
             guard let response = response as? HTTPURLResponse else { throw LLMError.providerUnavailable }

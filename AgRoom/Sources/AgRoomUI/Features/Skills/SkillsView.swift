@@ -46,7 +46,18 @@ public struct SkillsView: View {
     @Environment(\.scenePhase) private var scenePhase
     /// 工具栏搜索词：过滤技能列表（名称 + 描述）
     @Environment(\.globalSearchText) private var searchText
+    @Environment(\.clearGlobalSearch) private var clearGlobalSearch
     @State private var skills: [Skill] = []
+    @State private var categoryTree = SkillCategoryTree()
+    @State private var listPresentation = SkillListPresentation()
+    @State private var collapsedCategories: Set<UUID> = []
+    @State private var isUncategorizedCollapsed = false
+    @State private var selectedRow: SkillTreeRowID?
+    @State private var categoryNamePrompt: SkillCategoryNamePrompt?
+    @State private var categoryMoveRequest: SkillCategoryMoveRequest?
+    @State private var categoryPendingDeletion: SkillCategory?
+    @State private var dropTargetRow: SkillTreeRowID?
+    @State private var isLoading = true
     @State private var showingZipImporter = false
     @State private var skillPendingDeletion: Skill?
     @State private var errorMessage: String?
@@ -56,8 +67,6 @@ public struct SkillsView: View {
     @State private var usageStats: [String: SkillUsageSummary] = [:]
     /// 待确认的 ZIP 导入（临时副本 + 预览信息；确认后才落盘）
     @State private var pendingImport: StagedSkillImport<SkillStore.SkillImportPreview>?
-    /// 悬停行（列表 hover 高亮）
-    @State private var hoveredSkillName: String?
     /// 导出 ZIP 的技能（fileExporter 目标）
     @State private var exportingSkill: Skill?
     @State private var taskTemplate: SkillTaskTemplate?
@@ -117,14 +126,23 @@ public struct SkillsView: View {
         .task(id: sourceID) {
             await load()
             guard !Task.isCancelled, spaceScope.isCurrent, let sourceID else { return }
-            if skills.contains(where: { $0.name == sourceID }) { editingSkillName = sourceID }
-            else { errorMessage = L.errorDescription(SpaceSearchError.missing); showErrorAlert = true }
+            if skills.contains(where: { $0.name == sourceID }) {
+                revealSkillInTree(sourceID)
+                editingSkillName = sourceID
+                selectedRow = .skill(sourceID)
+            } else {
+                errorMessage = L.errorDescription(SpaceSearchError.missing)
+                showErrorAlert = true
+            }
         }
         // 回到应用时刷新列表：访达里删除/修改技能文件夹后立即反映
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 Task { await load() }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ProductPreferencesService.didChange)) { _ in
+            Task { await reloadCategoryPreferences() }
         }
         // 导出 ZIP：目标位置选择器
         .fileExporter(
@@ -164,6 +182,24 @@ public struct SkillsView: View {
                 Text(L.format("skills.delete_confirm.message", skill.displayName))
             }
         }
+        .confirmationDialog(
+            L.string("skills.category.delete.title"),
+            isPresented: Binding(
+                get: { categoryPendingDeletion != nil },
+                set: { if !$0 { categoryPendingDeletion = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(L.string("common.delete"), role: .destructive) {
+                if let category = categoryPendingDeletion { deleteCategory(category) }
+                categoryPendingDeletion = nil
+            }
+            Button(L.string("common.cancel"), role: .cancel) {}
+        } message: {
+            if let category = categoryPendingDeletion {
+                Text(deleteCategoryConfirmMessage(for: category))
+            }
+        }
         .onDisappear { cancelImport() }
         // 导入预览确认：名称/描述/文件数/覆盖冲突，确认后才写入技能库
         .confirmationDialog(
@@ -192,95 +228,219 @@ public struct SkillsView: View {
         }
         .sheet(item: $taskTemplate) { template in
             SkillTaskTemplateView(spaceScope: spaceScope, space: space, template: template) { name in
+                let targetCategory = activeSelectedCategoryID
                 editingSkillName = name
-                Task { await load() }
+                selectedRow = .skill(name)
+                Task {
+                    if let targetCategory {
+                        await assignSkill(name, to: targetCategory, reportErrors: false)
+                    }
+                    await load()
+                    revealSkillInTree(name)
+                }
+            }
+        }
+        .sheet(item: $categoryNamePrompt) { prompt in
+            SkillCategoryNameSheet(prompt: prompt) { name in
+                try await handleCategoryNameSubmit(prompt: prompt, name: name)
+            }
+        }
+        .sheet(item: $categoryMoveRequest) { request in
+            SkillCategoryMoveSheet(tree: categoryTree, category: request.category) { targetParent in
+                try await moveCategory(id: request.category.id, toParent: targetParent)
             }
         }
     }
 
-    // MARK: - Skill List (第一栏，会话页风格：标题头 + 分隔线 + 白底列表)
+    // MARK: - Skill List (第一栏，会话页风格：标题头 + 分隔线 + 树状/列表视图)
 
-    /// 搜索过滤后的技能（名称或描述命中，大小写不敏感），
-    /// 按使用频率排序：常用在前（加载次数 ↓ → 最近使用 ↓ → 名称 ↑）
-    private var filteredSkills: [Skill] {
-        let query = searchText.trimmingCharacters(in: .whitespaces)
-        let base = query.isEmpty
-            ? skills
-            : skills.filter {
-                $0.name.localizedCaseInsensitiveContains(query)
-                    || $0.alias.localizedCaseInsensitiveContains(query)
-                    || $0.description.localizedCaseInsensitiveContains(query)
+    private var hasSearchQuery: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    private var activeSelectedCategoryID: UUID? {
+        if case .category(let id) = selectedRow { return id }
+        return nil
+    }
+
+    /// 常用在前（加载次数 ↓ → 最近使用 ↓ → 名称 ↑）
+    private func compareSkills(_ lhs: Skill, _ rhs: Skill) -> Bool {
+        let lhsStats = usageStats[lhs.name]
+        let rhsStats = usageStats[rhs.name]
+        let lhsLoads = lhsStats?.loads ?? 0
+        let rhsLoads = rhsStats?.loads ?? 0
+        if lhsLoads != rhsLoads { return lhsLoads > rhsLoads }
+        let lhsUsed = lhsStats?.lastUsed ?? .distantPast
+        let rhsUsed = rhsStats?.lastUsed ?? .distantPast
+        if lhsUsed != rhsUsed { return lhsUsed > rhsUsed }
+        return lhs.name < rhs.name
+    }
+
+    private var visibleRows: [SkillTreeRow] {
+        switch listPresentation.viewMode {
+        case .tree:
+            return categoryTree.visibleRows(
+                skills: skills,
+                collapsedCategories: collapsedCategories,
+                isUncategorizedCollapsed: isUncategorizedCollapsed,
+                searchQuery: searchText,
+                sort: compareSkills
+            )
+        case .flat:
+            let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let base = query.isEmpty
+                ? skills
+                : skills.filter { skill in
+                    if skill.name.localizedCaseInsensitiveContains(query)
+                        || skill.alias.localizedCaseInsensitiveContains(query)
+                        || skill.description.localizedCaseInsensitiveContains(query) {
+                        return true
+                    }
+                    if let catID = categoryTree.categoryID(for: skill.name),
+                       categoryTree.breadcrumb(of: catID).localizedCaseInsensitiveContains(query) {
+                        return true
+                    }
+                    return false
+                }
+            return base.sorted(by: compareSkills).map {
+                SkillTreeRow(id: .skill($0.name), depth: 0, kind: .skill($0))
             }
-        return base.sorted { lhs, rhs in
-            let lhsStats = usageStats[lhs.name]
-            let rhsStats = usageStats[rhs.name]
-            let lhsLoads = lhsStats?.loads ?? 0
-            let rhsLoads = rhsStats?.loads ?? 0
-            if lhsLoads != rhsLoads { return lhsLoads > rhsLoads }
-            let lhsUsed = lhsStats?.lastUsed ?? .distantPast
-            let rhsUsed = rhsStats?.lastUsed ?? .distantPast
-            if lhsUsed != rhsUsed { return lhsUsed > rhsUsed }
-            return lhs.name < rhs.name
         }
     }
 
     private var skillList: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 4) {
                 Text(L.string("skills.title"))
                     .font(MeetTypography.sectionTitle)
-                Spacer()
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    categoryNamePrompt = SkillCategoryNamePrompt(mode: .createRoot)
+                } label: {
+                    Label(L.string("skills.category.new"), systemImage: "folder.badge.plus")
+                        .labelStyle(.iconOnly)
+                        .frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize)
+                }
+                .buttonStyle(.borderless)
+                .fixedSize()
+                .help(L.string("skills.category.new"))
+                .accessibilityIdentifier("skills.category.new")
+
+                Button {
+                    toggleViewMode()
+                } label: {
+                    let isTree = listPresentation.viewMode == .tree
+                    Label(
+                        L.string(isTree ? "skills.view.switch_flat" : "skills.view.switch_tree"),
+                        systemImage: isTree ? "list.bullet" : "list.bullet.indent"
+                    )
+                    .labelStyle(.iconOnly)
+                    .frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize)
+                }
+                .buttonStyle(.borderless)
+                .fixedSize()
+                .help(L.string(listPresentation.viewMode == .tree ? "skills.view.switch_flat" : "skills.view.switch_tree"))
+                .accessibilityIdentifier("skills.view.toggle")
+
                 Menu {
                     ForEach(SkillTaskTemplate.allCases) { template in
                         Button(L.string(template.titleKey)) { taskTemplate = template }
                     }
-                } label: { Label(L.string("scenario.templates"), systemImage: "square.on.square") }
-                .menuStyle(.borderlessButton).fixedSize()
+                } label: {
+                    Label(L.string("scenario.templates"), systemImage: "square.on.square")
+                        .labelStyle(.iconOnly)
+                        .frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(L.string("scenario.templates"))
+
                 Button {
                     ProductRoute.open(space: space, page: "chat", draft: L.string("product.skills.create.prompt"))
-                } label: { Label(L.string("product.skills.create"), systemImage: "sparkles") }
+                } label: {
+                    Label(L.string("product.skills.create"), systemImage: "sparkles")
+                        .labelStyle(.iconOnly)
+                        .frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize)
+                }
                 .buttonStyle(.borderless)
+                .help(L.string("product.skills.create"))
+
                 // Import remains available next to the conversation creation entry.
                 Button(action: { showingZipImporter = true }) {
-                    Image(systemName: "plus")
+                    Label(L.string("skills.create.zip"), systemImage: "square.and.arrow.down")
+                        .labelStyle(.iconOnly)
+                        .frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize)
                 }
                 .buttonStyle(.borderless)
                 .fixedSize()
                 .help(L.string("skills.create.zip"))
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
             // 标题栏统一高度（与技能编辑器头部一致）
             .columnHeader()
 
             Divider()
 
-            let visibleSkills = filteredSkills
-            if visibleSkills.isEmpty {
-                VStack(spacing: 8) {
-                    Text(L.string("skills.empty"))
-                        .font(MeetTypography.control)
-                    Text(L.string("skills.empty.desc"))
-                        .font(MeetTypography.secondary)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                    Button(L.string("product.skills.create")) {
-                        ProductRoute.open(space: space, page: "chat", draft: L.string("product.skills.create.prompt"))
-                    }.buttonStyle(.borderedProminent)
-                    Button(L.string("skills.create.zip")) { showingZipImporter = true }
-                        .buttonStyle(.borderedProminent)
-                }
-                .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    VStack(spacing: 2) {
-                        ForEach(visibleSkills) { skill in
-                            row(skill)
+            let rows = visibleRows
+            let showsEmptyLibrary = !hasSearchQuery && skills.isEmpty && (listPresentation.viewMode == .flat || categoryTree.categories.isEmpty)
+            let showsNoMatch = hasSearchQuery && rows.isEmpty
+            let hidesList = showsEmptyLibrary || showsNoMatch
+
+            ZStack {
+                List(selection: Binding(get: { selectedRow }, set: { value in
+                    handleSelectionChange(value)
+                })) {
+                    ForEach(rows) { treeRow in
+                        switch treeRow.kind {
+                        case .category(let category, let skillCount, let isExpanded, let hasChildren):
+                            categoryRow(
+                                category,
+                                skillCount: skillCount,
+                                isExpanded: isExpanded,
+                                hasChildren: hasChildren,
+                                depth: treeRow.depth
+                            )
+                            .tag(treeRow.id)
+                            .listRowSeparator(.hidden)
+                        case .uncategorized(let skillCount, let isExpanded):
+                            uncategorizedRow(skillCount: skillCount, isExpanded: isExpanded)
+                                .tag(treeRow.id)
+                                .listRowSeparator(.hidden)
+                        case .skill(let skill):
+                            row(skill, depth: treeRow.depth)
+                                .tag(treeRow.id)
+                                .listRowSeparator(.hidden)
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
+                }
+                .listStyle(.inset)
+                .scrollContentBackground(.hidden)
+                .disabled(hidesList)
+                .accessibilityHidden(hidesList)
+                .accessibilityIdentifier("skills.list")
+                .onMoveCommand { direction in
+                    handleMoveCommand(direction)
+                }
+
+                if isLoading {
+                    ProgressView().controlSize(.small)
+                } else if hidesList {
+                    ContentUnavailableView {
+                        Label(L.string(!hasSearchQuery ? "skills.empty" : "search.no_match"),
+                            systemImage: !hasSearchQuery ? "wand.and.stars" : "magnifyingglass")
+                            .font(MeetTypography.sectionTitle)
+                    } description: {
+                        Text(L.string(!hasSearchQuery ? "skills.empty.desc" : "search.no_match.description"))
+                    } actions: {
+                        if !hasSearchQuery {
+                            Button(L.string("product.skills.create")) {
+                                ProductRoute.open(space: space, page: "chat", draft: L.string("product.skills.create.prompt"))
+                            }.buttonStyle(.borderedProminent)
+                            Button(L.string("skills.create.zip")) { showingZipImporter = true }
+                        } else {
+                            Button(L.string("search.clear"), action: clearGlobalSearch)
+                        }
+                    }
                 }
             }
         }
@@ -299,13 +459,233 @@ public struct SkillsView: View {
         return parts.joined(separator: "\n")
     }
 
-    private func row(_ skill: Skill) -> some View {
-        let isSelected = editingSkillName == skill.name
-        let isHovered = hoveredSkillName == skill.name
-        return HStack(spacing: 10) {
+    private func categoryRow(
+        _ category: SkillCategory,
+        skillCount: Int,
+        isExpanded: Bool,
+        hasChildren: Bool,
+        depth: Int
+    ) -> some View {
+        let rowID = SkillTreeRowID.category(category.id)
+        let isTargeted = dropTargetRow == rowID
+        return HStack(spacing: 6) {
+            if hasChildren && !hasSearchQuery {
+                Button {
+                    toggleCategoryExpanded(category.id)
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .meetIcon(.micro, weight: .semibold)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L.string(isExpanded ? "skills.category.collapse" : "skills.category.expand"))
+            } else if hasChildren {
+                Image(systemName: "chevron.down")
+                    .meetIcon(.micro, weight: .semibold)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 14, height: 22)
+            } else {
+                Color.clear.frame(width: 14, height: 22)
+            }
+
             Image(systemName: "folder.fill")
-                .font(MeetTypography.control)
+                .meetIcon(.control)
+                .foregroundStyle(MeetStatusColor.resource)
+                .frame(width: 16)
+
+            Text(category.name)
+                .font(MeetTypography.listTitle)
+                .fontWeight(.medium)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(category.name)
+
+            Spacer(minLength: 4)
+
+            Text(skillCount.formatted())
+                .font(MeetTypography.secondary)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+
+            Menu {
+                categoryActions(category)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(L.format("library.item.actions", category.name))
+            .accessibilityLabel(L.format("library.item.actions", category.name))
+        }
+        .padding(.leading, CGFloat(depth) * 14)
+        .padding(.vertical, MeetSpacing.xs)
+        .padding(.horizontal, MeetSpacing.sm)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isTargeted ? Color.accentColor.opacity(0.14) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isTargeted ? Color.accentColor : Color.clear, lineWidth: 1.5)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            guard !hasSearchQuery else { return }
+            toggleCategoryExpanded(category.id)
+        }
+        .accessibilityIdentifier("skills.category." + category.id.uuidString)
+        .contextMenu { categoryActions(category) }
+        .draggable(dragValue(forCategory: category.id))
+        .dropDestination(for: String.self) { values, _ in
+            handleDrop(values, ontoCategory: category.id)
+        } isTargeted: { targeted in
+            if targeted {
+                dropTargetRow = rowID
+            } else if dropTargetRow == rowID {
+                dropTargetRow = nil
+            }
+        }
+    }
+
+    private func uncategorizedRow(skillCount: Int, isExpanded: Bool) -> some View {
+        let rowID = SkillTreeRowID.uncategorized
+        let isTargeted = dropTargetRow == rowID
+        return HStack(spacing: 6) {
+            if skillCount > 0 && !hasSearchQuery {
+                Button {
+                    isUncategorizedCollapsed.toggle()
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .meetIcon(.micro, weight: .semibold)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L.string(isExpanded ? "skills.category.collapse" : "skills.category.expand"))
+            } else if skillCount > 0 {
+                Image(systemName: "chevron.down")
+                    .meetIcon(.micro, weight: .semibold)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 14, height: 22)
+            } else {
+                Color.clear.frame(width: 14, height: 22)
+            }
+
+            Image(systemName: "tray")
+                .meetIcon(.control)
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+
+            Text(L.string("skills.category.uncategorized"))
+                .font(MeetTypography.listTitle)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Text(skillCount.formatted())
+                .font(MeetTypography.secondary)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        .padding(.vertical, MeetSpacing.xs)
+        .padding(.horizontal, MeetSpacing.sm)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isTargeted ? Color.accentColor.opacity(0.14) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isTargeted ? Color.accentColor : Color.clear, lineWidth: 1.5)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            guard !hasSearchQuery, skillCount > 0 else { return }
+            isUncategorizedCollapsed.toggle()
+        }
+        .accessibilityIdentifier("skills.category.uncategorized")
+        .dropDestination(for: String.self) { values, _ in
+            handleDropOntoUncategorized(values)
+        } isTargeted: { targeted in
+            if targeted {
+                dropTargetRow = rowID
+            } else if dropTargetRow == rowID {
+                dropTargetRow = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func categoryActions(_ category: SkillCategory) -> some View {
+        let canAddChild = categoryTree.depth(of: category.id) < SkillCategoryTree.maxDepth
+        let siblings = categoryTree.children(of: category.parentId)
+        let siblingIndex = siblings.firstIndex(where: { $0.id == category.id })
+
+        Button {
+            categoryNamePrompt = SkillCategoryNamePrompt(
+                mode: .createChild(parentID: category.id, parentPath: categoryTree.breadcrumb(of: category.id))
+            )
+        } label: {
+            Label(L.string("skills.category.new_sub"), systemImage: "folder.badge.plus")
+        }
+        .disabled(!canAddChild)
+
+        Button {
+            categoryNamePrompt = SkillCategoryNamePrompt(
+                mode: .rename(categoryID: category.id, currentName: category.name)
+            )
+        } label: {
+            Label(L.string("skills.category.rename"), systemImage: "pencil")
+        }
+
+        Button {
+            categoryMoveRequest = SkillCategoryMoveRequest(category: category)
+        } label: {
+            Label(L.string("skills.category.move"), systemImage: "folder")
+        }
+
+        Divider()
+
+        Button {
+            reorderCategory(id: category.id, earlier: true)
+        } label: {
+            Label(L.string("skills.category.order_earlier"), systemImage: "arrow.up")
+        }
+        .disabled(siblingIndex == nil || siblingIndex == 0)
+
+        Button {
+            reorderCategory(id: category.id, earlier: false)
+        } label: {
+            Label(L.string("skills.category.order_later"), systemImage: "arrow.down")
+        }
+        .disabled(siblingIndex == nil || siblingIndex == siblings.count - 1)
+
+        Divider()
+
+        Button(role: .destructive) {
+            categoryPendingDeletion = category
+        } label: {
+            Label(L.string("skills.category.delete"), systemImage: "trash")
+        }
+    }
+
+    private func row(_ skill: Skill, depth: Int) -> some View {
+        let assignedBreadcrumb: String? = if listPresentation.viewMode == .flat,
+                                             let catID = categoryTree.categoryID(for: skill.name) {
+            categoryTree.breadcrumb(of: catID)
+        } else {
+            nil
+        }
+        return HStack(spacing: 10) {
+            Image(systemName: "wand.and.stars")
+                .meetIcon(.control)
                 .foregroundStyle(MeetStatusColor.textual)
+                .frame(width: 16)
             VStack(alignment: .leading, spacing: 3) {
                 // 第一行：alias 外显（无 alias 时 displayName 回退为 name）；
                 // 整行 lineLimit(1)：窄栏下截断而非折行
@@ -326,7 +706,7 @@ public struct SkillsView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                // 第三行：最后修改时间 + 成功加载次数（失败仅记录不展示，明细见悬停提示）；
+                // 第三行：最后修改时间 + 成功加载次数 +（平铺视图下的）分类路径；
                 // 窄栏下整行单行截断，日期/统计不折行
                 HStack(spacing: 4) {
                     Text(AppDate.string(from: skill.updatedAt))
@@ -334,6 +714,12 @@ public struct SkillsView: View {
                         Text("·")
                         Label("\(stats.loads)", systemImage: "arrow.triangle.2.circlepath")
                             .help(usageHelp(stats))
+                    }
+                    if let assignedBreadcrumb {
+                        Text("·")
+                        Label(assignedBreadcrumb, systemImage: "folder")
+                            .truncationMode(.middle)
+                            .help(assignedBreadcrumb)
                     }
                 }
                 .font(MeetTypography.secondary)
@@ -350,52 +736,364 @@ public struct SkillsView: View {
             .controlSize(.small)
             .help(L.string("skills.enable.help"))
             .accessibilityLabel(L.format("skills.enable.label", skill.displayName))
-            HStack(spacing: MeetSpacing.xs) {
-                Button(action: { revealInFinder(skill) }) {
-                    Image(systemName: "folder")
-                        .frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize)
-                }
-                .buttonStyle(.plain)
-                .help(L.string("skills.reveal"))
-                Button(role: .destructive, action: { skillPendingDeletion = skill }) {
-                    Image(systemName: "trash")
-                        .frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize)
-                }
-                .buttonStyle(.plain)
-                .help(L.string("common.delete"))
+            Menu {
+                skillActions(skill)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize)
             }
-            .foregroundStyle(.secondary)
-            .opacity(isHovered || isSelected ? 1 : 0.55)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(L.format("library.item.actions", skill.displayName))
+            .accessibilityLabel(L.format("library.item.actions", skill.displayName))
         }
+        .padding(.leading, CGFloat(depth) * 14)
         .padding(.vertical, MeetSpacing.sm)
         .padding(.horizontal, MeetSpacing.sm)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(
-                    isSelected
-                        ? Color.accentColor.opacity(0.12)
-                        : (isHovered ? Color.primary.opacity(0.05) : Color.clear)
-                )
-        )
         .contentShape(Rectangle())
-        .onTapGesture { editingSkillName = skill.name }
-        .onHover { hovering in
-            hoveredSkillName = hovering ? skill.name : nil
+        .accessibilityIdentifier("skills.row." + skill.name)
+        .contextMenu { skillActions(skill) }
+        .draggable(dragValue(forSkill: skill.name))
+    }
+
+    @ViewBuilder
+    private func skillActions(_ skill: Skill) -> some View {
+        Button(action: {
+            selectedRow = .skill(skill.name)
+            editingSkillName = skill.name
+        }) {
+            Label(L.string("common.open"), systemImage: "pencil")
         }
-        // 右键菜单：与对话页会话列表交互模式一致
-        .contextMenu {
-            Button(action: { editingSkillName = skill.name }) {
-                Label(L.string("common.open"), systemImage: "pencil")
+        Button(action: { trySkillInChat(skill) }) {
+            Label(L.string("skills.action.tryInChat"), systemImage: "bubble.left.and.bubble.right")
+        }
+        .disabled(!skill.isEnabled)
+        Menu {
+            let currentCategoryID = categoryTree.categoryID(for: skill.name)
+            Button {
+                Task { await assignSkill(skill.name, to: nil) }
+            } label: {
+                if currentCategoryID == nil {
+                    Label(L.string("skills.category.uncategorized"), systemImage: "checkmark")
+                } else {
+                    Text(L.string("skills.category.uncategorized"))
+                }
             }
-            Button(action: { revealInFinder(skill) }) {
-                Label(L.string("skills.reveal"), systemImage: "folder")
-            }
-            Button(action: { exportingSkill = skill }) {
-                Label(L.string("skills.export_zip"), systemImage: "doc.badge.arrow.down")
+            let ordered = categoryTree.orderedEntries()
+            if !ordered.isEmpty {
+                Divider()
+                ForEach(ordered, id: \.category.id) { entry in
+                    let path = categoryTree.breadcrumb(of: entry.category.id)
+                    Button {
+                        Task { await assignSkill(skill.name, to: entry.category.id) }
+                    } label: {
+                        if currentCategoryID == entry.category.id {
+                            Label(path, systemImage: "checkmark")
+                        } else {
+                            Text(path)
+                        }
+                    }
+                }
             }
             Divider()
-            Button(role: .destructive, action: { skillPendingDeletion = skill }) {
-                Label(L.string("common.delete"), systemImage: "trash")
+            Button {
+                categoryNamePrompt = SkillCategoryNamePrompt(
+                    mode: .createAndAssign(skillName: skill.name, skillDisplayName: skill.displayName)
+                )
+            } label: {
+                Label(L.string("skills.category.new_ellipsis"), systemImage: "folder.badge.plus")
+            }
+        } label: {
+            Label(L.string("skills.category.move_skill"), systemImage: "folder")
+        }
+        Button(action: { revealInFinder(skill) }) {
+            Label(L.string("skills.reveal"), systemImage: "folder")
+        }
+        Button(action: { exportingSkill = skill }) {
+            Label(L.string("skills.export_zip"), systemImage: "doc.badge.arrow.down")
+        }
+        Divider()
+        Button(role: .destructive, action: { skillPendingDeletion = skill }) {
+            Label(L.string("common.delete"), systemImage: "trash")
+        }
+    }
+
+    // MARK: - Selection, Expand & Drag/Drop
+
+    private func handleSelectionChange(_ value: SkillTreeRowID?) {
+        guard let value else { return }
+        selectedRow = value
+        if case .skill(let name) = value {
+            editingSkillName = name
+        }
+    }
+
+    private func handleMoveCommand(_ direction: MoveCommandDirection) {
+        guard !hasSearchQuery, listPresentation.viewMode == .tree, let selectedRow else { return }
+        switch selectedRow {
+        case .category(let id):
+            if direction == .right { collapsedCategories.remove(id) }
+            if direction == .left { collapsedCategories.insert(id) }
+        case .uncategorized:
+            if direction == .right { isUncategorizedCollapsed = false }
+            if direction == .left { isUncategorizedCollapsed = true }
+        case .skill:
+            break
+        }
+    }
+
+    private func toggleCategoryExpanded(_ id: UUID) {
+        if collapsedCategories.contains(id) {
+            collapsedCategories.remove(id)
+        } else {
+            collapsedCategories.insert(id)
+        }
+    }
+
+    private func revealCategoryInTree(_ id: UUID) {
+        for ancestor in categoryTree.ancestors(of: id) {
+            collapsedCategories.remove(ancestor.id)
+        }
+    }
+
+    private func revealSkillInTree(_ skillName: String) {
+        if let catID = categoryTree.categoryID(for: skillName) {
+            revealCategoryInTree(catID)
+        } else {
+            isUncategorizedCollapsed = false
+        }
+    }
+
+    private func dragValue(forSkill skillName: String) -> String {
+        "agroom-skill:\(space.rawValue):skill:\(skillName)"
+    }
+
+    private func dragValue(forCategory categoryID: UUID) -> String {
+        "agroom-skill:\(space.rawValue):category:\(categoryID.uuidString)"
+    }
+
+    private enum DragPayload {
+        case skill(String)
+        case category(UUID)
+    }
+
+    private func parseDragPayload(_ raw: String) -> DragPayload? {
+        let prefix = "agroom-skill:\(space.rawValue):"
+        guard raw.hasPrefix(prefix) else { return nil }
+        let rest = String(raw.dropFirst(prefix.count))
+        if rest.hasPrefix("skill:") {
+            let name = String(rest.dropFirst("skill:".count))
+            return Skill.isValidName(name) ? .skill(name) : nil
+        }
+        if rest.hasPrefix("category:") {
+            let uuidString = String(rest.dropFirst("category:".count))
+            return UUID(uuidString: uuidString).map(DragPayload.category)
+        }
+        return nil
+    }
+
+    private func handleDrop(_ values: [String], ontoCategory targetCategoryID: UUID) -> Bool {
+        let payloads = values.compactMap(parseDragPayload)
+        guard !payloads.isEmpty else { return false }
+        Task {
+            for payload in payloads {
+                switch payload {
+                case .skill(let skillName):
+                    await assignSkill(skillName, to: targetCategoryID)
+                case .category(let categoryID):
+                    guard categoryID != targetCategoryID else { continue }
+                    do {
+                        try await moveCategory(id: categoryID, toParent: targetCategoryID)
+                    } catch {
+                        errorMessage = SkillCategoryErrorFormatter.describe(error)
+                        showErrorAlert = true
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    private func handleDropOntoUncategorized(_ values: [String]) -> Bool {
+        let skillNames = values.compactMap { raw -> String? in
+            if case .skill(let name) = parseDragPayload(raw) { return name }
+            return nil
+        }
+        guard !skillNames.isEmpty else { return false }
+        Task {
+            for skillName in skillNames {
+                await assignSkill(skillName, to: nil)
+            }
+        }
+        return true
+    }
+
+    // MARK: - Category Actions
+
+    private func toggleViewMode() {
+        var next = listPresentation
+        next.viewMode = next.viewMode == .tree ? .flat : .tree
+        listPresentation = next
+        if let editingSkillName {
+            selectedRow = .skill(editingSkillName)
+            if next.viewMode == .tree {
+                revealSkillInTree(editingSkillName)
+            }
+        }
+        guard let preferences = spaceScope.makeProductPreferencesService() else { return }
+        Task {
+            do {
+                try await preferences.saveSkillListPresentation(next)
+            } catch {
+                guard !Task.isCancelled, spaceScope.isCurrent else { return }
+                HubLogger.shared.warning("Failed to persist skill view mode: \(HubLogger.safeErrorSummary(error))")
+            }
+        }
+    }
+
+    private func handleCategoryNameSubmit(prompt: SkillCategoryNamePrompt, name: String) async throws {
+        guard let preferences = spaceScope.makeProductPreferencesService() else {
+            throw LLMError.configurationError(reason: "Database unavailable")
+        }
+        switch prompt.mode {
+        case .createRoot:
+            let updated = try await preferences.mutateSkillCategoryTree { tree in
+                _ = try tree.createCategory(name: name, parentId: nil)
+            }
+            guard spaceScope.isCurrent else { return }
+            categoryTree = updated
+            if listPresentation.viewMode == .flat {
+                toggleViewMode()
+            }
+            clearGlobalSearch()
+
+        case .createChild(let parentID, _):
+            let updated = try await preferences.mutateSkillCategoryTree { tree in
+                _ = try tree.createCategory(name: name, parentId: parentID)
+            }
+            guard spaceScope.isCurrent else { return }
+            categoryTree = updated
+            revealCategoryInTree(parentID)
+            if listPresentation.viewMode == .flat {
+                toggleViewMode()
+            }
+            clearGlobalSearch()
+
+        case .createAndAssign(let skillName, _):
+            let updated = try await preferences.mutateSkillCategoryTree { tree in
+                let created = try tree.createCategory(name: name, parentId: nil)
+                try tree.assignSkill(skillName, to: created.id)
+            }
+            guard spaceScope.isCurrent else { return }
+            categoryTree = updated
+            if let createdID = updated.categoryID(for: skillName) {
+                revealCategoryInTree(createdID)
+            }
+            clearGlobalSearch()
+
+        case .rename(let categoryID, _):
+            let updated = try await preferences.mutateSkillCategoryTree { tree in
+                try tree.renameCategory(id: categoryID, name: name)
+            }
+            guard spaceScope.isCurrent else { return }
+            categoryTree = updated
+        }
+    }
+
+    private func moveCategory(id: UUID, toParent newParentId: UUID?) async throws {
+        guard let preferences = spaceScope.makeProductPreferencesService() else {
+            throw LLMError.configurationError(reason: "Database unavailable")
+        }
+        let updated = try await preferences.mutateSkillCategoryTree { tree in
+            try tree.moveCategory(id: id, toParent: newParentId)
+        }
+        guard spaceScope.isCurrent else { return }
+        categoryTree = updated
+        if let newParentId {
+            revealCategoryInTree(newParentId)
+        }
+    }
+
+    private func reorderCategory(id: UUID, earlier: Bool) {
+        guard let preferences = spaceScope.makeProductPreferencesService() else {
+            errorMessage = L.string("error.database")
+            showErrorAlert = true
+            return
+        }
+        Task {
+            do {
+                let updated = try await preferences.mutateSkillCategoryTree { tree in
+                    try tree.reorderCategory(id: id, earlier: earlier)
+                }
+                guard spaceScope.isCurrent else { return }
+                categoryTree = updated
+            } catch {
+                guard spaceScope.isCurrent else { return }
+                errorMessage = SkillCategoryErrorFormatter.describe(error)
+                showErrorAlert = true
+            }
+        }
+    }
+
+    private func deleteCategoryConfirmMessage(for category: SkillCategory) -> String {
+        if let parentId = category.parentId,
+           let parent = categoryTree.categoriesByID()[parentId] {
+            return L.format("skills.category.delete.message_to_parent", category.name, parent.name)
+        }
+        return L.format("skills.category.delete.message_to_uncategorized", category.name)
+    }
+
+    private func deleteCategory(_ category: SkillCategory) {
+        guard let preferences = spaceScope.makeProductPreferencesService() else {
+            errorMessage = L.string("error.database")
+            showErrorAlert = true
+            return
+        }
+        let removedIDs = categoryTree.descendantIDs(of: category.id)
+        Task {
+            do {
+                let updated = try await preferences.mutateSkillCategoryTree { tree in
+                    try tree.deleteCategory(id: category.id)
+                }
+                guard spaceScope.isCurrent else { return }
+                categoryTree = updated
+                collapsedCategories.subtract(removedIDs)
+                if case .category(let selectedID) = selectedRow, removedIDs.contains(selectedID) {
+                    selectedRow = editingSkillName.map(SkillTreeRowID.skill)
+                }
+            } catch {
+                guard spaceScope.isCurrent else { return }
+                errorMessage = SkillCategoryErrorFormatter.describe(error)
+                showErrorAlert = true
+            }
+        }
+    }
+
+    private func assignSkill(_ skillName: String, to categoryID: UUID?, reportErrors: Bool = true) async {
+        guard let preferences = spaceScope.makeProductPreferencesService() else {
+            if reportErrors {
+                errorMessage = L.string("error.database")
+                showErrorAlert = true
+            }
+            return
+        }
+        do {
+            let updated = try await preferences.mutateSkillCategoryTree { tree in
+                try tree.assignSkill(skillName, to: categoryID)
+            }
+            guard spaceScope.isCurrent else { return }
+            categoryTree = updated
+            if let categoryID {
+                revealCategoryInTree(categoryID)
+            } else {
+                isUncategorizedCollapsed = false
+            }
+        } catch {
+            guard spaceScope.isCurrent else { return }
+            if reportErrors {
+                errorMessage = SkillCategoryErrorFormatter.describe(error)
+                showErrorAlert = true
             }
         }
     }
@@ -418,7 +1116,22 @@ public struct SkillsView: View {
         }
     }
 
+    private func reloadCategoryPreferences() async {
+        guard let preferences = spaceScope.makeProductPreferencesService() else { return }
+        do {
+            let loadedTree = try await preferences.skillCategoryTree()
+            let loadedPresentation = try await preferences.skillListPresentation()
+            guard !Task.isCancelled, spaceScope.isCurrent else { return }
+            categoryTree = loadedTree
+            listPresentation = loadedPresentation
+        } catch {
+            guard !Task.isCancelled, spaceScope.isCurrent else { return }
+            HubLogger.shared.warning("Failed to reload skill categories: \(HubLogger.safeErrorSummary(error))")
+        }
+    }
+
     private func load() async {
+        defer { if !Task.isCancelled, spaceScope.isCurrent { isLoading = false } }
         guard let store = spaceScope.makeSkillStore() else {
             errorMessage = L.string("error.database")
             showErrorAlert = true
@@ -431,6 +1144,7 @@ public struct SkillsView: View {
         let stats = await SkillUsageLog(skillsDirectoryURL: store.skillsDirectoryURL).loadUsageStats()
         guard !Task.isCancelled, spaceScope.isCurrent else { return }
         usageStats = stats
+        await reloadCategoryPreferences()
     }
 
     /// 导出 ZIP 结果回调
@@ -454,6 +1168,9 @@ public struct SkillsView: View {
     static func describe(_ error: Error) -> String {
         if let storeError = error as? SkillStore.StoreError {
             return L.string(storeError.localizationKey)
+        }
+        if let categoryError = error as? SkillCategoryError {
+            return L.string(categoryError.localizationKey)
         }
         return L.errorDescription(error)
     }
@@ -480,7 +1197,18 @@ public struct SkillsView: View {
         do {
             try spaceScope.makeSkillStore()?.delete(name: skill.name)
             if editingSkillName == skill.name { editingSkillName = nil }
-            Task { await load() }
+            if selectedRow == .skill(skill.name) { selectedRow = nil }
+            let preferences = spaceScope.makeProductPreferencesService()
+            Task {
+                if let preferences {
+                    do {
+                        _ = try await preferences.mutateSkillCategoryTree { _ = $0.removeSkillAssignment(skill.name) }
+                    } catch {
+                        HubLogger.shared.warning("Failed to clear deleted skill category assignment: \(HubLogger.safeErrorSummary(error))")
+                    }
+                }
+                await load()
+            }
         } catch {
             errorMessage = Self.describe(error)
             showErrorAlert = true
@@ -518,12 +1246,22 @@ public struct SkillsView: View {
         guard let pending = pendingImport else { return }
         pendingImport = nil
         defer { pending.discard() }
+        let targetCategory = activeSelectedCategoryID
         do {
             guard let store = spaceScope.makeSkillStore() else {
                 throw LLMError.configurationError(reason: "Skill store unavailable")
             }
-            editingSkillName = try store.importZip(from: pending.zipURL)
-            Task { await load() }
+            let importedName = try store.importZip(from: pending.zipURL)
+            editingSkillName = importedName
+            selectedRow = .skill(importedName)
+            clearGlobalSearch()
+            Task {
+                if let targetCategory {
+                    await assignSkill(importedName, to: targetCategory, reportErrors: false)
+                }
+                await load()
+                revealSkillInTree(importedName)
+            }
         } catch {
             errorMessage = Self.describe(error)
             showErrorAlert = true
@@ -541,6 +1279,15 @@ public struct SkillsView: View {
         guard let store = spaceScope.makeSkillStore(),
               let url = try? store.folderURL(for: skill.name) else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    private func trySkillInChat(_ skill: Skill) {
+        ProductRoute.post(.init(
+            space: space,
+            page: "chat",
+            preselectedSkillSlug: skill.name,
+            appendToActiveSession: true
+        ))
     }
 }
 
@@ -723,8 +1470,7 @@ struct SkillAICreateSheet: View {
             .padding(.vertical, 12)
         }
         // 调大弹窗并支持手动拖拽调整；思考过程不折叠、完整滚动展示
-        .frame(minWidth: 640, idealWidth: 760, minHeight: 620, idealHeight: 820)
-        .background(SheetResizeEnabler())
+        .resizableSheet(minWidth: 640, idealWidth: 760, minHeight: 620, idealHeight: 820)
         .alert(L.string("common.error"), isPresented: $showErrorAlert) {
             Button(L.string("common.ok"), role: .cancel) {}
         } message: {
@@ -781,7 +1527,7 @@ struct SkillAICreateSheet: View {
     private func logRow(_ line: String) -> some View {
         HStack(alignment: .top, spacing: 6) {
             Image(systemName: "checkmark.circle.fill")
-                .font(MeetTypography.secondary)
+                .meetIcon(.inline)
                 .foregroundColor(.green)
             Text(line)
                 .font(MeetTypography.secondary.monospaced())
@@ -1476,7 +2222,7 @@ struct SkillRewriteSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 560, height: 620)
+        .resizableSheet(minWidth: 520, idealWidth: 640, minHeight: 480, idealHeight: 640)
         .alert(L.string("common.error"), isPresented: $showErrorAlert) {
             Button(L.string("common.ok"), role: .cancel) {}
         } message: {
@@ -1545,7 +2291,7 @@ struct SkillRewriteSheet: View {
     private func logRow(_ line: String) -> some View {
         HStack(alignment: .top, spacing: 6) {
             Image(systemName: "checkmark.circle.fill")
-                .font(MeetTypography.secondary)
+                .meetIcon(.inline)
                 .foregroundColor(.green)
             Text(line)
                 .font(MeetTypography.secondary.monospaced())

@@ -663,7 +663,7 @@ struct MailImportView: View {
                 }
             }
         }
-        .padding(20).frame(width: 620, height: 740)
+        .padding(20).resizableSheet(minWidth: 580, idealWidth: 680, minHeight: 520, idealHeight: 680)
         .dropDestination(for: URL.self) { urls, _ in
             guard !urls.isEmpty, !model.busy else { return false }
             model.readFiles(urls); return true

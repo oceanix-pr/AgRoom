@@ -763,6 +763,7 @@ public struct DaemonRunRecord: Codable, Sendable {
     /// 崩溃重启后若状态为 `committing` 且有该文本，可直接提交，无需重新请求模型
     /// （重新请求会重新生成模型输出，产生与已执行副作用不一致的第二份结果）
     public var pendingFinalText: String?
+    public var pendingCommit: DaemonMessageCommit?
 
     public init(
         id: UUID = UUID(),
@@ -786,6 +787,172 @@ public struct DaemonRunRecord: Codable, Sendable {
         self.snapshot = snapshot
         self.settings = settings
         self.pendingFinalText = pendingFinalText
+    }
+}
+
+public enum DaemonCommitError: Error { case missingTarget, incompleteCheckpoint, stateWriteFailed }
+
+/// 挂起只写展示卡。重启后禁止从卡片恢复审批或重新执行引擎。
+public enum DaemonMessageCommit: Codable, Sendable {
+    case answer
+    case confirmation(PendingConfirmationSnapshot)
+    case question(PendingQuestionSnapshot)
+    case failure(String, ChatErrorKind)
+
+    func validate(_ message: ChatMessage) throws {
+        if case .failure = self, message.role == .error { return }
+        guard message.role == .assistant else { throw ProductTaskHistoryError.identityConflict }
+        switch self {
+        case .confirmation(let card) where card.messageId != message.id:
+            throw ProductTaskHistoryError.identityConflict
+        case .question(let card) where card.messageId != message.id:
+            throw ProductTaskHistoryError.identityConflict
+        default: break
+        }
+    }
+
+    func pendingJSON() throws -> (confirmation: String?, question: String?) {
+        switch self {
+        case .confirmation(let card): return (String(decoding: try JSONEncoder().encode(card), as: UTF8.self), nil)
+        case .question(let card): return (nil, String(decoding: try JSONEncoder().encode(card), as: UTF8.self))
+        default: return (nil, nil)
+        }
+    }
+}
+
+extension DaemonRunRecord {
+    public mutating func stageCommit(_ outcome: DispatcherOutcome) {
+        state = .committing
+        switch outcome {
+        case .finished(let text, let thoughts, let trace, let tokens, let input, let output, let completion):
+            pendingFinalText = text
+            snapshot.thoughts = thoughts
+            snapshot.trace = trace
+            snapshot.totalTokens = tokens
+            snapshot.totalInputTokens = input
+            snapshot.totalOutputTokens = output
+            snapshot.completion = completion
+            pendingCommit = .answer
+        case .needsConfirmation(let tool, let arguments, let preview, let requirement):
+            pendingCommit = .confirmation(.init(messageId: assistantMessageId, toolName: tool,
+                argumentsDisplay: arguments, changePreview: preview, requirement: requirement))
+        case .waitingForInput(let form):
+            pendingCommit = .question(.init(messageId: assistantMessageId, form: form))
+        }
+    }
+
+    public var hasPersistedUserAction: Bool {
+        guard state == .committing, snapshot.pendingToolCallIds.isEmpty else { return false }
+        switch pendingCommit {
+        case .confirmation: return snapshot.suspendedToolCallIds.isEmpty && !snapshot.hasSuspensionPlaceholder
+        case .question: return snapshot.isLiveTopLevelQuestion
+        default: return false
+        }
+    }
+
+    public static func recoveryReason(for error: Error) -> String? {
+        switch error {
+        case SessionServiceError.staleAfterRestore: return "conversation was restored; old run cannot write back"
+        case DaemonCommitError.missingTarget: return "assistant message is missing"
+        case ProductTaskHistoryError.identityConflict: return "assistant message or run identity changed"
+        case DaemonCommitError.incompleteCheckpoint: return "pending result checkpoint is incomplete"
+        default: return nil
+        }
+    }
+
+    /// 首次提交和重启共用同一事务。终态写盘失败时仍可原位重试。
+    public func commit(to service: SessionService, store: DaemonHandoffStore,
+                       origin: DaemonRecordOrigin) async throws -> DaemonRunState {
+        guard state == .committing else { throw DaemonCommitError.incompleteCheckpoint }
+        let commit = pendingCommit ?? .answer
+        let terminal: DaemonRunState
+        switch commit {
+        case .answer:
+            guard pendingFinalText != nil else { throw DaemonCommitError.incompleteCheckpoint }
+            terminal = .completed
+        case .confirmation: terminal = .awaitingConfirmation
+        case .question: terminal = .awaitingInput
+        case .failure: terminal = .completed
+        }
+        try await service.updateMessage(sessionId: sessionId, messageId: assistantMessageId,
+            expectedTaskRunID: settings.taskAuthorization?.runID, daemonCommit: commit,
+            expectedRestorationVersion: .init(id: sessionId, token: restorationToken)) { message in
+            switch commit {
+            case .answer:
+                let text = pendingFinalText ?? ""
+                let completion = snapshot.completion ?? .unassessed
+                message.content = text
+                message.providerTurn = completion.isIncomplete ? nil : snapshot.completedProviderTurn?.bound(to: text)
+                // 引擎正常结束 ≠ 任务完成：产物缺失/脚本失败按未完成落库，界面据此展示阻塞原因
+                message.runStatus = completion.isIncomplete ? .incomplete : .succeeded
+                message.completion = completion.status == .unassessed ? nil : completion
+                if let report = snapshot.contextReport {
+                    var merged = report
+                    if let source = message.contextReport { merged.mergeHistoryDisplay(from: source) }
+                    merged.attachments = message.contextReport?.attachments ?? []
+                    merged.attachmentWarnings = message.contextReport?.attachmentWarnings
+                    merged.omittedImages = message.contextReport?.omittedImages ?? []
+                    message.contextReport = merged
+                }
+                Self.applyThoughts(snapshot, to: &message)
+                message.trace = snapshot.trace.isEmpty ? nil : snapshot.trace
+                message.tokenCount = snapshot.totalTokens
+                message.inputTokens = snapshot.totalInputTokens
+                message.outputTokens = snapshot.totalOutputTokens
+                Self.syncActiveVariation(&message)
+            case .confirmation, .question:
+                message.runStatus = terminal == .awaitingInput ? .waitingForInput : .waitingForConfirmation
+                Self.applyThoughts(snapshot, to: &message)
+                message.trace = snapshot.trace.isEmpty ? nil : snapshot.trace
+                Self.syncActiveVariation(&message)
+            case .failure(let text, let kind):
+                guard message.role != .error else { return }
+                Self.applyThoughts(snapshot, to: &message)
+                message = message.appendingError(text, kind: kind)
+            }
+        }
+        guard store.updateState(id: id, origin: origin, to: terminal) != nil else {
+            throw DaemonCommitError.stateWriteFailed
+        }
+        guard store.removeRecord(id: id, origin: origin) else { throw DaemonCommitError.stateWriteFailed }
+        return terminal
+    }
+
+    private static func applyThoughts(_ snapshot: EngineRunSnapshot, to message: inout ChatMessage) {
+        let transcript = snapshot.thoughts.joined(separator: "\n\n")
+        if let usage = snapshot.reasoningTokenUsage {
+            message.thoughts = transcript.isEmpty ? nil : transcript
+            message.reasoningTokenUsage = usage
+        } else if !transcript.isEmpty {
+            // 兼容尚未执行新版引擎的旧待提交记录。
+            let previous = message.thoughts ?? ""
+            if previous != transcript && !previous.hasSuffix("\n\n" + transcript) {
+                message.thoughts = previous.isEmpty ? transcript : previous + "\n\n" + transcript
+            }
+        }
+    }
+
+    /// 镜像 content/thoughts/trace/tokens 回当前激活版本
+    /// （维持「content 镜像 variations[active]」不变量，与 App 的 syncActiveVariationSnapshot 一致）
+    private static func syncActiveVariation(_ message: inout ChatMessage) {
+        guard var variations = message.variations, !variations.isEmpty,
+              message.activeVariationIndex >= 0,
+              message.activeVariationIndex < variations.count else { return }
+        variations[message.activeVariationIndex].content = message.content
+        variations[message.activeVariationIndex].providerTurn = message.providerTurn
+        variations[message.activeVariationIndex].modelSnapshot = message.modelSnapshot
+        variations[message.activeVariationIndex].thoughts = message.thoughts
+        variations[message.activeVariationIndex].reasoningTokenUsage = message.reasoningTokenUsage
+        variations[message.activeVariationIndex].trace = message.trace
+        variations[message.activeVariationIndex].tokenCount = message.tokenCount
+        variations[message.activeVariationIndex].inputTokens = message.inputTokens
+        variations[message.activeVariationIndex].outputTokens = message.outputTokens
+        variations[message.activeVariationIndex].runStatus = message.runStatus
+        variations[message.activeVariationIndex].contextReport = message.contextReport
+        variations[message.activeVariationIndex].completion = message.completion
+        variations[message.activeVariationIndex].taskRun = message.taskRun
+        variations[message.activeVariationIndex].sourceTaskRunID = message.sourceTaskRunID
+        message.variations = variations
     }
 }
 

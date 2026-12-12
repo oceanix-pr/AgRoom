@@ -119,7 +119,7 @@ struct MCPSettingsView: View {
             }
             .formStyle(.grouped)
         }
-        .frame(minWidth: 640, idealWidth: 760, minHeight: 500, idealHeight: 640)
+        .resizableSheet(minWidth: 600, idealWidth: 760, minHeight: 460, idealHeight: 640)
         .task { await load() }
         .onDisappear { action?.cancel() }
         .sheet(item: $editing, onDismiss: { importedToken = ""; reload() }) { context in
@@ -346,7 +346,7 @@ private struct MCPServerEditor: View {
             .formStyle(.grouped)
             .disabled(saving)
         }
-        .frame(minWidth: 640, idealWidth: 760, minHeight: 560, idealHeight: 720)
+        .resizableSheet(minWidth: 600, idealWidth: 760, minHeight: 500, idealHeight: 700)
         .interactiveDismissDisabled(saving)
         .onDisappear { action?.cancel() }
         .onChange(of: draft.endpoint) { _, _ in invalidateConnection() }

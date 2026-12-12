@@ -335,7 +335,7 @@ struct DocumentationSkillTests {
     }
 }
 
-@Suite("Rendered documentation browser reading", .serialized)
+@Suite("Rendered documentation browser reading", .serialized, .appKitHost)
 @MainActor
 struct DocumentationBrowserTests {
     @Test("Documentation confirmation renders source coverage and verification state in three languages",

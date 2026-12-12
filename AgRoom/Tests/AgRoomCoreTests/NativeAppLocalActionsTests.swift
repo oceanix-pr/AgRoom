@@ -5,7 +5,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Local mini app actions")
+@Suite("Local mini app actions", .appKitHost)
 struct NativeAppLocalActionsTests {
     @Test("Decimal arithmetic has precedence, unary signs and bounded parsing without code evaluation")
     func arithmetic() throws {

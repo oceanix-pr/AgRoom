@@ -6,7 +6,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Local mail archive imports")
+@Suite("Local mail archive imports", .appKitHost)
 struct MailArchiveImportTests {
     private actor UndoReview {
         var value: MailImportUndoPlan?

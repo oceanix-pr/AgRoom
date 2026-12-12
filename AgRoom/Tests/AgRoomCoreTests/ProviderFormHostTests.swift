@@ -6,7 +6,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Provider form persistence", .serialized)
+@Suite("Provider form persistence", .serialized, .appKitHost)
 @MainActor
 struct ProviderFormHostTests {
     private enum HostFailure: Error { case missingModelField, missingSaveButton, saveTimeout }

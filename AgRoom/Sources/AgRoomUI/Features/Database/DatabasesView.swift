@@ -33,7 +33,7 @@ public struct DatabasesView: View {
                     ForEach(Location.allCases, id: \.self) { Text($0.title).tag($0) }
                 }.pickerStyle(.segmented).frame(maxWidth: 380)
                 Spacer()
-                Text(L.string(space.nameKey)).font(.caption).foregroundStyle(.secondary)
+                SpaceIdentityTag(space: space, compact: true)
             }.padding(12)
             Divider()
             switch location {
@@ -93,6 +93,12 @@ private struct LocalDatabasesView: View {
     @State private var newDBName = ""
     @State private var errorMessage: String?
     @State private var showErrorAlert = false
+    @State private var savedFeedback: String?
+    private static let listWidthKey = "databases.layout.listWidth"
+    private static let listWidthRange: ClosedRange<Double> = 180...360
+    @State private var listWidth: Double = SplitColumnWidth.snapshot(
+        key: "databases.layout.listWidth", defaultValue: 230, range: 180...360
+    )
 
     init(spaceScope: SpaceScope, space: AppSpace) {
         self.spaceScope = spaceScope
@@ -100,14 +106,31 @@ private struct LocalDatabasesView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 0) {
-            databaseList
-                .frame(width: 220)
-            Color(nsColor: .separatorColor)
-                .frame(width: 1)
-            workbenchArea
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .disabled(isDeleting)
+        GeometryReader { geometry in
+            let widths = SplitWidths.resolve(
+                available: Double(geometry.size.width),
+                dividers: 1,
+                columns: [
+                    .init(width: listWidth, range: Self.listWidthRange),
+                    .init(width: 0, range: 360...(.infinity), flexible: true)
+                ]
+            )
+            HStack(spacing: 0) {
+                databaseList
+                    .frame(width: CGFloat(widths[0]))
+                    .background(Color(nsColor: .windowBackgroundColor))
+                SplitDivider(
+                    columnWidth: $listWidth,
+                    range: Self.listWidthRange,
+                    persistKey: Self.listWidthKey,
+                    direction: 1
+                )
+                workbenchArea
+                    .frame(width: CGFloat(widths[1]))
+                    .frame(maxHeight: .infinity)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .disabled(isDeleting)
+            }
         }
         .onAppear { reloadDatabases() }
         .sheet(isPresented: $showingNewDB) {
@@ -150,11 +173,20 @@ private struct LocalDatabasesView: View {
                 Spacer()
                 Button(action: { showingNewDB = true }) {
                     Image(systemName: "plus")
+                        .meetIcon(.control)
                 }
-                .buttonStyle(.plain)
-                .help(L.string("db.local.new")).disabled(isDeleting)
-                Button(action: importDatabase) { Image(systemName: "square.and.arrow.down") }
-                    .buttonStyle(.plain).help(L.string("db.import")).disabled(isDeleting)
+                .buttonStyle(IconActionButtonStyle())
+                .help(L.string("db.local.new"))
+                .accessibilityLabel(L.string("db.local.new"))
+                .disabled(isDeleting)
+                Button(action: importDatabase) {
+                    Image(systemName: "square.and.arrow.down")
+                        .meetIcon(.control)
+                }
+                .buttonStyle(IconActionButtonStyle())
+                .help(L.string("db.import"))
+                .accessibilityLabel(L.string("db.import"))
+                .disabled(isDeleting)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
@@ -254,6 +286,13 @@ private struct LocalDatabasesView: View {
                 .help(L.string("db.tables.refresh"))
                 if isLoadingTables { ProgressView().controlSize(.small) }
 
+                Button { analyzeTableInChat() } label: {
+                    Label(L.string("db.ask_in_chat"), systemImage: "bubble.left.and.bubble.right")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(selectedDatabaseId == nil || selectedTable == nil || isDeleting)
+
                 Spacer()
 
                 Toggle(L.string("db.readonly"), isOn: Binding(
@@ -326,9 +365,50 @@ private struct LocalDatabasesView: View {
                 }
 
                 if let message = sqlMessage {
-                    Text(message)
-                        .font(MeetTypography.secondary)
-                        .foregroundColor(.secondary)
+                    HStack(spacing: 8) {
+                        Text(message)
+                            .font(MeetTypography.secondary)
+                            .foregroundColor(.secondary)
+                        if let savedFeedback {
+                            Text("· \(savedFeedback)")
+                                .font(MeetTypography.secondary)
+                                .foregroundStyle(.green)
+                        }
+                        Spacer(minLength: 4)
+                        if let result = sqlResult, result.isRead {
+                            Button {
+                                askSQLResultInChat(result)
+                            } label: {
+                                Label(L.string("db.sql.ask_in_chat"), systemImage: "bubble.left.and.bubble.right")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+
+                            Button {
+                                exportSQLResultCSV(result)
+                            } label: {
+                                Label(L.string("db.sql.export_csv"), systemImage: "square.and.arrow.up")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+
+                            Button {
+                                saveSQLResultToNote(result)
+                            } label: {
+                                Label(L.string("db.sql.save_note"), systemImage: "note.text.badge.plus")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+
+                            Button {
+                                createMiniAppFromSQLResult(result)
+                            } label: {
+                                Label(L.string("chat.action.create_app"), systemImage: "square.grid.3x3")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
                 }
                 if let result = sqlResult {
                     if result.isRead {
@@ -438,6 +518,166 @@ private struct LocalDatabasesView: View {
                 showErrorAlert = true
             }
         }
+    }
+
+    private func analyzeTableInChat() {
+        guard let path = selectedDatabaseId, let table = selectedTable else { return }
+        let dbName = databases.first { $0.id == path }?.name ?? URL(fileURLWithPath: path).lastPathComponent
+        let columns = tableResult?.columns ?? []
+        var lines: [String] = [
+            "Database: \(dbName)",
+            "Table: \(table)"
+        ]
+        if !columns.isEmpty {
+            lines.append("Columns: \(columns.joined(separator: ", "))")
+        }
+        var truncated = false
+        if let tableResult, !tableResult.rows.isEmpty {
+            let sample = tableResult.rows.prefix(10)
+            truncated = tableResult.rows.count > 10 || tableResult.truncated
+            lines.append("")
+            lines.append(Self.markdownTable(columns: tableResult.columns, rows: Array(sample)))
+        }
+        let reference = ChatMessageReference(
+            kind: "database",
+            title: "\(dbName) · \(table)",
+            content: lines.joined(separator: "\n"),
+            truncated: truncated,
+            sourceID: "\(path)#\(table)"
+        )
+        ProductRoute.open(space: space, page: "chat", references: [reference], appendToActiveSession: true)
+    }
+
+    private func askSQLResultInChat(_ result: SQLResult) {
+        guard let path = selectedDatabaseId else { return }
+        let dbName = databases.first { $0.id == path }?.name ?? URL(fileURLWithPath: path).lastPathComponent
+        let maxRows = 20
+        let sample = Array(result.rows.prefix(maxRows))
+        let truncated = result.rows.count > maxRows || result.truncated
+        let trimmedSQL = sqlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var sections: [String] = ["Database: \(dbName)"]
+        if !trimmedSQL.isEmpty {
+            sections.append("```sql\n\(trimmedSQL)\n```")
+        }
+        sections.append(Self.markdownTable(columns: result.columns, rows: sample))
+        let reference = ChatMessageReference(
+            kind: "database",
+            title: "\(dbName) · SQL (\(result.rows.count))",
+            content: sections.joined(separator: "\n\n"),
+            truncated: truncated,
+            sourceID: path
+        )
+        ProductRoute.open(space: space, page: "chat", references: [reference], appendToActiveSession: true)
+    }
+
+    private func createMiniAppFromSQLResult(_ result: SQLResult) {
+        guard let path = selectedDatabaseId else { return }
+        let dbName = databases.first { $0.id == path }?.name ?? URL(fileURLWithPath: path).lastPathComponent
+        let maxRows = 20
+        let sample = Array(result.rows.prefix(maxRows))
+        let truncated = result.rows.count > maxRows || result.truncated
+        let trimmedSQL = sqlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var sections: [String] = ["Database: \(dbName)"]
+        if !trimmedSQL.isEmpty {
+            sections.append("```sql\n\(trimmedSQL)\n```")
+        }
+        sections.append(Self.markdownTable(columns: result.columns, rows: sample))
+        let reference = ChatMessageReference(
+            kind: "database",
+            title: "\(dbName) · SQL (\(result.rows.count))",
+            content: sections.joined(separator: "\n\n"),
+            truncated: truncated,
+            sourceID: path
+        )
+        ProductRoute.open(
+            space: space,
+            page: "chat",
+            draft: L.string("chat.action.create_app.short_prompt"),
+            references: [reference],
+            appendToActiveSession: true
+        )
+    }
+
+    private func exportSQLResultCSV(_ result: SQLResult) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        let baseName = (selectedTable ?? "query").replacingOccurrences(of: "/", with: "_")
+        panel.nameFieldStringValue = "\(baseName).csv"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let csv = Self.csvString(columns: result.columns, rows: result.rows)
+        do {
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+            showSavedFeedback(L.string("db.sql.exported_csv"))
+        } catch {
+            errorMessage = L.errorDescription(error)
+            showErrorAlert = true
+        }
+    }
+
+    private func saveSQLResultToNote(_ result: SQLResult) {
+        guard spaceScope.isCurrent, spaceScope.space == space,
+              let noteStore = spaceScope.makeNoteStore() else {
+            errorMessage = L.string("error.database")
+            showErrorAlert = true
+            return
+        }
+        let dbName = selectedDatabaseId.flatMap { id in databases.first { $0.id == id }?.name } ?? L.string("nav.database")
+        let trimmedSQL = sqlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tableMD = Self.markdownTable(columns: result.columns, rows: Array(result.rows.prefix(50)))
+        var body = "# \(dbName) · SQL\n\n"
+        if !trimmedSQL.isEmpty {
+            body += "```sql\n\(trimmedSQL)\n```\n\n"
+        }
+        body += tableMD
+        Task {
+            do {
+                _ = try await noteStore.createQuickNote(text: body, image: nil, imageName: "", imageTitle: "")
+                guard spaceScope.isCurrent, spaceScope.space == space else { return }
+                showSavedFeedback(L.string("team.artifacts.saved_to_note"))
+            } catch {
+                guard spaceScope.isCurrent, spaceScope.space == space else { return }
+                errorMessage = L.errorDescription(error)
+                showErrorAlert = true
+            }
+        }
+    }
+
+    private func showSavedFeedback(_ text: String) {
+        savedFeedback = text
+        Task {
+            try? await Task.sleep(for: .seconds(3))
+            if savedFeedback == text { savedFeedback = nil }
+        }
+    }
+
+    static func markdownTable(columns: [String], rows: [[String]]) -> String {
+        guard !columns.isEmpty else { return "" }
+        let escape: (String) -> String = {
+            $0.replacingOccurrences(of: "|", with: "\\|")
+              .replacingOccurrences(of: "\n", with: " ")
+        }
+        var lines: [String] = []
+        lines.append("| " + columns.map(escape).joined(separator: " | ") + " |")
+        lines.append("| " + columns.map { _ in "---" }.joined(separator: " | ") + " |")
+        for row in rows {
+            let padded = (0..<columns.count).map { idx in idx < row.count ? escape(row[idx]) : "" }
+            lines.append("| " + padded.joined(separator: " | ") + " |")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func csvString(columns: [String], rows: [[String]]) -> String {
+        let escape: (String) -> String = { cell in
+            if cell.contains(",") || cell.contains("\"") || cell.contains("\n") || cell.contains("\r") {
+                return "\"\(cell.replacingOccurrences(of: "\"", with: "\"\""))\""
+            }
+            return cell
+        }
+        var lines = [columns.map(escape).joined(separator: ",")]
+        for row in rows {
+            lines.append(row.map(escape).joined(separator: ","))
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func previewTable() {

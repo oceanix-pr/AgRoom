@@ -138,10 +138,20 @@ final class FilesViewModel: ObservableObject {
 /// 根目录 ~/Documents/AgRoom/files；文件与文件夹均支持拷贝/复制/粘贴/删除/重命名（含扩展名）/隐藏/显示。
 /// 技能可指定其中文件夹为工作区（技能编辑器配置），调度 Agent 的写类工具受该范围约束
 public struct FilesView: View {
+    private enum FilesSection: String, CaseIterable {
+        case workspace
+        case artifacts
+    }
+
     let spaceScope: SpaceScope
+    private let initialArtifactsTab: Bool
+    private let initialArtifactVersionID: UUID?
+    private let onContinueArtifact: ((TaskArtifact, URL, TaskArtifactVersion, TaskArtifactStore) -> Void)?
 
     @StateObject private var viewModel: FilesViewModel
     @Environment(\.globalSearchText) private var searchText
+    @Environment(\.clearGlobalSearch) private var clearGlobalSearch
+    @State private var section: FilesSection
 
     /// 右栏表格选中条目 ID（单选）
     @State private var selectedEntryID: FileAreaEntry.ID?
@@ -176,7 +186,20 @@ public struct FilesView: View {
     }
 
     public init(spaceScope: SpaceScope) {
+        self.init(spaceScope: spaceScope, initialArtifactsTab: false, initialArtifactVersionID: nil, onContinueArtifact: nil)
+    }
+
+    init(
+        spaceScope: SpaceScope,
+        initialArtifactsTab: Bool = false,
+        initialArtifactVersionID: UUID? = nil,
+        onContinueArtifact: ((TaskArtifact, URL, TaskArtifactVersion, TaskArtifactStore) -> Void)? = nil
+    ) {
         self.spaceScope = spaceScope
+        self.initialArtifactsTab = initialArtifactsTab
+        self.initialArtifactVersionID = initialArtifactVersionID
+        self.onContinueArtifact = onContinueArtifact
+        self._section = State(initialValue: (initialArtifactsTab || initialArtifactVersionID != nil) ? .artifacts : .workspace)
         _viewModel = StateObject(wrappedValue: FilesViewModel(workspaceRoots: { WorkspaceRegistry.shared.workspaces(for: spaceScope.space).flatMap(\.folderURLs) }))
         self._treeWidth = State(
             initialValue: SplitColumnWidth.snapshot(
@@ -205,29 +228,34 @@ public struct FilesView: View {
                 .background(Color.orange.opacity(0.08))
             }
             Divider()
-            // 空间不足时只压缩显示，拖动结束才写偏好
-            GeometryReader { geo in
-                let layout = SplitWidths.resolve(
-                    available: Double(geo.size.width),
-                    dividers: 1,
-                    columns: [
-                        SplitWidths.Column(width: treeWidth, range: 180...420),
-                        SplitWidths.Column(width: 0, range: 320...(.infinity), flexible: true)
-                    ]
-                )
-                HStack(spacing: 0) {
-                    folderTree
-                        .frame(width: CGFloat(layout[0]))
-
-                    SplitDivider(
-                        columnWidth: $treeWidth,
-                        range: 180...420,
-                        persistKey: Self.treeWidthKey,
-                        direction: 1
+            if section == .artifacts {
+                embeddedArtifactLibrary
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                // 空间不足时只压缩显示，拖动结束才写偏好
+                GeometryReader { geo in
+                    let layout = SplitWidths.resolve(
+                        available: Double(geo.size.width),
+                        dividers: 1,
+                        columns: [
+                            SplitWidths.Column(width: treeWidth, range: 180...420),
+                            SplitWidths.Column(width: 0, range: 320...(.infinity), flexible: true)
+                        ]
                     )
+                    HStack(spacing: 0) {
+                        folderTree
+                            .frame(width: CGFloat(layout[0]))
 
-                    contentPane
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        SplitDivider(
+                            columnWidth: $treeWidth,
+                            range: 180...420,
+                            persistKey: Self.treeWidthKey,
+                            direction: 1
+                        )
+
+                        contentPane
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
             }
         }
@@ -235,6 +263,12 @@ public struct FilesView: View {
             // 登记工作区可能变动（对话页新增/移出）：先同步受管根再刷新
             viewModel.syncManagedRoots()
             viewModel.refresh()
+        }
+        .onChange(of: initialArtifactsTab) { _, wantsArtifacts in
+            if wantsArtifacts { section = .artifacts }
+        }
+        .onChange(of: initialArtifactVersionID) { _, versionID in
+            if versionID != nil { section = .artifacts }
         }
         // 新建文件夹
         .alert(L.string("files.new_folder.title"), isPresented: $showingNewFolder) {
@@ -277,24 +311,137 @@ public struct FilesView: View {
     // MARK: - Header（当前路径 + 操作按钮）
 
     private var header: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "folder.fill")
+        HStack(spacing: 10) {
+            Image(systemName: section == .artifacts ? "tray.full.fill" : "folder.fill")
                 .foregroundStyle(.tint)
             VStack(alignment: .leading, spacing: 1) {
-                Text(L.string("files.managed_area"))
+                Text(L.string(section == .artifacts ? "product.artifact.library" : "files.managed_area"))
                     .font(MeetTypography.sectionTitle)
-                Text(currentPathLabel)
-                    .font(MeetTypography.secondary.monospaced())
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                if section == .workspace {
+                    Text(currentPathLabel)
+                        .font(MeetTypography.secondary.monospaced())
+                        .foregroundStyle(NavigationAppearance.supportingText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
+            Picker("", selection: $section) {
+                Text(L.string("files.tab.workspace")).tag(FilesSection.workspace)
+                Text(L.string("files.tab.artifacts")).tag(FilesSection.artifacts)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 210)
             Spacer()
-            actionButtons
+            if section == .workspace {
+                actionButtons
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .columnHeader()
+    }
+
+    @ViewBuilder
+    private var embeddedArtifactLibrary: some View {
+        if let store = spaceScope.makeArtifactStore() {
+            let space = spaceScope.space
+            ArtifactLibraryView(
+                store: store,
+                embedded: true,
+                roots: { record in
+                    guard let wsID = record.workspaceID,
+                          let uuid = UUID(uuidString: wsID) else {
+                        return WorkspaceRegistry.shared.workspaces(for: space).flatMap(\.folderURLs)
+                    }
+                    return WorkspaceRegistry.shared.workspaces(for: space)
+                        .first(where: { $0.id == uuid })?.folderURLs ?? []
+                },
+                onOpenSource: { record in
+                    Task {
+                        let run = try? await spaceScope.makeTaskRunStore()?.run(id: record.runID)
+                        let message = run?.sessionID == record.sessionID ? run?.messageID : nil
+                        ProductRoute.open(space: space, page: "chat", sessionID: record.sessionID, messageID: message)
+                    }
+                },
+                onContinue: { artifact, url, record in
+                    if let onContinueArtifact {
+                        onContinueArtifact(artifact, url, record, store)
+                    } else {
+                        let draft = L.format("files.ask_in_chat.file_draft", artifact.name, url.path)
+                        ProductRoute.post(.init(
+                            space: space,
+                            page: "chat",
+                            sessionID: record.sessionID,
+                            draft: draft,
+                            attachmentURLs: [url],
+                            appendToActiveSession: true
+                        ))
+                    }
+                },
+                onSaveToKnowledge: { record, onError in
+                    let roots = WorkspaceRegistry.shared.workspaces(for: space).flatMap(\.folderURLs)
+                    ArtifactLibraryHandoff.saveToKnowledge(
+                        record: record,
+                        spaceScope: spaceScope,
+                        store: store,
+                        roots: roots,
+                        onComplete: { id in
+                            ProductRoute.post(.init(space: space, page: "knowledge", contentID: id.uuidString))
+                        },
+                        onError: onError
+                    )
+                },
+                knowledgeService: { spaceScope.isCurrent && spaceScope.space == space ? spaceScope.makeKnowledgeService() : nil },
+                onKnowledgeSaved: { id in
+                    ProductRoute.post(.init(space: space, page: "knowledge", contentID: id.uuidString))
+                },
+                noteStore: { spaceScope.isCurrent && spaceScope.space == space ? spaceScope.makeNoteStore() : nil },
+                onDraftMail: { record, onError in
+                    let roots = WorkspaceRegistry.shared.workspaces(for: space).flatMap(\.folderURLs)
+                    ArtifactLibraryHandoff.draftMail(
+                        record: record,
+                        spaceScope: spaceScope,
+                        store: store,
+                        roots: roots,
+                        onError: onError
+                    )
+                },
+                onCreateApp: { record, onError in
+                    let roots = WorkspaceRegistry.shared.workspaces(for: space).flatMap(\.folderURLs)
+                    Task {
+                        do {
+                            let body = try await ArtifactLibraryHandoff.makeNoteBody(record: record, store: store, roots: roots)
+                            let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let truncated = trimmed.count > 4_000
+                            let ref = ChatMessageReference(
+                                kind: "artifact",
+                                title: record.artifact.name,
+                                content: truncated ? String(trimmed.prefix(4_000)) : trimmed,
+                                truncated: truncated,
+                                sourceID: record.id.uuidString
+                            )
+                            ProductRoute.open(
+                                space: space,
+                                page: "chat",
+                                draft: L.string("chat.action.create_app.short_prompt"),
+                                references: [ref],
+                                appendToActiveSession: true
+                            )
+                        } catch {
+                            onError(ArtifactLibraryHandoff.errorMessage(for: error))
+                        }
+                    }
+                },
+                initialVersionID: initialArtifactVersionID
+            )
+            .id(initialArtifactVersionID)
+            .padding(16)
+        } else {
+            Text(L.string("error.database"))
+                .foregroundStyle(.secondary)
+                .padding()
+        }
     }
 
     /// 路径展示：受管区根显示完整路径，其余以 ~ 缩写
@@ -315,6 +462,13 @@ public struct FilesView: View {
             .help(L.string("files.new_folder.hint"))
 
             Divider().frame(height: 16)
+
+            Button(action: analyzeSelectionInChat) {
+                Label(L.string("files.ask_in_chat"), systemImage: "bubble.left.and.bubble.right")
+            }
+            .buttonStyle(.bordered)
+            .disabled(selectedEntry == nil)
+            .help(L.string("files.ask_in_chat.hint"))
 
             Button(action: copySelection) {
                 Label(L.string("files.copy"), systemImage: "doc.on.doc")
@@ -447,12 +601,16 @@ public struct FilesView: View {
     @ViewBuilder
     private var contentPane: some View {
         let visible = filteredEntries
+        let isSearching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if visible.isEmpty {
-            ContentUnavailableView(
-                searchText.isEmpty ? L.string("files.empty") : L.string("search.no_match"),
-                systemImage: "folder",
-                description: Text(L.string("files.empty.desc"))
-            )
+            ContentUnavailableView {
+                Label(L.string(isSearching ? "search.no_match" : "files.empty"),
+                    systemImage: isSearching ? "magnifyingglass" : "folder")
+            } description: {
+                Text(L.string(isSearching ? "search.no_match.description" : "files.empty.desc"))
+            } actions: {
+                if isSearching { Button(L.string("search.clear"), action: clearGlobalSearch) }
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             Table(visible, selection: $selectedEntryID) {
@@ -510,6 +668,7 @@ public struct FilesView: View {
     private func entryContextMenu(for entry: FileAreaEntry?) -> some View {
         if let entry {
             Button(L.string("files.open")) { openEntry(entry) }
+            Button(L.string("files.ask_in_chat")) { analyzeEntryInChat(entry) }
             Divider()
             Button(L.string("files.copy")) { copyEntry(entry) }
             Button(L.string("files.duplicate")) { duplicateEntry(entry) }
@@ -538,6 +697,16 @@ public struct FilesView: View {
         } else {
             NSWorkspace.shared.open(entry.url)
         }
+    }
+
+    private func analyzeSelectionInChat() {
+        guard let entry = selectedEntry else { return }
+        analyzeEntryInChat(entry)
+    }
+
+    private func analyzeEntryInChat(_ entry: FileAreaEntry) {
+        let draft = L.format(entry.isDirectory ? "files.ask_in_chat.folder_draft" : "files.ask_in_chat.file_draft", entry.name, entry.url.path)
+        ProductRoute.open(space: spaceScope.space, page: "chat", draft: draft, appendToActiveSession: true)
     }
 
     private func copySelection() {
@@ -676,8 +845,25 @@ private struct FolderTreeRow: View {
     let onDelete: (FileAreaEntry) -> Void
 
     private var url: URL { folder?.url ?? viewModel.service.baseDirectory }
-    private var name: String { folder?.name ?? rootName }
+    private var name: String {
+        guard let folder else { return rootName }
+        return Self.displayName(for: folder, baseDirectory: viewModel.service.baseDirectory)
+    }
     private var isHidden: Bool { folder?.isHidden ?? false }
+
+    /// 受管根下的一级系统目录映射为自然语言名称，减少底层工程目录名暴露；原始路径保留在 tooltip 中。
+    static func displayName(for entry: FileAreaEntry, baseDirectory: URL) -> String {
+        let parent = entry.url.deletingLastPathComponent().standardizedFileURL.path
+        let base = baseDirectory.standardizedFileURL.path
+        guard parent == base else { return entry.name }
+        switch entry.name {
+        case "files": return L.string("files.system_dir.files")
+        case "default-chat": return L.string("files.system_dir.default_chat")
+        case "workspace": return L.string("files.system_dir.workspace")
+        case "privatespace": return L.string("files.system_dir.privatespace")
+        default: return entry.name
+        }
+    }
 
     /// 缓存命中后才知道有没有子文件夹；未加载完先按有箭头渲染（加载后自动纠正）
     private var subfolders: [FileAreaEntry] {
@@ -711,7 +897,7 @@ private struct FolderTreeRow: View {
     private var labelContent: some View {
         HStack(spacing: 6) {
             Image(systemName: "folder.fill")
-                .font(MeetTypography.secondary)
+                .meetIcon(.inline)
                 .foregroundStyle(.blue)
             Text(name)
                 .font(MeetTypography.control)
@@ -727,6 +913,7 @@ private struct FolderTreeRow: View {
                     .clipShape(Capsule())
             }
         }
+        .help(url.path)
         .onAppear { viewModel.loadChildrenIfNeeded(url) }
         .contextMenu { menu }
     }

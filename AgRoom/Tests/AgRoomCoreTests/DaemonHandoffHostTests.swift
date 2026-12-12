@@ -110,8 +110,11 @@ struct DaemonHandoffHostTests {
         let run = ChatRunContext(space: .work, sessionID: session.id, messageID: assistant.id)
         run.engine = engine
         fixture.model.beginRun(run)
+        fixture.model.handleReasoningDelta("pending", runID: run.id)
+        let pending = try #require(run.reasoningFlushTask)
         #expect(fixture.model.handoffToDaemon() == 1)
         #expect(run.isHandingOff)
+        #expect(pending.isCancelled && run.reasoningFlushTask == nil && run.reasoningBuffer.isEmpty)
 
         // The local cancelled task has not yet called finishRun. A Daemon can
         // finish and notify App during precisely this interval.
@@ -131,6 +134,35 @@ struct DaemonHandoffHostTests {
         #expect(!fixture.model.isActiveSessionBackgroundOwned)
         for _ in 0..<5 { await Task.yield() }
         #expect(try await fixture.sessions.fetch(id: session.id)?.messages.first?.content == "Daemon final answer")
+    }
+
+    @Test("Quit hands off ready work, stops only foreground work and preserves saved waiting cards")
+    func mixedQuitOwnership() async throws {
+        let f = try fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let registry = ChatRunRegistry()
+        registry.registerActivitySource(f.model)
+        let ready = ChatRunContext(space: .work, sessionID: UUID(), messageID: UUID())
+        ready.engine = try await readyEngine()
+        let foreground = ChatRunContext(space: .work, sessionID: UUID(), messageID: UUID())
+        let waiting = ChatRunContext(space: .work, sessionID: UUID(), messageID: UUID())
+        for run in [ready, foreground, waiting] { f.model.beginRun(run) }
+        waiting.suspensionPersisted = true
+        f.model.suspendRun(run: waiting)
+        defer { for run in [ready, foreground, waiting] { f.model.finishRun(run: run) } }
+        let cancelled = await registry.prepareForQuit(confirmStop: { _ in false },
+            confirmUnfinished: { false }, ensureRelay: { _ in false })
+        #expect(cancelled == .cancelled && !ready.isHandingOff && !foreground.interactionAccessRevoked)
+        #expect(f.store.records(in: .work).isEmpty)
+        let result = await registry.prepareForQuit(confirmStop: { $0.count == 1 },
+            confirmUnfinished: { false }, ensureRelay: { count in
+                #expect(count == 1 && ready.isHandingOff)
+                #expect(f.model.stoppingSessionIds == [foreground.sessionID])
+                f.model.finishRun(run: foreground)
+                return true
+            })
+        #expect(result == .ready && f.model.runState.isCurrent(waiting))
+        #expect(f.store.records(in: .work).map { $0.record.sessionId } == [ready.sessionID])
     }
 
     @Test("A provably absent record releases the claim and leaves local execution available")
@@ -655,6 +687,12 @@ struct DaemonHandoffHostTests {
         cold.archiveSessionsIfSafe(session: session)
         #expect(cold.session(id: session.id)?.isArchived == false)
         #expect(try await fixture.sessions.fetch(id: session.id)?.isArchived == false)
+
+        let blockedDelete = cold.deleteSessions(in: workspace)
+        await blockedDelete?.value
+        #expect(cold.session(id: session.id) != nil)
+        #expect(try await fixture.sessions.fetch(id: session.id) != nil)
+        #expect(cold.errorMessage == L.string("workspace.delete_sessions.blocked"))
 
         await cold.removeWorkspace(workspace)
         #expect(fixture.registry.workspaces(for: .work).contains { $0.id == workspace.id })

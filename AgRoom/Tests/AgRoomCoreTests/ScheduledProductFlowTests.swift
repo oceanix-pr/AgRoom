@@ -132,4 +132,139 @@ struct ScheduledProductFlowTests {
             #expect(notifications == (index == 2 ? 1 : 0))
         }
     }
+
+    private func attentionResult(_ task: ScheduledTask, severity: String?) throws -> ScheduledRunResult {
+        let items = severity.map { "[{\"severity\":\"\($0)\",\"summary\":\"PRIVATE EMAIL SUBJECT\",\"evidence\":\"PRIVATE EMAIL BODY mail:1\"}]" } ?? "[]"
+        let assessment = try ScheduledAttentionAssessment.parse("{\"result\":\"PRIVATE REPORT\",\"items\":\(items)}").assessment
+        var details = ScheduledRunExperience(budget: task.effectiveOptions.budget)
+        details.attentionAssessment = assessment
+        return .init(status: .succeeded, outputText: "PRIVATE REPORT", summary: "PRIVATE EMAIL SUBJECT", experience: details)
+    }
+
+    @Test("Red and yellow findings alert on the first foreground run; info and empty findings stay quiet")
+    func attentionNotifications() async throws {
+        let q = try queue(), runs = ScheduledRunStore(databaseQueue: q)
+        let spaces = SpaceStore(space: .work, databaseQueue: q)
+        for severity in ["critical", "attention", "info", "empty"] {
+            var t = task(); t.notificationPolicy.successCondition = .attention
+            try await ScheduledTaskStore(databaseQueue: q).save(t)
+            var notifications = 0
+            let center = ScheduledTaskCenter(spaceStore: spaces, enabled: { true }, execute: { _,_,definition,_,_,_ in
+                try! attentionResult(definition, severity: severity == "empty" ? nil : severity)
+            }, notification: { _, body in
+                let saved = try? await runs.latestRun(taskID: t.id)
+                #expect(saved?.status == .succeeded && saved?.experience?.notificationState == .submitting)
+                #expect(!body.contains("PRIVATE"))
+                notifications += 1
+            }, isAppActive: { true }, currentSpace: { .work })
+            defer { center.stop() }
+            try await center.runNow(taskID: t.id, space: .work)
+            let shouldNotify = severity == "critical" || severity == "attention"
+            try await wait {
+                let state = try await runs.latestRun(taskID: t.id)?.experience?.notificationState
+                return state == (shouldNotify ? .submitted : .notNeeded)
+            }
+            #expect(notifications == (shouldNotify ? 1 : 0))
+            #expect(!ScheduledCapabilityProfile.allowedToolNames.contains("notify_user"))
+        }
+    }
+
+    @Test("Conditional alerts wait for the exact result commit and saving again never replays analysis or delivery")
+    func conditionalSaveFailure() async throws {
+        let q = try queue(), spaces = SpaceStore(space: .work, databaseQueue: q)
+        var t = task(); t.notificationPolicy.successCondition = .attention
+        try await ScheduledTaskStore(databaseQueue: q).save(t)
+        try await q.write { try $0.execute(sql: "CREATE TRIGGER reject_attention_result BEFORE UPDATE ON scheduled_runs WHEN NEW.status='succeeded' BEGIN SELECT RAISE(FAIL,'fixture'); END") }
+        var executed = 0, notifications = 0
+        let center = ScheduledTaskCenter(spaceStore: spaces, enabled: { true }, execute: { _,_,definition,_,_,_ in
+            executed += 1; return try! attentionResult(definition, severity: "critical")
+        }, notification: { _,_ in notifications += 1 }, isAppActive: { true })
+        defer { center.stop() }
+        try await center.runNow(taskID: t.id, space: .work)
+        try await wait { center.hasUnsavedResults }
+        #expect(executed == 1 && notifications == 0)
+        try await q.write { try $0.execute(sql: "DROP TRIGGER reject_attention_result") }
+        await center.retrySaving(taskID: t.id, space: .work)
+        let run = try #require(try await ScheduledRunStore(databaseQueue: q).latestRun(taskID: t.id))
+        #expect(run.outputText == "PRIVATE REPORT" && run.experience?.notificationState == .submitted)
+        await center.retrySaving(taskID: t.id, space: .work)
+        await center.retryNotification(runID: run.id, space: .work)
+        #expect(executed == 1 && notifications == 1)
+    }
+
+    @Test("Notification failures are persisted independently; overlapping retries do not rerun analysis or leak another space", arguments: ["denied", "disabled", "failed"])
+    func notificationRetry(_ failure: String) async throws {
+        let q = try queue(), runs = ScheduledRunStore(databaseQueue: q), spaces = SpaceStore(space: .work, databaseQueue: q)
+        var t = task(); t.notificationPolicy.successCondition = .attention
+        try await ScheduledTaskStore(databaseQueue: q).save(t)
+        var executed = 0, attempts = 0, requestIDs: [String] = []
+        let center = ScheduledTaskCenter(spaceStore: spaces, enabled: { true }, execute: { _,_,definition,_,_,_ in
+            executed += 1; return try! attentionResult(definition, severity: "attention")
+        }, notification: { _,_ in Issue.record("The delivery fixture should be used") }, notificationDelivery: { _,body,id in
+            #expect(!body.contains(t.name) && !body.contains("PRIVATE"))
+            attempts += 1; requestIDs.append(id)
+            if attempts == 1 {
+                if failure == "denied" { throw NotificationService.NotificationError.denied }
+                if failure == "disabled" { return "skipped-scheduled" }
+                throw ScheduledExperienceError.resultSaveFailed
+            }
+            try await Task.sleep(for: .milliseconds(20))
+            return id
+        }, isAppActive: { true }, currentSpace: { .personal })
+        defer { center.stop() }
+        try await center.runNow(taskID: t.id, space: .work)
+        let expected: ScheduledNotificationState = failure == "denied" ? .permissionDenied : (failure == "disabled" ? .categoryDisabled : .failed)
+        try await wait { try await runs.latestRun(taskID: t.id)?.experience?.notificationState == expected }
+        let run = try #require(try await runs.latestRun(taskID: t.id))
+        #expect(run.status == .succeeded)
+        await center.retryNotification(runID: run.id, space: .personal)
+        #expect(attempts == 1)
+        async let first: Void = center.retryNotification(runID: run.id, space: .work)
+        async let second: Void = center.retryNotification(runID: run.id, space: .work)
+        _ = await (first, second)
+        #expect(try await runs.run(id: run.id)?.experience?.notificationState == .submitted)
+        #expect(executed == 1 && attempts == 2 && Set(requestIDs).count == 1)
+        await center.retryNotification(runID: run.id, space: .work)
+        #expect(attempts == 2)
+    }
+
+    @Test("A failed notification receipt save only retries persistence, including after reopening its database")
+    func notificationReceiptSaveFailure() async throws {
+        let q = try queue(), runs = ScheduledRunStore(databaseQueue: q), spaces = SpaceStore(space: .work, databaseQueue: q)
+        var t = task(); t.notificationPolicy.successCondition = .attention
+        try await ScheduledTaskStore(databaseQueue: q).save(t)
+        try await q.write { try $0.execute(sql: "CREATE TRIGGER reject_notification_receipt BEFORE UPDATE ON scheduled_runs WHEN json_extract(NEW.experienceJSON,'$.notificationState')='submitted' BEGIN SELECT RAISE(FAIL,'fixture'); END") }
+        var notifications = 0
+        let center = ScheduledTaskCenter(spaceStore: spaces, enabled: { true }, execute: { _,_,definition,_,_,_ in
+            try! attentionResult(definition, severity: "critical")
+        }, notification: { _,_ in notifications += 1 }, isAppActive: { true })
+        defer { center.stop() }
+        try await center.runNow(taskID: t.id, space: .work)
+        try await wait { notifications == 1 && !center.isRunning(taskID: t.id, space: .work) }
+        let run = try #require(try await runs.latestRun(taskID: t.id))
+        try await wait { center.hasPendingNotificationReceipt(runID: run.id, space: .work) && !center.isSubmittingNotification(runID: run.id, space: .work) }
+        #expect(run.experience?.notificationState == .submitting)
+        let reopened = ScheduledRunStore(databaseQueue: q)
+        #expect(try await reopened.run(id: run.id)?.experience?.notificationState?.canRetry == false)
+        try await q.write { try $0.execute(sql: "DROP TRIGGER reject_notification_receipt") }
+        await center.retryNotification(runID: run.id, space: .work)
+        #expect(try await reopened.run(id: run.id)?.experience?.notificationState == .submitted)
+        #expect(notifications == 1)
+    }
+
+    @Test("Ordinary foreground completion and task-disabled alerts expose their skip reasons")
+    func notificationSkipReasons() async throws {
+        let q = try queue(), spaces = SpaceStore(space: .work, databaseQueue: q), runs = ScheduledRunStore(databaseQueue: q)
+        for disabled in [false, true] {
+            var t = task(); t.notificationPolicy.notifyOnSuccess = !disabled
+            try await ScheduledTaskStore(databaseQueue: q).save(t)
+            let center = ScheduledTaskCenter(spaceStore: spaces, enabled: { true }, execute: { _,_,_,_,_,_ in
+                .init(status: .succeeded, outputText: "Report")
+            }, notification: { _,_ in Issue.record("Unexpected notification") }, isAppActive: { true })
+            defer { center.stop() }
+            try await center.runNow(taskID: t.id, space: .work)
+            try await wait { try await runs.latestRun(taskID: t.id)?.experience?.notificationState == (disabled ? .policyDisabled : .foregroundSuppressed) }
+        }
+    }
+
 }

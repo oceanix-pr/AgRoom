@@ -3,7 +3,7 @@ import Darwin
 
 /// Private staging directories shared by the app and its background runs.
 public struct SpaceTemporaryImages: Sendable {
-    public enum Kind: String, CaseIterable, Sendable { case paste, browser }
+    public enum Kind: String, CaseIterable, Sendable { case paste, browser, computer }
     let root: URL
     public init(root: URL = FileManager.default.temporaryDirectory) { self.root = root }
 
@@ -12,7 +12,7 @@ public struct SpaceTemporaryImages: Sendable {
     }
 
     public func write(_ data: Data, kind: Kind, space: AppSpace, ext: String = "png") throws -> URL {
-        let prefix = kind == .paste ? "pasted-" : "browser_shot_"
+        let prefix = kind == .paste ? "pasted-" : kind == .browser ? "browser_shot_" : "computer_shot_"
         let name = prefix + UUID().uuidString + "." + ext
         guard owns(name, kind) else { throw CocoaError(.fileWriteInvalidFileName) }
         let url = folder(kind, space)
@@ -25,11 +25,28 @@ public struct SpaceTemporaryImages: Sendable {
     private func owns(_ name: String, _ kind: Kind) -> Bool {
         let parts = name.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 2 else { return false }
-        let prefix = kind == .paste ? "pasted-" : "browser_shot_"
+        let prefix = kind == .paste ? "pasted-" : kind == .browser ? "browser_shot_" : "computer_shot_"
         guard parts[0].hasPrefix(prefix),
-              (kind == .browser ? ["png"] : ["png", "jpg", "jpeg", "gif", "webp"]).contains(String(parts[1])) else { return false }
+              (kind != .paste ? ["png", "jpg"] : ["png", "jpg", "jpeg", "gif", "webp"]).contains(String(parts[1])) else { return false }
         let id = String(parts[0].dropFirst(prefix.count))
         return UUID(uuidString: id) != nil || (kind == .browser && id.count == 8 && id.allSatisfy(\.isHexDigit))
+    }
+
+    public func discardFrame(_ url: URL, kind: Kind, space: AppSpace) {
+        let parent = folder(kind, space)
+        guard kind != .paste, url.deletingLastPathComponent().standardizedFileURL.path == parent.standardizedFileURL.path,
+              owns(url.lastPathComponent, kind), let dir = try? AppDirectory(url: parent, create: false) else { return }
+        remove(url.lastPathComponent, from: dir, olderThan: nil)
+    }
+
+    public func discardOrphanFrames(space: AppSpace) {
+        for kind in [Kind.browser, .computer] {
+            guard let dir = try? AppDirectory(url: folder(kind, space), create: false),
+                  let names = try? dir.names(limit: 100_000) else { continue }
+            for name in names where name.hasSuffix(".jpg") && owns(name, kind) {
+                remove(name, from: dir, olderThan: nil)
+            }
+        }
     }
 
     public func discardPaste(_ url: URL, space: AppSpace) {

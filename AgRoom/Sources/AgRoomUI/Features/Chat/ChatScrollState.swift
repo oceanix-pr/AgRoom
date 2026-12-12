@@ -128,6 +128,23 @@ final class ChatScrollState {
 
     func forgetMessageFrame(_ id: UUID) { messageFrames[id] = nil }
 
+    /// Returns the visible message ID closest to the upper-third reading line.
+    /// Pure read over existing `messageFrames` — zero extra layout passes or observable writes.
+    func currentVisibleMessageID() -> UUID? {
+        guard let viewport = lastGeometry?.viewportHeight, viewport > 0 else { return nil }
+        let anchorY = viewport * 0.3
+        var bestID: UUID?
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+        for (id, frame) in messageFrames where frame.maxY > 0 && frame.minY < viewport {
+            let distance = abs(frame.midY - anchorY)
+            if distance < bestDistance {
+                bestDistance = distance
+                bestID = id
+            }
+        }
+        return bestID
+    }
+
     func beginReadingReflow() {
         readingAnchor = nil
         guard !isFollowingBottom, !isUserInteracting, let geometry = lastGeometry else { return }

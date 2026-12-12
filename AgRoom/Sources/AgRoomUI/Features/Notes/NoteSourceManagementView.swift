@@ -22,7 +22,7 @@ struct NoteSourceCleanupPreview: View {
                 Spacer()
                 Button(L.string("notes.sources.cleanup.confirm"),role: .destructive) { model.confirmCleanup(); dismiss() }.disabled(plan.bytes == 0)
             }
-        }.padding(24).frame(width: 660,height: 560)
+        }.padding(24).resizableSheet(minWidth: 540, idealWidth: 660, minHeight: 420, idealHeight: 560)
     }
 }
 
@@ -44,6 +44,6 @@ struct NoteRecordingMergePreview: View {
                 Spacer()
                 Button(L.string("notes.recordings.merge.confirm")) { model.confirmMerge(); dismiss() }.buttonStyle(.borderedProminent)
             }
-        }.padding(24).frame(width: 700,height: 520)
+        }.padding(24).resizableSheet(minWidth: 560, idealWidth: 700, minHeight: 400, idealHeight: 520)
     }
 }

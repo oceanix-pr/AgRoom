@@ -19,6 +19,7 @@ public struct ModelReasoningProfile: Sendable {
         let name = model.lowercased()
         let last = name.split(separator: "/").last.map(String.init) ?? name
         let qwen = last.hasPrefix("qwen3.6-") || last.hasPrefix("qwen3.6:")
+            || last.hasPrefix("qwen4-") || last.hasPrefix("qwen4:")
         let chat = !(url?.path.lowercased().hasSuffix("/messages") ?? false)
             && !(url?.path.lowercased().hasSuffix("/responses") ?? false)
         let dashScope = official && ["dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com",

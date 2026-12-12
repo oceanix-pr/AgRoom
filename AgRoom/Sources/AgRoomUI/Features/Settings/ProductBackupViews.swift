@@ -54,7 +54,7 @@ struct ProductBackupRestorePreview: View {
                 Button(L.string("settings.backup.restore_confirm.confirm"), role: .destructive, action: confirm)
                     .disabled(!plan.corruptSections.isEmpty).keyboardShortcut(.defaultAction)
             }
-        }.padding(24).frame(width: 560, height: 570)
+        }.padding(24).resizableSheet(minWidth: 520, idealWidth: 600, minHeight: 460, idealHeight: 570)
     }
 }
 

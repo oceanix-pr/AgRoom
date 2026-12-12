@@ -70,7 +70,7 @@ struct CodingTaskReviewView: View {
                 }
             }
         }
-        .padding(20).frame(minWidth: 760, idealWidth: 960, minHeight: 500, idealHeight: 640)
+        .padding(20).resizableSheet(minWidth: 680, idealWidth: 960, minHeight: 480, idealHeight: 640)
         .task { await load() }
         .confirmationDialog(L.string("coding.review.restoreConfirm"), isPresented: Binding(
             get: { pendingRestore != nil }, set: { if !$0 { pendingRestore = nil } }

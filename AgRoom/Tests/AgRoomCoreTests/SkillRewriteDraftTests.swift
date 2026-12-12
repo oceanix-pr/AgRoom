@@ -132,7 +132,7 @@ struct SkillRewriteDraftTests {
         #expect(try f.store.list().first?.isEnabled == false)
     }
 
-    @Test("Independent store instances serialize mutations of one skill without blocking the other space")
+    @Test("Independent store instances serialize mutations of one skill without blocking the other space", .responsiveExecutor)
     func sharedWriteCoordination() async throws {
         let f = try fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }

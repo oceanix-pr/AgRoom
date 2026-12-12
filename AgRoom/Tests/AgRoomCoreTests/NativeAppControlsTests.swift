@@ -8,7 +8,7 @@ import WebKit
 @testable import AgRoomUI
 
 @MainActor
-@Suite("Native DSL controls", .serialized)
+@Suite("Native DSL controls", .serialized, .appKitHost)
 struct NativeAppControlsTests {
     private func until(_ condition: () -> Bool) async throws {
         for _ in 0..<300 {

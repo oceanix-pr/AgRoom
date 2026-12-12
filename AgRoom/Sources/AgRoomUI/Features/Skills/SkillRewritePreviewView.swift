@@ -44,7 +44,7 @@ struct SkillRewritePreviewView: View {
                 .disabled(draft.changes.isEmpty && !draft.willDisable)
             }
         }
-        .padding(20).frame(width: 820, height: 640)
+        .padding(20).resizableSheet(minWidth: 680, idealWidth: 860, minHeight: 500, idealHeight: 660)
         .alert(L.string("common.error"), isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button(L.string("common.ok"), role: .cancel) { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }

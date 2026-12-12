@@ -79,7 +79,7 @@ final class NativeAppWindowCoordinator: NSObject, NSWindowDelegate {
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.identifier = NSUserInterfaceItemIdentifier("agroom.native-app.\(space.rawValue).\(definition.id)")
         window.title = definition.text(definition.manifest.nameKey, language: LanguageManager.shared.activeLanguageCode)
-            + " · " + L.string(space.nameKey)
+        window.subtitle = L.string(space.nameKey)
         window.minSize = NSSize(width: 480, height: 360)
         window.isReleasedWhenClosed = false; window.tabbingMode = .disallowed
         window.contentView = NSHostingView(rootView: NativeAppWindowView(model: model, currentSpace: currentSpace))
@@ -206,7 +206,26 @@ private struct NativeAppWindowView: View {
     var body: some View {
         Group {
             if currentSpace() == model.space {
-                NativeAppRenderer(model: model)
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        SpaceIdentityTag(space: model.space, compact: true)
+                        Spacer()
+                        Button {
+                            refineAppInChat()
+                        } label: {
+                            Label(L.string("apps.window.refine_with_ai"), systemImage: "sparkles")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help(L.string("apps.window.refine_with_ai.help"))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    Divider()
+                    NativeAppRenderer(model: model)
+                }
             } else {
                 ContentUnavailableView(L.string("apps.space.hidden"), systemImage: "lock.shield")
             }
@@ -219,5 +238,28 @@ private struct NativeAppWindowView: View {
         .onChange(of: languageManager.version) { _, _ in
             NativeAppWindowCoordinator.shared.refreshTitles()
         }
+    }
+
+    private func refineAppInChat() {
+        guard currentSpace() == model.space else { return }
+        let language = LanguageManager.shared.activeLanguageCode
+        let appName = model.definition.text(model.definition.manifest.nameKey, language: language)
+        let appSummary = model.definition.text(model.definition.manifest.summaryKey, language: language)
+        let refContent = "App ID: \(model.definition.id)\nName: \(appName)\nSummary: \(appSummary)"
+        let reference = ChatMessageReference(
+            kind: "app",
+            title: appName,
+            content: refContent,
+            sourceID: model.definition.id
+        )
+        ProductRoute.open(
+            space: model.space,
+            page: "chat",
+            draft: L.format("apps.update.prompt", model.definition.id),
+            references: [reference],
+            appendToActiveSession: false
+        )
+        NSApp.windows.first(where: { $0.identifier == AgRoomWindowIdentifier.main })?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 }

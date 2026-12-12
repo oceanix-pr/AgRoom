@@ -121,20 +121,58 @@ extension ChatViewModel {
         sessions(in: workspace).filter { $0.isArchived }.count
     }
 
+    /// 当前列表模式与「显示隐藏对话」设置下，指定工作区可批量删除的会话。
+    /// 只匹配当前视图对应的归档状态，避免在「已归档对话」中误删活跃对话或在「当前对话」中误删已归档对话；
+    /// 隐藏会话仅在开启「显示隐藏对话」时纳入，防止不可撤销地误删不可见对话。
+    func deletableSessions(
+        in workspace: ChatWorkspace,
+        filter: SessionFilter? = nil,
+        includeHidden: Bool? = nil
+    ) -> [ChatSession] {
+        guard workspace.space == space else { return [] }
+        let effectiveFilter = filter ?? sessionFilter
+        let effectiveIncludeHidden = includeHidden ?? showHiddenSessions
+        return sessions(in: workspace).filter { session in
+            guard session.isArchived == (effectiveFilter == .archived) else { return false }
+            guard !session.isHidden || effectiveIncludeHidden else { return false }
+            return true
+        }
+    }
+
+    /// 指定工作区内当前可批量删除的会话数（菜单启用判据）
+    func deletableSessionCount(in workspace: ChatWorkspace) -> Int {
+        deletableSessions(in: workspace).count
+    }
+
     /// 指定工作区是否存在运行中/挂起/待发送/后台执行的会话。
     /// 归档与移除都必须先阻止，避免任务执行期间丢失上下文或改变目录归属
     func hasBlockingWork(in workspace: ChatWorkspace) -> Bool {
         sessions(in: workspace).contains(where: hasBlockingWork(for:))
     }
 
-    /// 持久挂起快照可能先于运行中映射恢复；所有归档入口共用同一门禁。
-    func hasBlockingWork(for session: ChatSession) -> Bool {
+    /// 指定会话集合中是否存在运行中/挂起/待发送/后台执行的任务，或受守护进程持久归属保护
+    func hasBlockingWork(for targetSessions: [ChatSession]) -> Bool {
+        targetSessions.contains(where: hasBlockingWork(for:))
+            || hasDurableOwnership(in: targetSessions.map(\.id))
+    }
+
+    /// 不含 `metadataMutationSessionIds` 的阻塞判定，供已标记写入保护后的二次复核复用。
+    func hasActiveWorkExcludingMetadataMutation(for session: ChatSession) -> Bool {
         runState.current(for: session.id) != nil
-            || metadataMutationSessionIds.contains(session.id)
             || session.pendingConfirmation != nil || session.pendingQuestion != nil
             || pendingConfirmations[session.id] != nil || pendingQuestions[session.id] != nil
+            || pendingTeamApprovalSessionIDs.contains(session.id)
+            || preparingGoalSessions.contains(session.id)
+            || committingGoalReceiptSessions.contains(session.id)
+            || submittingGoalComposerSessions.contains(session.id)
             || sendQueue.hasPending(for: session.id)
             || isBackgroundRun(session.id)
+    }
+
+    /// 持久挂起快照可能先于运行中映射恢复；所有归档与批量删除入口共用同一门禁。
+    func hasBlockingWork(for session: ChatSession) -> Bool {
+        metadataMutationSessionIds.contains(session.id)
+            || hasActiveWorkExcludingMetadataMutation(for: session)
     }
 
     func hasDurableOwnership(in ids: [UUID]) -> Bool {
@@ -166,7 +204,7 @@ extension ChatViewModel {
         applyArchived([id], archived: false)
     }
 
-    /// 归档单个会话（右键菜单）：有运行/挂起/待发送/后台执行任务时阻止并提示原因
+    /// 归档单个会话：有运行/挂起/待发送/后台执行任务时阻止并提示原因
     func archiveSessionsIfSafe(session: ChatSession) {
         guard let current = sessions.first(where: { $0.id == session.id }),
               !hasBlockingWork(for: current), !hasDurableOwnership(in: [current.id]) else {
@@ -393,12 +431,26 @@ extension ChatViewModel {
     /// Active, suspended and background runs cannot change their preset.
     @discardableResult
     func setPermissionPreset(_ preset: PermissionPreset, forSession sessionId: UUID?) -> Task<Void, Never>? {
-        guard let configuration = preset.configuration,
-              canSwitchMode(forSession: sessionId),
-              configuration != permissionConfiguration(forSession: sessionId) else { return nil }
+        guard let configuration = preset.configuration else { return nil }
+        return setPermissionConfiguration(configuration, forSession: sessionId)
+    }
+
+    /// Atomically persists an orthogonal capability mode + auto-review pair.
+    /// Read-only mode always clears auto-review.
+    @discardableResult
+    func setPermissionConfiguration(
+        _ configuration: PermissionConfiguration,
+        forSession sessionId: UUID?
+    ) -> Task<Void, Never>? {
+        let normalized = PermissionConfiguration(
+            mode: configuration.mode,
+            autoReviewEnabled: configuration.mode == .readOnly ? false : configuration.autoReviewEnabled
+        )
+        guard canSwitchMode(forSession: sessionId),
+              normalized != permissionConfiguration(forSession: sessionId) else { return nil }
         guard let sessionId else {
-            preferredPermissionMode = configuration.mode
-            preferredAutoReview = configuration.autoReviewEnabled
+            preferredPermissionMode = normalized.mode
+            preferredAutoReview = normalized.autoReviewEnabled
             return nil
         }
         guard let index = sessions.firstIndex(where: { $0.id == sessionId }),
@@ -412,11 +464,11 @@ extension ChatViewModel {
             defer { self.permissionWriteTasks[sessionId] = nil }
             do {
                 try await service.setPermissionConfiguration(
-                    id: sessionId, configuration: configuration, restorationToken: restorationToken)
+                    id: sessionId, configuration: normalized, restorationToken: restorationToken)
                 guard let current = self.sessions.firstIndex(where: { $0.id == sessionId }),
                       self.sessions[current].restorationToken == restorationToken else { return }
-                self.sessions[current].permissionMode = configuration.mode
-                self.sessions[current].autoReviewEnabled = configuration.autoReviewEnabled
+                self.sessions[current].permissionMode = normalized.mode
+                self.sessions[current].autoReviewEnabled = normalized.autoReviewEnabled
             } catch {
                 self.errorMessage = L.string("chat.permission.preset.saveFailed")
             }

@@ -32,6 +32,7 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "Packages/MeetingDetailKit"),
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0"),
         .package(url: "https://github.com/argmaxinc/argmax-oss-swift", exact: "0.18.0"),
         .package(url: "https://github.com/k2-fsa/sherpa-onnx", revision: "1cb484af5e69d3c7803c1eb0b3b5ab8041e0e911"),
         .package(path: "vendor/mysql-nio"),
@@ -77,11 +78,12 @@ let package = Package(
             path: "Sources/AgRoomUI",
             resources: [
                 .process("Resources")
-            ]
+            ],
+            linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("ScreenCaptureKit"), .linkedFramework("ApplicationServices"), .linkedFramework("WebKit")]
         ),
         .executableTarget(
             name: "AgRoom",
-            dependencies: ["AgRoomUI"],
+            dependencies: ["AgRoomUI", .product(name: "Sparkle", package: "Sparkle")],
             path: "Sources/AgRoom",
             exclude: ["Info.plist"],
             resources: [.copy("EmbeddingRuntime"), .copy("Notices")]
@@ -91,6 +93,7 @@ let package = Package(
             dependencies: ["AgRoomCore"],
             path: "Sources/AgRoomDaemon"
         ),
+        // WindowServer/TCC acceptance uses the independent, signed DesktopAcceptance and DesktopFixture Xcode targets.
         .testTarget(
             name: "AgRoomCoreTests",
             dependencies: ["AgRoomCore", "AgRoomUI", "AgRoomScriptIPC"],

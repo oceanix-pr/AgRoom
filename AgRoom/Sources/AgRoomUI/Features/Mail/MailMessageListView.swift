@@ -104,7 +104,7 @@ struct MailMessageListView: View {
                         .lineLimit(1)
                     if message.hasAttachments {
                         Image(systemName: "paperclip")
-                            .font(MeetTypography.caption)
+                            .meetIcon(.inline)
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -126,7 +126,7 @@ struct MailMessageListView: View {
                 onToggleStar(message)
             } label: {
                 Image(systemName: message.isStarred ? "star.fill" : "star")
-                    .font(MeetTypography.control)
+                    .meetIcon(.control)
                     .frame(width: MeetLayout.rowActionSize, height: MeetLayout.rowActionSize)
                     .foregroundStyle(message.isStarred ? Color.yellow : Color.secondary)
             }

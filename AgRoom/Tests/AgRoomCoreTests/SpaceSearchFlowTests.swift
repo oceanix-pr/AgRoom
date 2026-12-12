@@ -62,19 +62,25 @@ struct SpaceSearchFlowTests {
         let hit = try #require(try await f.search.search("Reference title", kind: .knowledge).hits.first)
         let preview = try await f.search.preview(hit)
         try model.appendSearchReference(try await f.search.reference(preview), expectedSessionID: session.id)
-        #expect(model.inputText.hasPrefix("Keep my instructions\n\n> "))
-        #expect(model.inputText.contains("> Source text\n> Second line"))
+        #expect(model.inputText == "Keep my instructions")
+        #expect(model.pendingReferences.count == 1)
+        #expect(model.pendingReferences.first?.title == "Reference title")
+        #expect(model.pendingReferences.first?.content == "Source text\nSecond line")
+        let renderedPrompt = ChatViewModel.engineText(for: ChatMessage(role: .user, content: model.inputText, references: model.pendingReferences))
+        #expect(renderedPrompt.hasPrefix("Keep my instructions\n\n> "))
+        #expect(renderedPrompt.contains("> Source text\n> Second line"))
         #expect(model.pendingAttachments == [file] && model.drafts[session.id] == model.inputText)
         #expect(model.activeSessionId == session.id && !model.isAnyRunning)
         #expect(try await sessions.fetch(id: session.id)?.messages.isEmpty == true)
         let before = model.inputText
+        let beforeRefs = model.pendingReferences
         #expect(throws: SpaceSearchError.invalidScope) { try model.appendSearchReference(preview, expectedSessionID: nil) }
         let foreign = SpaceSearchPreview(hit: .init(space: .personal, kind: hit.kind, sourceID: hit.sourceID,
             title: hit.title, snippet: hit.snippet, modifiedAt: hit.modifiedAt, parentID: hit.parentID,
             secondaryID: hit.secondaryID, isEnabled: hit.isEnabled, query: hit.query, rank: hit.rank),
             content: preview.content, truncated: false, revision: preview.revision)
         #expect(throws: SpaceSearchError.invalidScope) { try model.appendSearchReference(foreign, expectedSessionID: session.id) }
-        #expect(model.inputText == before && model.pendingAttachments == [file])
+        #expect(model.inputText == before && model.pendingReferences == beforeRefs && model.pendingAttachments == [file])
         let route = SpaceSearchRoutes.source(preview)
         #expect(route.page == "knowledge" && route.contentID == item.id.uuidString && route.draft == nil)
     }

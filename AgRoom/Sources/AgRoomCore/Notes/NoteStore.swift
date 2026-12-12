@@ -119,6 +119,44 @@ public struct WorkNote: Codable, Sendable, Equatable, Identifiable {
         }
         return parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
+
+    /// Strips common Markdown prefixes and inline formatting for clean titles and list previews.
+    public static func plainTitleLine(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var text = trimmed
+        // Strip repeated leading block markers: headings, quotes, task checkboxes, bullets, ordered lists.
+        let blockPatterns = [
+            #"^#{1,6}\s+"#,
+            #"^>\s*"#,
+            #"^[-*+]\s+\[[ xX]\]\s+"#,
+            #"^[-*+]\s+"#,
+            #"^\d+[.)]\s+"#
+        ]
+        var changed = true
+        while changed {
+            changed = false
+            for pattern in blockPatterns {
+                if let range = text.range(of: pattern, options: .regularExpression) {
+                    text.removeSubrange(range)
+                    text = text.trimmingCharacters(in: .whitespaces)
+                    changed = true
+                }
+            }
+        }
+        // Replace Markdown images/links ![alt](url) or [label](url) with their visible label.
+        text = text.replacingOccurrences(of: #"!?\[([^\]]+)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
+        // Strip inline code, bold, italic, and strikethrough delimiters without harming snake_case.
+        text = text.replacingOccurrences(of: #"`([^`]+)`"#, with: "$1", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\*\*([^*]+)\*\*"#, with: "$1", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"__([^_]+)__"#, with: "$1", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"~~([^~]+)~~"#, with: "$1", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"(?<!\*)\*([^*\n]+)\*(?!\*)"#, with: "$1", options: .regularExpression)
+        // Collapse consecutive spaces.
+        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? trimmed : text
+    }
 }
 
 public struct NoteMedia: Sendable, Identifiable, Equatable {
@@ -276,6 +314,115 @@ public final class NoteStore: Sendable {
 
     public func list(search: String = "", archived: Bool = false, offset: Int = 0) async throws -> [WorkNote] {
         try await readPage(search: search, archived: archived, after: nil, offset: max(0, offset)).notes
+    }
+
+    /// Lightweight ID index for exact category counts without decrypting note blobs.
+    public func allIDs(archived: Bool = false) async throws -> Set<UUID> {
+        try await queue.read { db in
+            let rows = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM notes WHERE archived = ? AND NOT EXISTS (SELECT 1 FROM note_import_staging WHERE noteID = notes.id)",
+                arguments: [archived]
+            )
+            return Set(rows.compactMap(UUID.init(uuidString:)))
+        }
+    }
+
+    /// Fetches specific notes (plus their media inventory and active processing state),
+    /// allowing category expansion or category-name search to hydrate notes beyond the first page.
+    public func notes(ids: [UUID], archived: Bool? = nil) async throws -> Page {
+        let unique = Array(Set(ids))
+        guard !unique.isEmpty else { return Page(notes: [], media: [:], processing: [], next: nil) }
+        return try await queue.read { db in
+            var notes: [WorkNote] = []
+            var inventory: [UUID: [NoteMedia]] = [:]
+            var processing = Set<UUID>()
+            let chunkSize = 200
+            for start in stride(from: 0, to: unique.count, by: chunkSize) {
+                let slice = Array(unique[start..<min(start + chunkSize, unique.count)])
+                let idStrings = slice.map(\.uuidString)
+                let slots = Array(repeating: "?", count: idStrings.count).joined(separator: ",")
+                var sql = "SELECT contents FROM notes WHERE id IN (\(slots)) AND NOT EXISTS (SELECT 1 FROM note_import_staging WHERE noteID = notes.id)"
+                var args: StatementArguments = StatementArguments(idStrings)
+                if let archived {
+                    sql += " AND archived = ?"
+                    args += [archived]
+                }
+                sql += " ORDER BY pinned DESC, updatedAt DESC, id"
+                let rows = try Row.fetchAll(db, sql: sql, arguments: args)
+                var loadedIDs: [String] = []
+                for row in rows {
+                    try Task.checkCancellation()
+                    let note = try cipher.decode(WorkNote.self, from: row["contents"], table: "notes")
+                    notes.append(note)
+                    loadedIDs.append(note.id.uuidString)
+                }
+                guard !loadedIDs.isEmpty else { continue }
+                let loadedSlots = Array(repeating: "?", count: loadedIDs.count).joined(separator: ",")
+                let mediaRows = try Row.fetchAll(db, sql: """
+                    SELECT noteID, id, name, duration, sourceRemoved, coalesce(byteCount,length(contents)) AS size FROM note_media
+                    WHERE noteID IN (\(loadedSlots)) AND isReady = 1 ORDER BY name, id
+                    """, arguments: StatementArguments(loadedIDs))
+                for row in mediaRows {
+                    guard let owner = UUID(uuidString: row["noteID"]) else { throw NoteStoreError.invalidContent }
+                    inventory[owner, default: []].append(try Self.media(row: row, in: db))
+                }
+                let active = try String.fetchAll(
+                    db,
+                    sql: "SELECT DISTINCT noteID FROM note_workflows WHERE leaseUntil > ? AND noteID IN (\(loadedSlots))",
+                    arguments: [Date()] + StatementArguments(loadedIDs)
+                )
+                processing.formUnion(active.compactMap(UUID.init(uuidString:)))
+            }
+            return Page(notes: notes, media: inventory, processing: processing, next: nil)
+        }
+    }
+
+    /// Loads the space's note category tree, transparently decrypting when `cipher.enabled`.
+    public func categoryTree() async throws -> LogicalCategoryTree {
+        try await queue.read { db in
+            try Self.loadCategoryTree(from: db, cipher: cipher)
+        }
+    }
+
+    /// Atomically mutates the space's note category tree, sealing with `cipher` when enabled.
+    @discardableResult
+    public func mutateCategoryTree(
+        _ mutate: @Sendable (inout LogicalCategoryTree) throws -> Void
+    ) async throws -> LogicalCategoryTree {
+        let domain = LogicalCategoryDomain.notes
+        let updated: LogicalCategoryTree = try await queue.maintenanceWrite { db in
+            var tree = try Self.loadCategoryTree(from: db, cipher: cipher)
+            try mutate(&tree)
+            try tree.validate(for: domain)
+            let plain = try JSONEncoder().encode(tree)
+            guard plain.count <= domain.maxPayloadBytes else { throw CategoryTreeError.capacity }
+            let stored = try cipher.seal(plain, table: domain.categoriesPreferenceKey)
+            try db.execute(
+                sql: "INSERT INTO product_preferences (key, value, updatedAt) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt",
+                arguments: [domain.categoriesPreferenceKey, stored, Date()]
+            )
+            return tree
+        }
+        await MainActor.run { NotificationCenter.default.post(name: ProductPreferencesService.didChange, object: nil) }
+        return updated
+    }
+
+    private static func loadCategoryTree(from db: Database, cipher: NoteContentCipher) throws -> LogicalCategoryTree {
+        let domain = LogicalCategoryDomain.notes
+        guard try db.tableExists("product_preferences"),
+              let raw = try Data.fetchOne(
+                db,
+                sql: "SELECT value FROM product_preferences WHERE key = ?",
+                arguments: [domain.categoriesPreferenceKey]
+              ) else {
+            return LogicalCategoryTree()
+        }
+        let plain = try cipher.open(raw, table: domain.categoriesPreferenceKey)
+        guard plain.count <= domain.maxPayloadBytes else { throw CategoryTreeError.capacity }
+        let tree = try JSONDecoder().decode(LogicalCategoryTree.self, from: plain)
+        try tree.validate(for: domain)
+        return tree
     }
 
     private func readPage(search: String, archived: Bool, after: PageCursor?, offset: Int) async throws -> Page {

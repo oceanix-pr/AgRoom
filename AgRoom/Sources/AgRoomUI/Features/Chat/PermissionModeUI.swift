@@ -41,3 +41,38 @@ extension PermissionPreset {
         }
     }
 }
+
+extension PermissionConfiguration {
+    /// Capability tier represented as a selectable mode preset.
+    var modePreset: PermissionPreset {
+        switch mode {
+        case .readOnly: .readOnly
+        case .workspaceWrite: .workspaceWrite
+        case .dangerFullAccess: .extendedAccess
+        }
+    }
+
+    var displayIconName: String {
+        if mode == .workspaceWrite && autoReviewEnabled {
+            return PermissionPreset.autoReview.iconName
+        }
+        return modePreset.iconName
+    }
+
+    @MainActor
+    var displayName: String {
+        let base = L.string(modePreset.nameKey)
+        if autoReviewEnabled && mode != .readOnly {
+            return "\(base) · \(L.string(PermissionPreset.autoReview.nameKey))"
+        }
+        return base
+    }
+
+    @MainActor
+    var displayDescription: String {
+        if autoReviewEnabled && mode != .readOnly {
+            return "\(L.string(modePreset.descriptionKey)) \(L.string(PermissionPreset.autoReview.descriptionKey))"
+        }
+        return L.string(modePreset.descriptionKey)
+    }
+}

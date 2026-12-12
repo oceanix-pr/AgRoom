@@ -96,6 +96,13 @@ public enum ScheduledRunner {
         let accumulator = BoundedStreamAccumulator(byteLimit: ScheduledCapabilityProfile.outputTextLimit)
         var experience = ScheduledRunExperience(budget: options.budget)
         if options.notifyOnlyOnChange { experience.definitionFingerprint = task.comparisonFingerprint }
+        if let agentID = options.agentID {
+            experience.agentID = agentID
+            if let queue = spaceStore.queue(for: space),
+               let agent = try? await AgentService(databaseQueue: queue).getAll().first(where: { $0.id == agentID }) {
+                experience.agentName = agent.displayName
+            }
+        }
         func result(_ status: ScheduledRunStatus, output: String? = nil, code: String? = nil, error: String? = nil) -> ScheduledRunResult {
             let trace = engine?.traceEntries ?? []
             let (partial, partialTruncated) = accumulator.snapshot
@@ -130,20 +137,27 @@ public enum ScheduledRunner {
         guard let allowed = ScheduledCapabilityProfile.toolNames(for: task.profileVersion) else {
             return result(.failed, code: "unsupported_profile", error: "Unsupported scheduled capability profile.")
         }
-        guard options.isValid, task.schedule.validate(now: .distantPast) == nil else {
+        guard options.isValid, !(task.usesAttentionNotifications && options.notifyOnlyOnChange), task.schedule.validate(now: .distantPast) == nil else {
             return result(.failed, code: "invalid_options", error: "Invalid scheduled budget or comparison settings.")
         }
         guard !Task.isCancelled else { return result(.cancelled, code: "cancelled") }
         var safe = settings
         safe.permissionMode = .readOnly; safe.autoReviewEnabled = false; safe.teamTasksEnabled = false; safe.teamWritesEnabled = false
-        safe.maxSteps = min(max(2, safe.maxSteps), ScheduledCapabilityProfile.maxSteps)
-        safe.maxTokens = min(max(256, safe.maxTokens), ScheduledCapabilityProfile.maxOutputTokens)
+        safe.maxSteps = min(max(2, options.budget.maxSteps), ScheduledCapabilityProfile.maxSteps)
+        safe.maxTokens = min(max(256, options.budget.maxOutputTokens), ScheduledCapabilityProfile.maxOutputTokens)
         safe.taskBudget = options.budget.checkpoint(now: started)
         let safeSettings = safe
         let deadline = started.addingTimeInterval(Double(options.budget.seconds))
-        let context = ScheduledPromptContext(taskName: task.name, scheduledFor: scheduledFor ?? started,
+        let context = ScheduledPromptContext(
+            taskName: task.name,
+            scheduledFor: scheduledFor ?? started,
             timeZoneIdentifier: task.schedule.timeZoneIdentifier,
-            comparisonInstructions: options.notifyOnlyOnChange ? options.comparisonInstructions : nil)
+            comparisonInstructions: options.notifyOnlyOnChange ? options.comparisonInstructions : nil,
+            attentionNotifications: task.usesAttentionNotifications,
+            agentID: options.agentID,
+            providerID: options.providerID,
+            modelName: options.modelName
+        )
         do {
             let built = try await TaskDeadline.run(until: deadline) {
                 if let makeEngine { return try await makeEngine(safeSettings, context) }
@@ -164,6 +178,16 @@ public enum ScheduledRunner {
                 if completion.isIncomplete {
                     let code = completion.code == .operationNeedsReview ? "recovery_required" : "incomplete"
                     return result(.failed, output: text, code: code, error: Self.incompleteReason(completion))
+                }
+                if task.usesAttentionNotifications {
+                    do {
+                        let observation = try ScheduledAttentionAssessment.parse(text)
+                        experience.attentionAssessment = observation.assessment
+                        return result(.succeeded, output: observation.result)
+                    } catch {
+                        return result(.failed, output: text, code: "attention_unavailable",
+                            error: "The result did not contain a valid evidence-based attention assessment.")
+                    }
                 }
                 if options.notifyOnlyOnChange {
                     do {
@@ -187,6 +211,12 @@ public enum ScheduledRunner {
         } catch let error as BudgetError {
             await Task.yield()
             return result(.failed, code: Self.budgetCode(error), error: error.localizedDescription)
+        } catch let error as ScheduledExecutionError {
+            await Task.yield()
+            return result(.failed, code: error.code, error: error.localizedDescription)
+        } catch let error as AgentModelError {
+            await Task.yield()
+            return result(.failed, code: "provider_unavailable", error: error.localizedDescription)
         } catch let error as LLMError {
             await Task.yield()
             return result(.failed, code: errorCode(for: error), error: error.localizedDescription)
@@ -233,6 +263,8 @@ public enum ScheduledRunner {
             return "The recorded build or tests did not pass."
         case .codeChecksPassed:
             return "The recorded checks passed on their verified input revision."
+        case .arrangedTeamFailed:
+            return "The selected team ended without completing the task. Inspect the recorded reasons and existing outputs before an explicit retry."
         case .operationNeedsReview:
             return "Check the last operation and its saved results before continuing."
         case .requestedSourceMissing:

@@ -1,7 +1,7 @@
 import Foundation
 import GRDB
 
-/// Only request metadata and provider-reported counts; never prompts, responses or credentials.
+/// Space-bound usage receipts; final request bodies live in a separate, credential-free store.
 public struct ProviderUsageRecorder: Sendable {
     let service: UsageService
     let source: String
@@ -18,6 +18,24 @@ public struct ProviderUsageRecorder: Sendable {
                 providerName: providerName, request: ProviderRequestContext.current)
         } catch { HubLogger.shared.warning("Usage request receipt could not be saved") }
         return id
+    }
+    func beginAttempt(providerID: UUID, model: String, providerName: String, request: URLRequest, credential: String, transportSpace: AppSpace? = nil) async throws -> UUID {
+        let id = UUID(), metadata = ProviderRequestContext.current
+        guard space == nil || metadata?.space == nil || space == metadata?.space else { throw LLMError.requestRecordingFailed }
+        guard space == nil || transportSpace == nil || space == transportSpace else { throw LLMError.requestRecordingFailed }
+        do {
+            let prepared = try await Task.detached {
+                try ProviderRequestStore.Prepared(ProviderRequestSnapshot.capture(id: id, request: request, credential: credential))
+            }.value
+            try Task.checkCancellation()
+            try await service.begin(id: id, providerID: providerID, model: model, source: source,
+                sessionID: sessionID ?? metadata?.sessionID, providerName: providerName, request: metadata, payload: prepared)
+            return id
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            HubLogger.shared.warning("LLM request could not be retained; inference was not sent")
+            throw LLMError.requestRecordingFailed
+        }
     }
     func finish(id: UUID, input: Int?, output: Int?, status: String, details: ProviderTokenUsage = .init()) async {
         do { try await Task.detached { try await service.finish(id: id, input: input, output: output, status: status, details: details) }.value }
@@ -50,6 +68,7 @@ final class ProviderUsageProgress: @unchecked Sendable {
 /// Bound to one space database. Receipts outlive display edits and conversation deletion.
 public final class UsageService: Sendable {
     public static let didChange = Notification.Name("agroom.usage.didChange")
+    public static let requestBodiesRemoved = Notification.Name("agroom.usage.requestBodiesRemoved")
     private let databaseQueue: any DatabaseWriter
     public init(databaseQueue: any DatabaseWriter) { self.databaseQueue = databaseQueue }
 
@@ -81,13 +100,19 @@ public final class UsageService: Sendable {
     }
 
     func begin(id: UUID, providerID: UUID, model: String, source: String, sessionID: UUID?, at: Date = Date(), providerName: String? = nil,
-               request: ProviderRequestMetadata? = nil) async throws {
+               request: ProviderRequestMetadata? = nil, payload: ProviderRequestStore.Prepared? = nil) async throws {
         let contextJSON = try request.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
         try await databaseQueue.maintenanceWrite { db in
             try db.execute(sql: "INSERT INTO provider_usage (id, sessionId, providerId, model, source, startedAt, status, providerName, requestContextJSON) VALUES (?, ?, ?, ?, ?, ?, 'started', ?, ?)",
                 arguments: [id.uuidString, sessionID?.uuidString, providerID.uuidString, model, source, at, providerName, contextJSON])
+            if let payload { try ProviderRequestStore.insert(payload, sessionID: sessionID, in: db) }
         }
         NotificationCenter.default.post(name: Self.didChange, object: nil)
+    }
+
+    /// Lazy body loading keeps prompts and binary inputs out of usage lists and portable exports.
+    public func requestSnapshot(id: String) async throws -> ProviderRequestSnapshot? {
+        try await databaseQueue.read { db in try ProviderRequestStore.read(id: id, in: db) }
     }
     func finish(id: UUID, input: Int?, output: Int?, status: String, details: ProviderTokenUsage = .init()) async throws {
         let input = input.flatMap { $0 >= 0 ? $0 : nil }, output = output.flatMap { $0 >= 0 ? $0 : nil }

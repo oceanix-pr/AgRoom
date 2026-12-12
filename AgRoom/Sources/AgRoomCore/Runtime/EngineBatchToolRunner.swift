@@ -34,6 +34,14 @@ extension DispatcherEngine {
             publishCheckpoint()
             return nil
         }
+        if let spec = requestReport.executionSpec, !spec.permits(batch: calls, fulfilled: spec.isFulfilled(by: trace), terminalFailure: spec.terminalFailure(in: trace) != nil) {
+            // Pair the entire rejected wire batch before leaving. No sibling call can start first.
+            let error = TurnArrangementError.mismatch
+            writeBack(calls, records: calls.map { rejectedToolRecord($0, message: error.localizedDescription, start: Date()) })
+            finishToolBatch(pending: [])
+            publishCheckpoint()
+            throw error
+        }
         // 先核对整批持久身份，再允许任一免确认写启动。否则一个旧 ID 冲突与
         // 另一个新 ID 并发时，新调用可能抢在冲突置位前执行。
         if let journal = operationJournal {
@@ -89,6 +97,23 @@ extension DispatcherEngine {
         // 一批只分类一次；免确认调用的结果不能使同一调用再次进入确认队列。
         let free = zip(calls, requirements).compactMap { call, requirement in requirement == nil ? call : nil }
         var suspensionByCallID: [String: ToolSuspension] = [:]
+        // Freeze the approval identity before a sibling read or navigation can change it.
+        var frozen = [String: PendingCall]()
+        for (call, requirement) in zip(calls, requirements) {
+            if let requirement {
+                frozen[call.id] = PendingCall(
+                    call: call,
+                    kind: .approval,
+                    suspension: nil,
+                    approvalDigest: toolsByName[call.name]?.executionAuthorizationKey(
+                        argumentsJSON: Self.resolvedPermissionArguments(call, toolsByName: toolsByName)
+                    ),
+                    planDigest: Self.approvalPlanDigest(call, tool: toolsByName[call.name], requirement: requirement),
+                    requirement: requirement,
+                    authorizationGeneration: authorizationGeneration
+                )
+            }
+        }
         if !free.isEmpty {
             let records = await executeCalls(free)
             writeBack(free, records: records)
@@ -120,24 +145,11 @@ extension DispatcherEngine {
             }
         }
 
-        // 按模型发起顺序组装挂起队列（确认卡展示首个挂起项）
-        var nextPending: [PendingCall] = []
-        for (call, requirement) in zip(calls, requirements) {
+        var nextPending = calls.compactMap { call -> PendingCall? in
             if let suspension = suspensionByCallID[call.id] {
-                nextPending.append(PendingCall(call: call, kind: .toolSuspension, suspension: suspension))
-            } else if let requirement {
-                nextPending.append(PendingCall(
-                    call: call,
-                    kind: .approval,
-                    suspension: nil,
-                    approvalDigest: toolsByName[call.name]?.executionAuthorizationKey(
-                        argumentsJSON: Self.resolvedPermissionArguments(call, toolsByName: toolsByName)
-                    ),
-                    planDigest: Self.approvalPlanDigest(call, tool: toolsByName[call.name], requirement: requirement),
-                    requirement: requirement,
-                    authorizationGeneration: authorizationGeneration
-                ))
+                return PendingCall(call: call, kind: .toolSuspension, suspension: suspension)
             }
+            return frozen[call.id]
         }
         // 同轮多个提问表单：只保留第一个，其余立即写回拒绝
         nextPending = dedupFormSuspensions(nextPending)
@@ -198,7 +210,7 @@ extension DispatcherEngine {
     /// 含 `skill_load` 的批次必须串行：技能加载会立即改变工具面/写范围，
     /// 后续调用必须在新的限制下重新执行守卫，不能让同批工具抢在限制生效前运行。
     func executeCalls(_ calls: [ToolCallRaw], approvedCallID: String? = nil, approvalDigest: String? = nil) async -> [ToolRecord] {
-        if calls.contains(where: { $0.name == "skill_load" })
+        if calls.contains(where: { $0.name == "skill_load" || $0.isInteraction })
             || (onCheckpoint != nil && calls.contains { toolsByName[$0.name] is AgentTool })
             || (operationJournal != nil && calls.contains {
                 toolsByName[$0.name]?.sideEffectClass(argumentsJSON: $0.argumentsJSON) != .readOnly
@@ -344,9 +356,9 @@ extension DispatcherEngine {
             message: EngineMessage(role: .toolResult, text: message, toolCallId: call.id),
             entry: DispatcherTraceEntry(
                 toolName: call.name,
-                argumentsPreview: Self.preview(call.argumentsJSON),
+                argumentsPreview: Self.preview(call.traceArguments),
                 resultPreview: Self.preview(message),
-                argumentsFull: Self.fullText(call.argumentsJSON),
+                argumentsFull: Self.fullText(call.traceArguments),
                 resultFull: Self.fullText(message),
                 duration: Date().timeIntervalSince(start),
                 succeeded: false, evidence: evidence

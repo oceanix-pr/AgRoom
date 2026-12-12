@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import AgRoomCore
 
 // MARK: - Skill Editor
@@ -74,6 +75,10 @@ struct SkillEditorView: View {
     private var isDirty: Bool { !isBinary && content != savedContent }
     private var isSkillMD: Bool { selectedPath == "SKILL.md" }
     private var hasSkill: Bool { skillName != nil }
+    private var isWorkspaceInvalid: Bool {
+        guard let workspace = currentWorkspace else { return false }
+        return !FileManager.default.fileExists(atPath: workspace)
+    }
 
     /// 工作区显示名：登记工作区用其展示名；files 根内显示相对路径；否则原样。
     /// 目录已不存在时追加「失效」标记，避免解析失败后静默回退而无提示
@@ -250,71 +255,98 @@ struct SkillEditorView: View {
     // MARK: - Header
 
     private var header: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "folder.fill")
-                .foregroundStyle(MeetStatusColor.textual)
-            Text(skillName ?? L.string("skills.editor.none"))
-                .font(MeetTypography.sectionTitle)
-                .foregroundStyle(hasSkill ? .primary : .secondary)
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "folder.fill")
+                    .foregroundStyle(MeetStatusColor.textual)
+                Text(skillName ?? L.string("skills.editor.none"))
+                    .font(MeetTypography.sectionTitle)
+                    .foregroundStyle(hasSkill ? .primary : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(skillName ?? L.string("skills.editor.none"))
+                Spacer()
+                if hasSkill {
+                    Menu {
+                        Button { runSyntaxValidation() } label: {
+                            Label(L.string("skills.validation.check_syntax"), systemImage: "checkmark.seal")
+                        }
+                        .disabled(isValidating || scriptPaths.isEmpty)
+                        Button { showingRuntimeValidationConfirmation = true } label: {
+                            Label(L.string("skills.validation.run"), systemImage: "play.circle")
+                        }
+                        .disabled(isValidating || scriptPaths.isEmpty || isDirty)
+                    } label: {
+                        Label(L.string("skills.validation.menu"), systemImage: "checkmark.seal")
+                    }
+                    .menuStyle(.borderedButton)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(isValidating || scriptPaths.isEmpty)
+                    .help(L.string("skills.validation.check_syntax.hint"))
+
+                    Button { showingRewrite = true } label: {
+                        Label(L.string("skills.rewrite.action.short"), systemImage: "sparkles")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(isDirty)
+                    .help(isDirty ? L.string("skills.rewrite.dirty_hint") : L.string("skills.rewrite.hint"))
+
+                    Button { tryCurrentSkillInChat() } label: {
+                        Label(L.string("skills.editor.try_in_chat"), systemImage: "bubble.left.and.bubble.right")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(isDirty)
+                    .help(isDirty ? L.string("skills.validation.save_first") : L.string("skills.action.tryInChat"))
+                    .accessibilityIdentifier("skills.editor.try_in_chat")
+
+                    Button { showingVersions = true } label: {
+                        Label(L.string("skills.editor.versions"), systemImage: "clock.arrow.circlepath")
+                    }
+                    .buttonStyle(.bordered)
+                    .labelStyle(.iconOnly)
+                    .controlSize(.small)
+                    .help(L.string("skills.editor.versions.hint"))
+                }
+                Button(L.string("common.save")) { saveCurrentFile() }
+                    .buttonStyle(.borderedProminent)
+                    .fixedSize()
+                    .disabled(!isDirty)
+            }
+            .padding(.horizontal, 16)
+            .columnHeader()
+
             if hasSkill {
-                StatusBadge(text: "SKILL.md", color: MeetStatusColor.textual)
-                // 工作区选择：指定文件夹后技能写类文件工具受限其中（frontmatter workspace-folder）
-                workspaceMenu
-                validationBadge
+                WrappingControlsLayout {
+                    workspaceMenu
+                    if isWorkspaceInvalid {
+                        Button { chooseWorkspaceFolder() } label: {
+                            Label(L.string("skills.workspace.rebind"), systemImage: "folder.badge.questionmark")
+                                .font(MeetTypography.secondary)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(isDirty)
+                    }
+                    validationBadge
+                    if isDirty {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color.orange).frame(width: 7, height: 7)
+                            Text(L.string("skills.editor.unsaved"))
+                                .font(MeetTypography.secondary)
+                                .foregroundStyle(Color(nsColor: .labelColor).opacity(0.72))
+                        }
+                        .fixedSize()
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
             }
-            Spacer()
-            if isDirty {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 7, height: 7)
-                    Text(L.string("skills.editor.unsaved"))
-                        .font(MeetTypography.secondary)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            if hasSkill {
-                // 保存前检查只编译；运行验证必须走独立确认，结果不混用。
-                Button {
-                    runSyntaxValidation()
-                } label: {
-                    Label(L.string("skills.validation.check_syntax"), systemImage: "checkmark.seal")
-                }
-                .buttonStyle(.bordered)
-                .disabled(isValidating || scriptPaths.isEmpty)
-                .help(L.string("skills.validation.check_syntax.hint"))
-                Button {
-                    showingRuntimeValidationConfirmation = true
-                } label: {
-                    Label(L.string("skills.validation.run"), systemImage: "play.circle")
-                }
-                .buttonStyle(.bordered)
-                .disabled(isValidating || scriptPaths.isEmpty || isDirty)
-                .help(isDirty
-                    ? L.string("skills.validation.save_first")
-                    : L.string("skills.validation.run.hint"))
-                // 历史版本：versions/ 快照列表 + 回滚（AI 重写/导入覆盖前自动备份）
-                Button(action: { showingVersions = true }) {
-                    Label(L.string("skills.editor.versions"), systemImage: "clock.arrow.circlepath")
-                }
-                .buttonStyle(.bordered)
-                .help(L.string("skills.editor.versions.hint"))
-                // AI 重写：基于现有技能内容 + 改进说明重新生成（脏状态下禁用，防丢未保存修改）
-                Button(action: { showingRewrite = true }) {
-                    Label(L.string("skills.rewrite.action.short"), systemImage: "sparkles")
-                }
-                .buttonStyle(.bordered)
-                .disabled(isDirty)
-                .help(isDirty ? L.string("skills.rewrite.dirty_hint") : L.string("skills.rewrite.hint"))
-            }
-            Button(L.string("common.save")) { saveCurrentFile() }
-                .buttonStyle(.borderedProminent)
-                .disabled(!isDirty)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        // 标题栏统一高度（与技能列表头一致）
-        .columnHeader()
     }
 
     // MARK: - Validation
@@ -431,23 +463,44 @@ struct SkillEditorView: View {
             }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: "archivebox")
-                    .font(MeetTypography.secondary)
+                Image(systemName: isWorkspaceInvalid ? "exclamationmark.triangle" : "archivebox")
+                    .meetIcon(.inline)
                 Text(workspaceDisplay)
+                    .frame(maxWidth: 200, alignment: .leading)
                     .font(MeetTypography.secondary)
                     .lineLimit(1)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(Color.secondary.opacity(0.1))
+            .background(isWorkspaceInvalid ? Color.orange.opacity(0.14) : Color.secondary.opacity(0.1))
             .clipShape(Capsule())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(isWorkspaceInvalid ? Color.orange : Color.secondary)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(isDirty)
         .help(isDirty ? L.string("skills.workspace.dirty_hint") : L.string("skills.workspace.hint"))
+    }
+
+    private func chooseWorkspaceFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = L.string("skills.workspace.rebind")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        setWorkspace(url.path)
+    }
+
+    private func tryCurrentSkillInChat() {
+        guard let skillName, !isDirty else { return }
+        ProductRoute.post(.init(
+            space: spaceScope.space,
+            page: "chat",
+            preselectedSkillSlug: skillName,
+            appendToActiveSession: true
+        ))
     }
 
     /// 读取当前 SKILL.md 的工作区声明（frontmatter workspace-folder）
@@ -532,7 +585,7 @@ struct SkillEditorView: View {
             // 未选技能：占位（列结构常驻，宽度约束与有技能时一致）
             VStack(spacing: 8) {
                 Image(systemName: "folder")
-                    .font(MeetTypography.pageTitle)
+                    .meetIcon(.prominent)
                     .foregroundStyle(.tertiary)
                 Text(L.string("skills.editor.tree.placeholder"))
                     .font(MeetTypography.secondary)
@@ -553,7 +606,7 @@ struct SkillEditorView: View {
     private func fileRow(_ path: String, isSkillMD: Bool) -> some View {
         HStack(spacing: 6) {
             Image(systemName: isSkillMD ? "doc.badge.gearshape" : iconName(for: path))
-                .font(MeetTypography.secondary)
+                .meetIcon(.inline)
                 .foregroundStyle(.secondary)
             Text(displayName(for: path, isSkillMD: isSkillMD))
                 .font(MeetTypography.secondary.monospaced())
@@ -563,7 +616,7 @@ struct SkillEditorView: View {
             if !isSkillMD {
                 Button(action: { filePendingDeletion = path }) {
                     Image(systemName: "trash")
-                        .font(MeetTypography.secondary)
+                        .meetIcon(.inline)
                         .foregroundStyle(.tertiary)
                 }
                 .buttonStyle(.plain)
@@ -623,13 +676,16 @@ struct SkillEditorView: View {
                     }
                     .buttonStyle(.bordered)
                     .disabled(isDirty)
-                    .help(isDirty ? L.string("skills.editor.preview.dirty") : "")
+                    .labelStyle(.iconOnly)
+                    .help(isDirty ? L.string("skills.editor.preview.dirty") : L.string(previewMode ? "skills.editor.edit_mode" : "skills.editor.preview"))
                 }
                 Button(action: { showingNewFile = true; newFileName = "" }) {
                     Label(L.string("skills.editor.new_file"), systemImage: "doc.badge.plus")
                         .font(MeetTypography.secondary)
                 }
                 .buttonStyle(.bordered)
+                .labelStyle(.iconOnly)
+                .help(L.string("skills.editor.new_file"))
                 // AI 润色当前文件（二进制/超限文件不可用；脏状态下禁用，防覆盖未保存修改）
                 Button(action: { showingPolish = true }) {
                     Label(L.string("skills.editor.polish"), systemImage: "wand.and.stars")
@@ -637,6 +693,7 @@ struct SkillEditorView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(isDirty || isBinary || previewMode)
+                .labelStyle(.iconOnly)
                 .help(isDirty ? L.string("skills.rewrite.dirty_hint") : L.string("skills.editor.polish.hint"))
             }
             .padding(.horizontal, 12)
@@ -818,7 +875,7 @@ struct SkillVersionsSheet: View {
             if versions.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "clock.arrow.circlepath")
-                        .font(MeetTypography.pageTitle)
+                        .meetIcon(.prominent)
                         .foregroundStyle(.tertiary)
                     Text(L.string("skills.editor.versions.empty"))
                         .font(MeetTypography.secondary)
@@ -862,7 +919,7 @@ struct SkillVersionsSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(minWidth: 420, idealWidth: 480, minHeight: 360, idealHeight: 440)
+        .resizableSheet(minWidth: 420, idealWidth: 520, minHeight: 360, idealHeight: 460)
         .onAppear(perform: load)
         .confirmationDialog(
             L.string("skills.editor.versions.rollback"),
@@ -999,7 +1056,7 @@ struct SkillPolishSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(minWidth: 480, idealWidth: 540, minHeight: 300, idealHeight: 340)
+        .resizableSheet(minWidth: 460, idealWidth: 560, minHeight: 300, idealHeight: 380)
         .alert(L.string("common.error"), isPresented: $showErrorAlert) {
             Button(L.string("common.ok"), role: .cancel) {}
         } message: {

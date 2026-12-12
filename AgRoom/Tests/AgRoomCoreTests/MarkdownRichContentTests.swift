@@ -226,7 +226,7 @@ private final class LoopbackMarkdownImageServer: @unchecked Sendable {
     func stop() { listener.cancel() }
 }
 
-@MainActor @Suite("Offline formula and Mermaid rendering", .serialized)
+@MainActor @Suite("Offline formula and Mermaid rendering", .serialized, .appKitHost)
 struct MarkdownOfflineRenderingTests {
     @Test("Trimming while a host is rendering also lets its queued request finish")
     func trimDuringRender() async throws {

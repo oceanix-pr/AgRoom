@@ -102,7 +102,7 @@ struct SkillTaskTemplateView: View {
                     pending = Task { if let name = await model.install() { onInstalled(name) }; pending = nil }
                 }.buttonStyle(.borderedProminent).disabled(!model.canInstall)
             }
-        }.padding(20).frame(width: 780, height: 730)
+        }.padding(20).resizableSheet(minWidth: 640, idealWidth: 780, minHeight: 540, idealHeight: 700)
             .interactiveDismissDisabled(model.busy)
             .confirmationDialog(L.string("skills.validation.run.confirm.title"), isPresented: $confirmingRun, titleVisibility: .visible) {
                 Button(L.string("skills.validation.run.confirm.action"), role: .destructive) { pending = Task { await model.run(); pending = nil } }

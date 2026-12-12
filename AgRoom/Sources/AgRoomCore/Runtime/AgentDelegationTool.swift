@@ -145,6 +145,11 @@ struct AgentTool: DispatcherTool {
             throw WorkspaceProjectError.wrongWorkspace
         }
         let provider = try AgentProviderResolver.resolve(agent, inheriting: provider, using: agentProviderResolver)
+        let childSpec: TurnExecutionSpec?
+        if case .agent(let stage) = ToolArtifactCapture.current?.executionSpec {
+            guard stage.agentID == agent.id else { throw TurnArrangementError.mismatch }
+            childSpec = stage.skill.map(TurnExecutionSpec.skill)
+        } else { childSpec = nil }
         let args = ToolArguments.parse(argumentsJSON)
         let message = ToolArguments.string(args, "message")
         guard !message.isEmpty else {
@@ -223,8 +228,8 @@ struct AgentTool: DispatcherTool {
         let run = ChildRun(engine: engine, agentID: agent.id, toolName: agentToolName,
                            parentCapture: ToolArtifactCapture.current)
         let result = try await run.advance {
-            try run.installCheckpoint()
-            return try await engine.run(userMessage: userContent, history: [])
+            try run.installCheckpoint(executionSpec: childSpec)
+            return try await engine.run(userMessage: userContent, history: [], executionSpec: childSpec)
         }
         if let suspension = result.next { throw ToolSuspensionError(suspension: suspension) }
         return result.text
@@ -237,6 +242,8 @@ struct AgentTool: DispatcherTool {
             files: fileAreaService ?? permissionPolicy?.fileAreaPolicy?.service, store: skillStore, skills: skills)
     }
 
+    func canLoadSkill(_ name: String) -> Bool { builder.canLoadSkill(name, for: agent) }
+
     func makeNestedTools() -> [any DispatcherTool] { builder.tools(for: agent, scriptExecutor: pythonExecutor) }
 
     struct ChildRun {
@@ -245,12 +252,14 @@ struct AgentTool: DispatcherTool {
         let toolName: String
         let parentCapture: ToolArtifactCapture?
 
-        func installCheckpoint() throws {
+        func installCheckpoint(executionSpec: TurnExecutionSpec? = nil) throws {
             guard let save = parentCapture?.checkpointChild else { return }
             let runID = engine.runIdentity
             let agentID = self.agentID
             engine.onCheckpoint = { save(agentID, runID, $0, nil) }
-            guard save(agentID, runID, engine.takeSnapshot(), nil) else {
+            var initial = engine.takeSnapshot()
+            initial.contextReport?.executionSpec = executionSpec
+            guard save(agentID, runID, initial, nil) else {
                 throw ToolExecutionFailure(message: DispatcherEngine.journalUnavailableError)
             }
         }
@@ -289,6 +298,9 @@ struct AgentTool: DispatcherTool {
                 answer: String(text.prefix(6_000)), answerTruncated: text.count > 6_000 ? true : nil,
                 recentSteps: steps.suffix(24).map { .init(tool: $0.toolName, succeeded: $0.succeeded) },
                 stepCount: steps.count)
+            if case .skill(let name) = snapshot.contextReport?.executionSpec, TurnExecutionSpec.skill(name).isFulfilled(by: snapshot.trace) {
+                result.loadedSkill = name
+            }
             if let save = parentCapture?.checkpointChild, !save(agentID, result.childRunID, snapshot, result) {
                 result = DelegatedRunResult(childRunID: engine.runIdentity, agentID: agentID, status: .recoveryRequired,
                     stopReason: .recoveryRequired, completion: completion, artifactVersionIDs: versions,

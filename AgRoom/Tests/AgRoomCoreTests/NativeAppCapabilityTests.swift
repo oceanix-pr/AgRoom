@@ -6,7 +6,7 @@ import SwiftUI
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Native app host capabilities")
+@Suite("Native app host capabilities", .appKitHost)
 struct NativeAppCapabilityTests {
     @Test("DSL v3 rejects unknown capabilities, unsafe bindings and recursive workflows")
     func schema() throws {

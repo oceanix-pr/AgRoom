@@ -18,6 +18,10 @@ extension DispatcherEngine {
                 throw LLMError.configurationError(reason: Self.journalIdentityError)
             }
         }
+        if let spec = snapshot.contextReport?.executionSpec {
+            guard !snapshot.messages.isEmpty else { throw TurnArrangementError.missingReceipt }
+            try checkArrangement(spec, resolved: spec.isResolved(by: snapshot.trace))
+        }
         let restoredSkills = Self.restoredSkillEvidence(snapshot)
         var restoredMessages = snapshot.messages.map(\.toEngineMessage)
         if let last = restoredMessages.indices.last, restoredMessages[last].hostToolDiscovery == true,
@@ -41,6 +45,7 @@ extension DispatcherEngine {
             _pinnedUserDigest = snapshot.pinnedUserDigest
             _completedProviderTurn = nil
             if let report = snapshot.contextReport { _requestReport = report }
+            else { _requestReport.executionSpec = nil; _requestReport.teamTaskID = nil }
             if toolCatalog != nil { _requestReport.toolDisclosure = snapshot.contextReport?.toolDisclosure }
             _trace = snapshot.trace
             _skillScriptReceipts = restoredSkills.steps
@@ -184,11 +189,12 @@ extension DispatcherEngine {
                 let durations = head.requirement?.availableApprovalDurations ?? [.once]
                 alwaysAllow = allow && durations.contains(.round)
                 persistRule = persist && durations.contains(.persistent)
-            case .autoApproved(let callId, let generation, _):
+            case .autoApproved(let callId, let generation, let digest):
                 // 自动放行提交：复核队首调用 ID、资格与授权世代。
                 // 关闭自动审核、停止或换工作区后，迟到的审核结果不能放行。
                 let currentGeneration = authorizationGeneration
                 guard head.call.id == callId,
+                      head.call.name != "shell_run" || (generation != nil && digest != nil),
                       (generation ?? head.authorizationGeneration) == currentGeneration,
                       canAutoApprove,
                       Self.isAutoReviewEligible(head.call, toolsByName: toolsByName) else {
@@ -367,6 +373,7 @@ extension DispatcherEngine {
         }
 
         if stateLock.withLock({ _isDirectCommand }) { return try await directCommandOutcome() }
+        if let outcome = try await finishArrangedTeamFailure() { return outcome }
         if let stalled = try await postRoundHousekeeping(executed: executedCalls) {
             return stalled
         }

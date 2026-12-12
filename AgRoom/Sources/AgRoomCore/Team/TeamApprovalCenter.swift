@@ -20,6 +20,7 @@ public struct TeamApprovalRequest: Identifiable, Sendable, Equatable {
     public let oldDigest: String?
     public let newDigest: String
     public let policyVersion: Int
+    public let sessionID: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -35,7 +36,8 @@ public struct TeamApprovalRequest: Identifiable, Sendable, Equatable {
         expiresAt: Date = Date().addingTimeInterval(600),
         oldDigest: String? = nil,
         newDigest: String? = nil,
-        policyVersion: Int = 0
+        policyVersion: Int = 0,
+        sessionID: UUID? = nil
     ) {
         self.id = id
         self.space = space
@@ -51,6 +53,7 @@ public struct TeamApprovalRequest: Identifiable, Sendable, Equatable {
         self.oldDigest = oldDigest ?? oldContent.map(TeamApprovalRequest.digest)
         self.newDigest = newDigest ?? TeamApprovalRequest.digest(newContent)
         self.policyVersion = policyVersion
+        self.sessionID = sessionID
     }
 
     public static func digest(_ content: String) -> String {

@@ -6,7 +6,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Knowledge browser visual checks")
+@Suite("Knowledge browser visual checks", .appKitHost)
 struct KnowledgeBrowserSnapshotTests {
     private func jobs() -> JobCenter {
         JobCenter(historyFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("knowledge-render-jobs-" + UUID().uuidString).appendingPathComponent("history.json"))

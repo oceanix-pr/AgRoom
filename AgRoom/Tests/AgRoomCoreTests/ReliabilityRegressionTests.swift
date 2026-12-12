@@ -179,6 +179,29 @@ struct ReliabilityRegressionTests {
         #expect(throws: OCRService.OCRError.self) { try OCRService.validateDimensions(width: 1, height: 0) }
     }
 
+    @Test("Titled conversation summaries load all restoration versions in one query")
+    func summaryQueryCount() async throws {
+        let queue = try database(), service = SessionService(databaseQueue: queue)
+        let chats = (0..<24).map { ChatSession(title: "Chat \($0)", createdAt: Date(timeIntervalSince1970: Double($0))) }
+        for chat in chats { try await service.save(chat) }
+        let restored = Set(chats.prefix(8).map(\.id))
+        try await service.invalidateRestoredSnapshots(ids: Array(restored))
+        let reads = RegressionCounter()
+        try await queue.read { db in
+            db.trace { event in
+                if case .statement(let statement) = event, statement.sql.lowercased().contains("chat_") {
+                    reads.increment()
+                }
+            }
+        }
+        let summaries = try await service.getSummaries()
+        try await queue.read { db in db.trace(nil) }
+        #expect(reads.value == 1)
+        #expect(summaries.map(\.id) == chats.reversed().map(\.id))
+        #expect(Set(summaries.filter { $0.restorationToken != nil }.map(\.id)) == restored)
+        #expect(summaries.allSatisfy { !$0.isMessagesLoaded && $0.messages.isEmpty })
+    }
+
     @Test("Tail pages save against their original sequence without replacing older history")
     func messagePagePersistence() async throws {
         let queue = try database(), service = SessionService(databaseQueue: queue)
@@ -302,24 +325,6 @@ struct ReliabilityRegressionTests {
         #expect(["one", "two", "three"].allSatisfy { loaded.entries(for: $0).count == 1 })
     }
 
-    @Test("Recovery drafts are separated by space and reject stale writes")
-    func markdownRecoveryDraft() async throws {
-        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
-        let store = MarkdownDraftStore(root: root)
-        let draft = MarkdownRecoveryDraft(text: "new draft", suggestedName: "test.md")
-        try await store.save(draft, space: .work, revision: 2)
-        try await store.save(.init(text: "stale", suggestedName: "old"), space: .work, revision: 1)
-        #expect(try await store.load(.work) == draft)
-        #expect(try await store.load(.personal) == nil)
-        let reopened = MarkdownDraftStore(root: root)
-        #expect(try await reopened.load(.work) == draft)
-        try await store.save(nil, space: .work, revision: 3)
-        #expect(try await store.load(.work) == nil)
-        let large = root.appendingPathComponent("large.md")
-        try Data(repeating: 65, count: BoundedDocumentIO.limit + 1).write(to: large)
-        #expect(throws: LLMError.self) { try BoundedDocumentIO.read(large) }
-    }
-
     @MainActor @Test("Block rendering reuses stable paragraphs and updates only the changed tail")
     func markdownBlockReuse() throws {
         let first = MarkdownParser.parse("# Heading\n\nFirst paragraph.\n\nTail.")
@@ -369,7 +374,7 @@ private final class RegressionImageProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-@Suite("Tool schema compatibility")
+@Suite("Tool schema compatibility", .appKitHost)
 struct ToolSchemaCompatibilityTests {
     @MainActor
     @Test("Tool schema failures identify the tool and field in all three UI languages")

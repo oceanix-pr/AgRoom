@@ -59,7 +59,7 @@ struct MailSignatureImportView: View {
                 Button(L.string("mail.signature.useSelection"), action: importSelection)
                     .disabled(busy || selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedText.utf8.count > 32 * 1024).keyboardShortcut(.defaultAction)
             }
-        }.padding(20).frame(width: 620, height: 470)
+        }.padding(20).resizableSheet(minWidth: 520, idealWidth: 640, minHeight: 380, idealHeight: 480)
         .onAppear(perform: loadFolders).onDisappear { work?.cancel() }
     }
 

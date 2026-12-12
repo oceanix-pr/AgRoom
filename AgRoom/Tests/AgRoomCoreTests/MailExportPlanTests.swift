@@ -8,7 +8,7 @@ import Vision
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Mail export planning", .serialized)
+@Suite("Mail export planning", .serialized, .appKitHost)
 struct MailExportPlanTests {
     private func fixture() async throws -> (DatabaseQueue, MailService, MailAccount, MailFolder) {
         let queue = try DatabaseQueue(); try DatabaseBootstrap.prepareSpace(queue)
@@ -443,9 +443,9 @@ struct MailExportPlanTests {
             defer { model.close(); window.close() }
             try await waitUntil { model.prepared && !model.filteringPaths }
             try await settle(host)
-            try await pressText(L.string("mail.export.grouping.accountFolder"), in: window)
+            try await window.clickRenderedText(L.string("mail.export.grouping.accountFolder"))
             try await waitUntil { model.grouping == .accountFolder && model.prepared }
-            try await pressText(L.string("mail.export.naming.dateSenderSubject"), in: window)
+            try await window.clickRenderedText(L.string("mail.export.naming.dateSenderSubject"))
             try await waitUntil { model.naming == .dateSenderSubject && model.prepared }
             try await editField(value: model.directoryName, to: "Native review", host: host, window: window)
             try await waitUntil { model.directoryName == "Native review" && model.prepared && !model.filteringPaths }
@@ -458,7 +458,7 @@ struct MailExportPlanTests {
             try await waitUntil { model.previewQuery.isEmpty && !model.filteringPaths }
             try await settle(host)
             try await capture(window, name: "mail-export-options-" + language.rawValue, expected: L.string("mail.export.title"))
-            try await pressText(L.string("mail.export.mbox"), in: window)
+            try await window.clickRenderedText(L.string("mail.export.mbox"))
             try await waitUntil { model.format == .mbox && model.prepared && !model.filteringPaths }
             #expect(model.layout?.groups.count == 1 && model.visiblePaths.first?.path.hasSuffix("mail-0001.mbox") == true)
             try await settle(host)
@@ -483,29 +483,6 @@ struct MailExportPlanTests {
         for _ in 0..<8 { view.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(20)) }
     }
     @MainActor private func allViews(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(allViews) }
-    @MainActor private func pressText(_ title: String, in window: NSWindow) async throws {
-        let view = try #require(window.contentView), data = try imageData(window)
-        let language = LanguageManager.shared.activeLanguageCode
-        let point = try await Task.detached { () throws -> CGPoint in
-            try autoreleasepool {
-                let request = VNRecognizeTextRequest(); request.recognitionLevel = .accurate; request.customWords = [title]
-                request.recognitionLanguages = language == "en" ? ["en-US"] : [language, "en-US"]
-                try VNImageRequestHandler(data: data).perform([request])
-                for observation in (request.results ?? []).sorted(by: { $0.boundingBox.midY > $1.boundingBox.midY }) {
-                    guard let candidate = observation.topCandidates(1).first else { continue }
-                    let indices = candidate.string.indices.filter { !candidate.string[$0].isWhitespace }
-                    let compact = String(indices.map { candidate.string[$0] }), target = String(title.filter { !$0.isWhitespace })
-                    guard let match = compact.range(of: target, options: [.caseInsensitive, .widthInsensitive]), !match.isEmpty else { continue }
-                    let start = compact.distance(from: compact.startIndex, to: match.lowerBound), end = compact.distance(from: compact.startIndex, to: match.upperBound)
-                    let range = indices[start]..<candidate.string.index(after: indices[end - 1])
-                    if let box = try candidate.boundingBox(for: range) { return .init(x: box.boundingBox.midX, y: box.boundingBox.midY) }
-                }
-                throw NativeControlFailure(title: title, visible: (request.results ?? []).compactMap { $0.topCandidates(1).first?.string })
-            }
-        }.value
-        try window.sendTestClick(at: view.convert(NSPoint(x: point.x * view.bounds.width, y: (view.isFlipped ? 1 - point.y : point.y) * view.bounds.height), to: nil), matching: title)
-    }
-    private struct NativeControlFailure: Error { let title: String; let visible: [String] }
     @MainActor private func accessibilityNodes(in view: NSView) -> [any NSAccessibilityProtocol] {
         var visited = Set<ObjectIdentifier>()
         func visit(_ object: AnyObject, depth: Int = 0) -> [any NSAccessibilityProtocol] {
@@ -529,28 +506,14 @@ struct MailExportPlanTests {
         }) {
             let frame = field.accessibilityFrame()
             try window.sendTestClick(at: window.convertPoint(fromScreen: .init(x: frame.midX, y: frame.midY)))
-        } else { try await pressText(value.isEmpty ? (placeholder ?? "") : value, in: window) }
+        } else { try await window.clickRenderedText(value.isEmpty ? (placeholder ?? "") : value) }
         let editor = try #require(window.firstResponder as? NSTextView)
         editor.selectAll(nil); editor.insertText(replacement, replacementRange: NSRange(location: NSNotFound, length: 0))
         window.makeFirstResponder(nil)
         try await settle(host)
     }
-    @MainActor private func imageData(_ window: NSWindow) throws -> Data {
-        let view = try #require(window.contentView)
-        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-        view.cacheDisplay(in: view.bounds, to: bitmap)
-        let surface = NSImage(size: bitmap.size), foreground = NSImage(size: bitmap.size)
-        foreground.addRepresentation(bitmap); surface.lockFocus()
-        window.effectiveAppearance.performAsCurrentDrawingAppearance {
-            NSColor.windowBackgroundColor.setFill(); NSRect(origin: .zero, size: bitmap.size).fill()
-            foreground.draw(in: NSRect(origin: .zero, size: bitmap.size), from: .zero, operation: .sourceOver, fraction: 1)
-        }
-        surface.unlockFocus()
-        let tiff = try #require(surface.tiffRepresentation), opaque = try #require(NSBitmapImageRep(data: tiff))
-        return try #require(opaque.representation(using: .png, properties: [:]))
-    }
     @MainActor private func capture(_ window: NSWindow, name: String, expected: String) async throws {
-        let data = try imageData(window)
+        let data = try window.renderedTestImage()
         let directory = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["AGROOM_MAIL_SNAPSHOT_DIR"]))
         try data.write(to: directory.appendingPathComponent(name + ".png"))
         let language = LanguageManager.shared.activeLanguageCode

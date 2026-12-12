@@ -6,7 +6,7 @@ import SwiftUI
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Outgoing mail attachments")
+@Suite("Outgoing mail attachments", .appKitHost)
 struct MailOutgoingAttachmentTests {
     private struct Fixture {
         let queue: DatabaseQueue

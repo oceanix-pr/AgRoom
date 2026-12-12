@@ -40,7 +40,7 @@ struct MailAIPanel: View {
     private var header: some View {
         HStack(spacing: 8) {
             Label(L.string("mail.ai.title"), systemImage: "sparkles")
-                .font(.system(size: 13, weight: .semibold))
+                .font(MeetTypography.control.weight(.semibold))
                 .foregroundStyle(Color.accentColor)
                 .lineLimit(1)
             Spacer(minLength: 0)
@@ -61,10 +61,10 @@ struct MailAIPanel: View {
     private var requirementSection: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(L.string(requirementLabelKey))
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
+                .font(MeetTypography.secondary.weight(.medium))
+                .foregroundStyle(NavigationAppearance.supportingText)
             TextEditor(text: $viewModel.aiRequirement)
-                .font(.system(size: 13))
+                .font(MeetTypography.control)
                 .scrollContentBackground(.hidden)
                 .padding(8)
                 .frame(height: 88)
@@ -87,8 +87,8 @@ struct MailAIPanel: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(L.string("mail.ai.model"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(MeetTypography.secondary)
+                    .foregroundStyle(NavigationAppearance.supportingText)
                 Menu {
                     if viewModel.availableProviders.isEmpty {
                         Text(L.string("mail.ai.error.noProvider"))
@@ -100,7 +100,7 @@ struct MailAIPanel: View {
                     }
                 } label: {
                     Text(viewModel.aiModelLabel.isEmpty ? L.string("mail.ai.model.none") : viewModel.aiModelLabel)
-                        .font(.system(size: 11))
+                        .font(MeetTypography.secondary)
                         .lineLimit(1)
                 }
                 .menuStyle(.borderlessButton)
@@ -136,7 +136,7 @@ struct MailAIPanel: View {
 
             if viewModel.composeKind.hasSource {
                 Toggle(L.string("mail.ai.includeThread"), isOn: $viewModel.includeThread)
-                    .font(.system(size: 11))
+                    .font(MeetTypography.secondary)
                     .toggleStyle(.checkbox)
             }
         }
@@ -150,15 +150,15 @@ struct MailAIPanel: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .font(MeetTypography.secondary)
+                .foregroundStyle(NavigationAppearance.supportingText)
             Menu {
                 ForEach(options.indices, id: \.self) { index in
                     Button(options[index].1) { selection.wrappedValue = options[index].0 }
                 }
             } label: {
                 Text(options.first { $0.0 == selection.wrappedValue }?.1 ?? "")
-                    .font(.system(size: 11))
+                    .font(MeetTypography.secondary)
                     .lineLimit(1)
             }
             .menuStyle(.borderlessButton)
@@ -175,23 +175,23 @@ struct MailAIPanel: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Image(systemName: "doc.text")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .meetIcon(.inline)
+                        .foregroundStyle(NavigationAppearance.supportingText)
                     Text(contextText)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .font(MeetTypography.secondary)
+                        .foregroundStyle(NavigationAppearance.supportingText)
                         .lineLimit(2)
                     Spacer(minLength: 0)
                     if case .failed = viewModel.sourceStatus {
                         Button(L.string("mail.ai.context.retry")) {
                             Task { await viewModel.retrySource() }
                         }
-                        .font(.system(size: 11))
+                        .font(MeetTypography.secondary)
                     }
                 }
                 if let original = viewModel.sourceContext, original.isTruncated {
                     Text(L.string("mail.ai.context.truncated"))
-                        .font(.system(size: 10))
+                        .font(MeetTypography.caption)
                         .foregroundStyle(.orange)
                 }
             }
@@ -225,18 +225,18 @@ struct MailAIPanel: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text(L.string("mail.ai.candidate"))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .font(MeetTypography.secondary.weight(.medium))
+                    .foregroundStyle(NavigationAppearance.supportingText)
                 Spacer(minLength: 0)
                 if let state = stateLabel {
                     Text(state)
-                        .font(.system(size: 10))
+                        .font(MeetTypography.caption)
                         .foregroundStyle(stateColor)
                 }
             }
             if case .failed(let message) = viewModel.aiState {
                 Text(message)
-                    .font(.caption)
+                    .font(MeetTypography.secondary)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -246,21 +246,21 @@ struct MailAIPanel: View {
                !suggestion.isEmpty {
                 HStack(spacing: 6) {
                     Text(L.format("mail.ai.subject.suggestion", suggestion))
-                        .font(.system(size: 11))
+                        .font(MeetTypography.secondary)
                         .lineLimit(1)
                     Button(L.string("mail.ai.subject.apply")) { viewModel.applyAISubject() }
-                        .font(.system(size: 11))
+                        .font(MeetTypography.secondary)
                     Spacer(minLength: 0)
                 }
             }
             if viewModel.candidate.body.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "text.badge.plus")
-                        .font(.system(size: 24, weight: .light))
-                        .foregroundStyle(.tertiary)
+                        .meetIcon(.prominent, weight: .light)
+                        .foregroundStyle(NavigationAppearance.supportingText)
                     Text(L.string("mail.ai.candidate.empty"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        .font(MeetTypography.secondary)
+                        .foregroundStyle(NavigationAppearance.supportingText)
                         .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
@@ -269,7 +269,7 @@ struct MailAIPanel: View {
             } else {
                 ScrollView {
                     Text(viewModel.candidate.body)
-                        .font(.system(size: 13))
+                        .font(MeetTypography.control)
                         .lineSpacing(5)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -345,12 +345,12 @@ struct MailAIPanel: View {
                 }
             }
             .buttonStyle(.borderless)
-            .font(.system(size: 12))
+            .font(MeetTypography.secondary)
             .fixedSize(horizontal: false, vertical: true)
 
             Text(L.string("mail.ai.privacy"))
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+                .font(MeetTypography.caption)
+                .foregroundStyle(NavigationAppearance.supportingText)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }

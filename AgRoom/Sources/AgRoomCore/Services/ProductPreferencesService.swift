@@ -60,7 +60,7 @@ public struct ProductMetricsSummary: Equatable, Sendable {
 /// No current-space lookup or shared service cache is permitted here.
 public final class ProductPreferencesService: Sendable {
     public static let didChange = Notification.Name("agroom.product.preferencesChanged")
-    private let databaseQueue: any DatabaseWriter
+    let databaseQueue: any DatabaseWriter
     public static let quickPromptsLimit = 20
     static let metricsSinceKey = "metrics.since"
     private static let firstTaskHiddenKey = "first-task.hidden"

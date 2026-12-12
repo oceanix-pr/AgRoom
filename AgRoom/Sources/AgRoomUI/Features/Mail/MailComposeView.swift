@@ -19,24 +19,48 @@ struct MailComposeView: View {
     @State private var checkingRecipients = false
     @State private var formatting = MailBodyFormatControls()
     @State private var languageManager = LanguageManager.shared
+    @State private var interfaceTypography = InterfaceTypographyPreferences.shared
+    private static let aiPanelWidthKey = "mail.compose.aiPanelWidth"
+    private static let aiPanelWidthRange: ClosedRange<Double> = 280...460
+    @State private var aiPanelWidth: Double = SplitColumnWidth.snapshot(
+        key: "mail.compose.aiPanelWidth", defaultValue: 340, range: 280...460
+    )
 
     var body: some View {
         VStack(spacing: 0) {
             topBar
             Divider()
             GeometryReader { geometry in
+                let columns: [SplitWidths.Column] = viewModel.isAIPanelVisible
+                    ? [
+                        .init(width: 0, range: 360...(.infinity), flexible: true),
+                        .init(width: aiPanelWidth, range: Self.aiPanelWidthRange)
+                    ]
+                    : [.init(width: 0, range: 360...(.infinity), flexible: true)]
+                let widths = SplitWidths.resolve(
+                    available: Double(geometry.size.width),
+                    dividers: viewModel.isAIPanelVisible ? 1 : 0,
+                    columns: columns
+                )
                 HStack(spacing: 0) {
                     editorColumn
+                        .frame(width: CGFloat(widths[0]))
                     if viewModel.isAIPanelVisible {
-                        Divider()
+                        SplitDivider(
+                            columnWidth: $aiPanelWidth,
+                            range: Self.aiPanelWidthRange,
+                            persistKey: Self.aiPanelWidthKey,
+                            direction: -1
+                        )
                         MailAIPanel(viewModel: viewModel)
-                            .frame(width: min(420, max(300, geometry.size.width * 0.32)))
+                            .frame(width: CGFloat(widths[1]))
                     }
                 }
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .frame(minWidth: 640, minHeight: 480)
+        .dynamicTypeSize(interfaceTypography.isLarge ? .xxLarge : .large)
         .environment(\.locale, Locale(identifier: languageManager.activeLanguageCode))
         .environment(\.layoutDirection, languageManager.layoutDirection)
         .onChange(of: languageManager.version) { _, _ in MailComposeWindowCoordinator.shared.refreshTitles() }
@@ -54,6 +78,7 @@ struct MailComposeView: View {
                 Text(L.string("mail.presets.previewHint")).font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button(L.string("common.cancel")) { viewModel.presetPreview = nil }
+                        .keyboardShortcut(.cancelAction)
                     Spacer()
                     if preview.preset.kind == .reply || preview.canReplaceSignature {
                         Button(L.string(preview.preset.kind == .reply ? "mail.presets.replaceBody" : "mail.presets.replaceSignature"), role: .destructive) {
@@ -62,7 +87,7 @@ struct MailComposeView: View {
                     }
                     Button(L.string("mail.presets.insert")) { viewModel.applyPreset(preview, replacing: false) }.keyboardShortcut(.defaultAction)
                 }
-            }.padding(20).frame(width: 620, height: 400)
+            }.padding(20).resizableSheet(minWidth: 520, idealWidth: 640, minHeight: 340, idealHeight: 440)
         }
         .sheet(item: $viewModel.serverSaveReview) { review in
             VStack(alignment: .leading, spacing: 14) {
@@ -73,10 +98,11 @@ struct MailComposeView: View {
                 ScrollView { Text(review.version.draft.subject + "\n\n" + review.version.draft.assembledBody).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                 HStack {
                     Button(L.string("common.cancel")) { viewModel.serverSaveReview = nil }
+                        .keyboardShortcut(.cancelAction)
                     Spacer()
                     Button(L.string("mail.serverDraft.confirmSave")) { viewModel.confirmServerSave(review) }.keyboardShortcut(.defaultAction)
                 }
-            }.padding(20).frame(width: 640, height: 440)
+            }.padding(20).resizableSheet(minWidth: 520, idealWidth: 660, minHeight: 360, idealHeight: 460)
         }
         .sheet(item: $viewModel.serverReadReview) { review in
             VStack(alignment: .leading, spacing: 14) {
@@ -94,10 +120,11 @@ struct MailComposeView: View {
                 }
                 HStack {
                     Button(L.string("common.cancel")) { viewModel.serverReadReview = nil }
+                        .keyboardShortcut(.cancelAction)
                     Spacer()
                     Button(L.string("mail.serverDraft.confirmRead"), role: .destructive) { viewModel.confirmServerRead(review) }
                 }
-            }.padding(20).frame(width: 640, height: 440)
+            }.padding(20).resizableSheet(minWidth: 520, idealWidth: 660, minHeight: 360, idealHeight: 460)
         }
         .alert(L.string(viewModel.serverConfirmation?.titleKey ?? "mail.serverDraft.cleanupTitle"),
             isPresented: Binding(get: { viewModel.serverConfirmation != nil }, set: { if !$0 { viewModel.serverConfirmation = nil } }), presenting: viewModel.serverConfirmation) { confirmation in
@@ -153,13 +180,6 @@ struct MailComposeView: View {
             }
             .foregroundStyle(viewModel.isAIPanelVisible ? Color.accentColor : .secondary)
             .help(L.string("mail.compose.aiPanel.toggle"))
-            Button {
-                viewModel.onRequestMaximize?()
-            } label: {
-                Label(L.string("mail.compose.maximize"), systemImage: "arrow.up.left.and.arrow.down.right")
-            }
-            .labelStyle(.iconOnly)
-            .help(L.string("mail.compose.maximize"))
         }
         .buttonStyle(.borderless)
         .lineLimit(1).fixedSize(horizontal: false, vertical: true)

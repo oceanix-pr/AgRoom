@@ -109,7 +109,7 @@ enum LegacyDaemonRecordProbeResult: Sendable, Equatable {
     case exact, missing, conflict, unavailable
 }
 
-/// 会话持久化服务：绑定单一空间的 DatabaseQueue（空间隔离红线）。
+/// 会话持久化服务：绑定单一空间的数据库连接。
 /// 消息分表存储（chat_messages，按行）：会话主表只存元数据，
 /// 流式落盘只写脏行而非整包 JSON（消灭写放大）；旧库 messagesJSON 自动迁移
 public final class SessionService: @unchecked Sendable {
@@ -251,6 +251,12 @@ public final class SessionService: @unchecked Sendable {
         }
     }
 
+    static func addProviderColumn(_ db: Database) throws {
+        if try !db.columns(in: "chat_sessions").contains(where: { $0.name == "providerID" }) {
+            try db.alter(table: "chat_sessions") { $0.add(column: "providerID", .text) }
+        }
+    }
+
     static func addToolDisclosure(_ db: Database) throws {
         if try !db.columns(in: "chat_sessions").contains(where: { $0.name == "disclosedToolNames" }) {
             try db.alter(table: "chat_sessions") { $0.add(column: "disclosedToolNames", .text).notNull().defaults(to: "[]") }
@@ -292,6 +298,7 @@ public final class SessionService: @unchecked Sendable {
                 t.column("isArchived", .boolean).notNull().defaults(to: false)
                 // 所属对话工作区 id（NULL = 默认工作区）
                 t.column("workspaceId", .text)
+                t.column("providerID", .text)
                 // 会话模式（chat / coding；旧数据默认 chat）
                 t.column("mode", .text).notNull().defaults(to: ChatMode.chat.rawValue)
                 // 自动审核开关（按会话；默认 0 = 关闭）
@@ -395,11 +402,31 @@ public final class SessionService: @unchecked Sendable {
         try await executionAccess(id: id)?.dataPolicy
     }
 
-    func executionAccess(id: UUID) async throws -> (dataPolicy: TaskDataPolicy, allowsHost: Bool)? {
+    /// A selection is metadata, not a transcript save. Materialize only a genuinely empty draft.
+    public func setProviderID(_ providerID: UUID, for session: ChatSession) async throws {
+        try await write { db in
+            guard try Self.restorationToken(session.id, in: db) == session.restorationToken else {
+                throw SessionServiceError.staleAfterRestore
+            }
+            if try SessionRow.exists(db, key: session.id.uuidString) {
+                try db.execute(sql: "UPDATE chat_sessions SET providerID=? WHERE id=?",
+                               arguments: [providerID.uuidString, session.id.uuidString])
+            } else {
+                guard session.isMessagesLoaded, session.messages.isEmpty, session.messageOffset == 0,
+                      session.messageLoadHealth == .healthy else { throw SessionServiceError.recordDecodingFailed }
+                var row = SessionRow(from: session)
+                row.providerID = providerID.uuidString
+                try row.insert(db)
+            }
+        }
+    }
+
+    func executionAccess(id: UUID) async throws -> (dataPolicy: TaskDataPolicy, allowsHost: Bool, providerID: UUID?)? {
         try await databaseQueue.read { db in
-            guard let row = try Row.fetchOne(db, sql: "SELECT dataPolicy, allowsHostExecution FROM chat_sessions WHERE id = ?",
+            guard let row = try Row.fetchOne(db, sql: "SELECT dataPolicy, allowsHostExecution, providerID FROM chat_sessions WHERE id = ?",
                                              arguments: [id.uuidString]) else { return nil }
-            return (TaskDataPolicy(rawValue: row["dataPolicy"]) ?? .localOnly, row["allowsHostExecution"])
+            return (TaskDataPolicy(rawValue: row["dataPolicy"]) ?? .localOnly, row["allowsHostExecution"],
+                    try SessionRow.decodeProviderID(row["providerID"]))
         }
     }
 
@@ -492,8 +519,15 @@ public final class SessionService: @unchecked Sendable {
                 throw SessionServiceError.recordDecodingFailed
             }
             var row = SessionRow(from: session)
-            let existing = restoring ? nil : try String.fetchOne(db, sql: "SELECT disclosedToolNames FROM chat_sessions WHERE id=?", arguments: [rowId])
-            let persisted = try existing.map { try JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? []
+            // Only an explicit metadata edit (or restore) changes an existing binding.
+            // A delayed run save must not put the previous provider back.
+            let existing = restoring ? nil : try Row.fetchOne(db, sql: "SELECT providerID, disclosedToolNames FROM chat_sessions WHERE id=?", arguments: [rowId])
+            if let existing {
+                let bound: String? = existing["providerID"]
+                row.providerID = bound ?? row.providerID
+            }
+            let disclosure: String? = existing?["disclosedToolNames"]
+            let persisted = try disclosure.map { try JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? []
             row.disclosedToolNames = String(decoding: try JSONEncoder().encode(ToolCatalog.orderedNames(persisted, session.disclosedToolNames)), as: UTF8.self)
             try row.save(db)
             if changedMessageIndexFrom == nil && session.messageOffset == 0 {
@@ -552,38 +586,50 @@ public final class SessionService: @unchecked Sendable {
         }
     }
 
-    /// 摘要列表：只提取列表展示所需字段（id/标题/时间/隐藏标志），不反序列化完整消息，
-    /// 返回的会话 isMessagesLoaded=false，切换到该会话时经 getMessages(id:) 按需加载
+    /// 列表在同一快照内取得恢复版本，不为每个会话单独查表。只有缺标题时才需要旧正文。
     public func getSummaries() async throws -> [ChatSession] {
         do {
             return try await databaseQueue.read { db in
-                try SessionRow
-                    .order(Column("updatedAt").desc)
-                    .fetchAll(db)
-                    .compactMap { row -> ChatSession? in
-                        guard let uuid = UUID(uuidString: row.id) else { return nil }
-                        var session = ChatSession(id: uuid, title: row.title, createdAt: row.createdAt)
-                        session.updatedAt = row.updatedAt
-                        session.restorationToken = try Self.restorationToken(uuid, in: db)
-                        session.isHidden = row.isHidden
-                        session.isPinned = row.isPinned
-                        session.isArchived = row.isArchived
-                        session.workspaceId = row.workspaceId
-                        session.mode = ChatMode(rawValue: row.mode) ?? .chat
-                        session.autoReviewEnabled = row.autoReviewEnabled
-                        session.allowsHostExecution = row.allowsHostExecution
-                        session.dataPolicy = TaskDataPolicy(rawValue: row.dataPolicy) ?? .localOnly
-                        session.permissionMode = PermissionMode(rawValue: row.permissionMode)
-                            ?? .dangerFullAccess
-                        // 标题派生：旧数据 title 为空时取首条用户消息前 30 字符（与 displayTitle 一致）
-                        if session.title.isEmpty {
-                            let dicts = try Self.messageDicts(sessionId: row.id, legacyJSON: row.messagesJSON, limit: 6, in: db)
-                            session.title = Self.firstUserMessagePrefix(in: dicts)
-                        }
-                        session.isMessagesLoaded = false
-                        return session
+                let cursor = try Row.fetchCursor(db, sql: """
+                    SELECT s.id, s.title, s.createdAt, s.updatedAt, s.isHidden, s.isPinned, s.isArchived,
+                           s.workspaceId, s.providerID, s.mode, s.autoReviewEnabled, s.allowsHostExecution,
+                           s.dataPolicy, s.permissionMode, s.disclosedToolNames,
+                           CASE WHEN s.title = '' THEN s.messagesJSON ELSE '[]' END AS messagesJSON,
+                           r.token AS restorationToken
+                    FROM chat_sessions s
+                    LEFT JOIN chat_restore_tokens r ON r.sessionId = upper(s.id)
+                    ORDER BY s.updatedAt DESC
+                    """)
+                var summaries: [ChatSession] = []
+                while let record = try cursor.next() {
+                    let row = try SessionRow(row: record)
+                    guard let uuid = UUID(uuidString: row.id) else { continue }
+                    var session = ChatSession(id: uuid, title: row.title, createdAt: row.createdAt)
+                    session.updatedAt = row.updatedAt
+                    session.restorationToken = try record.decode(forColumn: "restorationToken")
+                    session.isHidden = row.isHidden
+                    session.isPinned = row.isPinned
+                    session.isArchived = row.isArchived
+                    session.workspaceId = row.workspaceId
+                    session.providerID = try SessionRow.decodeProviderID(row.providerID)
+                    session.mode = ChatMode(rawValue: row.mode) ?? .chat
+                    session.autoReviewEnabled = row.autoReviewEnabled
+                    session.allowsHostExecution = row.allowsHostExecution
+                    session.dataPolicy = TaskDataPolicy(rawValue: row.dataPolicy) ?? .localOnly
+                    session.permissionMode = PermissionMode(rawValue: row.permissionMode) ?? .dangerFullAccess
+                    if session.title.isEmpty {
+                        let dicts = try Self.messageDicts(sessionId: row.id, legacyJSON: row.messagesJSON, limit: 6, in: db)
+                        session.title = Self.firstUserMessagePrefix(in: dicts)
                     }
+                    session.isMessagesLoaded = false
+                    summaries.append(session)
+                }
+                return summaries
             }
+        } catch let error as DatabaseError where error.resultCode == .SQLITE_ERROR {
+            // 显式列查询在旧库缺表或缺列时会在 prepare 阶段失败。
+            HubLogger.shared.error("Chat summary schema is incompatible")
+            throw SessionServiceError.recordDecodingFailed
         } catch is RowDecodingError {
             HubLogger.shared.error("Chat summary decoding failed; check database migrations and record format")
             throw SessionServiceError.recordDecodingFailed
@@ -641,6 +687,7 @@ public final class SessionService: @unchecked Sendable {
             }
             let cursor = try Row.fetchCursor(db, sql: "SELECT seq, payload FROM chat_messages WHERE sessionId=? AND seq<? ORDER BY seq DESC LIMIT ?",
                 arguments: [id.uuidString, before ?? Int.max, max(1, min(200, limit))])
+            let decoder = JSONDecoder()
             var messages: [ChatMessage] = []
             var offset = before ?? 0
             var damaged = 0
@@ -650,7 +697,7 @@ public final class SessionService: @unchecked Sendable {
                 if bytes + payload.utf8.count > 8 * 1024 * 1024, !messages.isEmpty { break }
                 bytes += payload.utf8.count
                 offset = row["seq"]
-                if let message = try? JSONDecoder().decode(ChatMessage.self, from: Data(payload.utf8)) { messages.append(message) }
+                if let message = try? decoder.decode(ChatMessage.self, from: Data(payload.utf8)) { messages.append(message) }
                 else { damaged += 1 }
             }
             return LoadedMessagePage(messages: messages.reversed(), health: damaged == 0 ? .healthy : .partiallyCorrupted(skipped: damaged), offset: offset,
@@ -715,7 +762,7 @@ public final class SessionService: @unchecked Sendable {
                 return MessageRepairResult(quarantinedCount: 1, remainingCount: 0, wasLegacyBlob: true)
             }
 
-            let rows = try Row.fetchAll(
+            let rows = try Row.fetchCursor(
                 db,
                 sql: "SELECT seq, payload FROM chat_messages WHERE sessionId = ? ORDER BY seq",
                 arguments: [rowId]
@@ -723,7 +770,7 @@ public final class SessionService: @unchecked Sendable {
             let decoder = JSONDecoder()
             var validPayloads: [String] = []
             var quarantined = 0
-            for r in rows {
+            while let r = try rows.next() {
                 let seq: Int = r["seq"]
                 let payload: String = r["payload"]
                 let isReadable = payload.data(using: .utf8).flatMap {
@@ -757,6 +804,23 @@ public final class SessionService: @unchecked Sendable {
 
     // MARK: - Daemon Write-back（守护进程写回）
 
+    /// 在启动引擎前排除已经失效的目标。提交事务仍会重新核对身份。
+    public func checkDaemonTarget(_ record: DaemonRunRecord) async throws {
+        try await databaseQueue.read { db in
+            guard let payload = try String.fetchOne(db,
+                sql: "SELECT payload FROM chat_messages WHERE sessionId=? AND messageId=? ORDER BY seq LIMIT 1",
+                arguments: [record.sessionId.uuidString, record.assistantMessageId.uuidString]) else {
+                throw DaemonCommitError.missingTarget
+            }
+            let message = try JSONDecoder().decode(ChatMessage.self, from: Data(payload.utf8))
+            guard message.id == record.assistantMessageId else { throw DaemonCommitError.missingTarget }
+            try (record.pendingCommit ?? .answer).validate(message)
+            if let run = record.settings.taskAuthorization?.runID, message.taskRun?.id != run {
+                throw ProductTaskHistoryError.identityConflict
+            }
+        }
+    }
+
     /// 原子更新单条消息（守护进程完成后写回正文/思维链/轨迹/用量）：
     /// 在同一个 GRDB 写事务里定位、变异并重写目标行，避免流式进度与终态互相覆盖。
     public func updateMessage(
@@ -764,6 +828,7 @@ public final class SessionService: @unchecked Sendable {
         messageId: UUID,
         expectedTaskRunID: UUID? = nil,
         isProgressUpdate: Bool = false,
+        daemonCommit: DaemonMessageCommit? = nil,
         clearPendingForMessage: Bool = false,
         expectedRestorationVersion: SessionRestoreVersion? = nil,
         messageSequence: Int? = nil,
@@ -794,12 +859,18 @@ public final class SessionService: @unchecked Sendable {
                 guard let data = payload.data(using: .utf8) else { return nil }
                 let message = try JSONDecoder().decode(ChatMessage.self, from: data)
                 return message.id == messageId ? (seq, message) : nil
-            }).first else { return }
+            }).first else {
+                if daemonCommit != nil { throw DaemonCommitError.missingTarget }
+                return
+            }
             var message = match.1
+            if let daemonCommit {
+                try daemonCommit.validate(message)
+            }
             if let expectedTaskRunID, message.taskRun?.id != expectedTaskRunID {
                 throw ProductTaskHistoryError.identityConflict
             }
-            if clearPendingForMessage {
+            if clearPendingForMessage || daemonCommit != nil {
                 guard let row = try SessionRow.fetchOne(db, key: rowId),
                       let session = row.toSession(),
                       session.pendingConfirmation?.messageId == nil || session.pendingConfirmation?.messageId == messageId,
@@ -814,12 +885,21 @@ public final class SessionService: @unchecked Sendable {
                 sql: "UPDATE chat_messages SET payload = ? WHERE sessionId = ? AND seq = ?",
                 arguments: [payload, rowId, match.0]
             )
-            try db.execute(
-                sql: clearPendingForMessage
-                    ? "UPDATE chat_sessions SET pendingConfirmationJSON = NULL, pendingQuestionJSON = NULL, updatedAt = ? WHERE id = ?"
-                    : "UPDATE chat_sessions SET updatedAt = ? WHERE id = ?",
-                arguments: [Date(), rowId]
-            )
+            if let daemonCommit {
+                guard db.changesCount == 1 else { throw DaemonCommitError.missingTarget }
+                let pending = try daemonCommit.pendingJSON()
+                try db.execute(
+                    sql: "UPDATE chat_sessions SET pendingConfirmationJSON=?, pendingQuestionJSON=?, updatedAt=? WHERE id=?",
+                    arguments: [pending.confirmation, pending.question, Date(), rowId])
+                guard db.changesCount == 1 else { throw DaemonCommitError.missingTarget }
+            } else {
+                try db.execute(
+                    sql: clearPendingForMessage
+                        ? "UPDATE chat_sessions SET pendingConfirmationJSON = NULL, pendingQuestionJSON = NULL, updatedAt = ? WHERE id = ?"
+                        : "UPDATE chat_sessions SET updatedAt = ? WHERE id = ?",
+                    arguments: [Date(), rowId]
+                )
+            }
             if !restoring, try db.tableExists("product_task_runs"), let session = try Row.fetchOne(db, sql: "SELECT workspaceId, mode FROM chat_sessions WHERE id=?", arguments: [rowId]) {
                 try ProductTaskRunStore.capture(message, sessionID: sessionId, workspaceID: session["workspaceId"],
                     mode: ChatMode(rawValue: session["mode"] ?? "") ?? .chat,
@@ -857,7 +937,8 @@ public final class SessionService: @unchecked Sendable {
             guard let row = try SessionRow.filter(Column("id") == id.uuidString).fetchOne(db) else {
                 return (nil, nil)
             }
-            return (row.toSession()?.pendingConfirmation, row.toSession()?.pendingQuestion)
+            let session = row.toSession()
+            return (session?.pendingConfirmation, session?.pendingQuestion)
         }
     }
 
@@ -873,7 +954,7 @@ public final class SessionService: @unchecked Sendable {
             }
             return LoadedMessages(messages: decoded, health: .healthy, corruptedSeqs: [])
         }
-        let rows = try Row.fetchAll(
+        let rows = try Row.fetchCursor(
             db,
             sql: "SELECT seq, payload FROM chat_messages WHERE sessionId = ? ORDER BY seq",
             arguments: [sessionId]
@@ -881,7 +962,7 @@ public final class SessionService: @unchecked Sendable {
         let decoder = JSONDecoder()
         var messages: [ChatMessage] = []
         var corrupted: [Int] = []
-        for row in rows {
+        while let row = try rows.next() {
             let seq: Int = row["seq"]
             let payload: String = row["payload"]
             guard let data = payload.data(using: .utf8),
@@ -909,7 +990,7 @@ public final class SessionService: @unchecked Sendable {
         if legacyJSON.count > 2 {
             guard let data = legacyJSON.data(using: .utf8),
                   let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-                HubLogger.shared.error("Legacy messages parse failed for session \(sessionId)")
+                HubLogger.shared.error("Legacy session messages could not be parsed")
                 return []
             }
             return array
@@ -922,7 +1003,7 @@ public final class SessionService: @unchecked Sendable {
         return payloads.compactMap { payload -> [String: Any]? in
             guard let data = payload.data(using: .utf8),
                   let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                HubLogger.shared.error("Message payload parse failed for session \(sessionId), row skipped")
+                HubLogger.shared.error("Message payload could not be parsed, row skipped")
                 return nil
             }
             return dict
@@ -935,7 +1016,7 @@ public final class SessionService: @unchecked Sendable {
             if (item["role"] as? String) == "user",
                let content = item["content"] as? String, !content.isEmpty {
                 let prefix = content.prefix(30)
-                return prefix.count < content.count ? "\(prefix)..." : String(prefix)
+                return prefix.endIndex < content.endIndex ? "\(prefix)..." : String(prefix)
             }
         }
         return ""
@@ -1073,26 +1154,45 @@ public final class SessionService: @unchecked Sendable {
     }
 
     public func delete(id: UUID) async throws {
+        try await delete(ids: [id])
+    }
+
+    /// 批量删除会话（同一写事务内级联清理消息、任务、产物记录及首成果进度）。
+    public func delete(ids: [UUID]) async throws {
+        guard !ids.isEmpty else { return }
+        let idStrings = ids.map(\.uuidString)
+        let idSet = Set(ids)
         let restoring = ResourceMaintenance.owned.contains(maintenanceKey)
         let clearedFirstResult = try await write { db in
-            _ = try SessionRow.filter(Column("id") == id.uuidString).deleteAll(db)
-            if try db.tableExists("coding_tasks") {
-                try db.execute(sql: "DELETE FROM coding_tasks WHERE sessionID = ?", arguments: [id.uuidString])
-            }
-            // 级联清理消息分表行（否则删除会话留下孤儿消息）
-            try db.execute(
-                sql: "DELETE FROM chat_messages WHERE sessionId = ?",
-                arguments: [id.uuidString]
-            )
-            if !restoring, try db.tableExists("product_task_runs") {
-                try db.execute(sql: "DELETE FROM product_task_runs WHERE sessionID = ?", arguments: [id.uuidString])
-            }
-            if !restoring, try db.tableExists("artifact_versions") {
-                try db.execute(sql: "DELETE FROM artifact_versions WHERE sessionID = ?", arguments: [id.uuidString])
+            let hasCodingTasks = try db.tableExists("coding_tasks")
+            let hasProductTaskRuns = try !restoring && db.tableExists("product_task_runs")
+            let hasArtifactVersions = try !restoring && db.tableExists("artifact_versions")
+            let hasRequestPayloads = try !restoring && db.tableExists("provider_request_payloads")
+            for idString in idStrings {
+                if hasRequestPayloads {
+                    try db.execute(sql: "INSERT OR IGNORE INTO provider_request_deleted_sessions (sessionId) VALUES (?)", arguments: [idString])
+                    try db.execute(sql: "DELETE FROM provider_request_payloads WHERE requestId IN (SELECT id FROM provider_usage WHERE sessionId = ?)", arguments: [idString])
+                }
+                _ = try SessionRow.filter(Column("id") == idString).deleteAll(db)
+                if hasCodingTasks {
+                    try db.execute(sql: "DELETE FROM coding_tasks WHERE sessionID = ?", arguments: [idString])
+                }
+                // 级联清理消息分表行（否则删除会话留下孤儿消息）
+                try db.execute(
+                    sql: "DELETE FROM chat_messages WHERE sessionId = ?",
+                    arguments: [idString]
+                )
+                if hasProductTaskRuns {
+                    try db.execute(sql: "DELETE FROM product_task_runs WHERE sessionID = ?", arguments: [idString])
+                }
+                if hasArtifactVersions {
+                    try db.execute(sql: "DELETE FROM artifact_versions WHERE sessionID = ?", arguments: [idString])
+                }
             }
             if !restoring, try db.tableExists("product_preferences"),
                let data = try Data.fetchOne(db, sql: "SELECT value FROM product_preferences WHERE key='first-result.progress'"),
-               let progress = try? JSONDecoder().decode(FirstResultProgress.self, from: data), progress.sessionID == id {
+               let progress = try? JSONDecoder().decode(FirstResultProgress.self, from: data),
+               idSet.contains(progress.sessionID) {
                 try db.execute(sql: "DELETE FROM product_preferences WHERE key='first-result.progress'")
                 return true
             }
@@ -1102,6 +1202,8 @@ public final class SessionService: @unchecked Sendable {
             await MainActor.run {
                 NotificationCenter.default.post(name: ProductTaskRunStore.didChange, object: nil)
                 if clearedFirstResult { NotificationCenter.default.post(name: ProductPreferencesService.didChange, object: nil) }
+                NotificationCenter.default.post(name: UsageService.didChange, object: nil)
+                NotificationCenter.default.post(name: UsageService.requestBodiesRemoved, object: nil)
             }
         }
     }
@@ -1238,6 +1340,13 @@ private struct SessionRow: Codable, FetchableRecord, MutablePersistableRecord {
     var isArchived: Bool
     /// 所属对话工作区 id（NULL = 默认工作区）
     var workspaceId: String?
+    var providerID: String?
+
+    static func decodeProviderID(_ raw: String?) throws -> UUID? {
+        guard let raw else { return nil }
+        guard let id = UUID(uuidString: raw) else { throw SessionServiceError.recordDecodingFailed }
+        return id
+    }
     /// 会话首次披露的工具顺序，保存为 JSON 数组。
     var disclosedToolNames = "[]"
     /// 会话模式（chat / coding）
@@ -1260,6 +1369,7 @@ private struct SessionRow: Codable, FetchableRecord, MutablePersistableRecord {
         self.isPinned = session.isPinned
         self.isArchived = session.isArchived
         self.workspaceId = session.workspaceId
+        self.providerID = session.providerID?.uuidString
         self.mode = session.mode.rawValue
         self.autoReviewEnabled = session.autoReviewEnabled
         self.allowsHostExecution = session.allowsHostExecution
@@ -1300,6 +1410,7 @@ private struct SessionRow: Codable, FetchableRecord, MutablePersistableRecord {
         session.isPinned = isPinned
         session.isArchived = isArchived
         session.workspaceId = workspaceId
+        do { session.providerID = try Self.decodeProviderID(providerID) } catch { return nil }
         session.mode = ChatMode(rawValue: mode) ?? .chat
         session.autoReviewEnabled = autoReviewEnabled
         session.allowsHostExecution = allowsHostExecution

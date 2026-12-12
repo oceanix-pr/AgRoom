@@ -82,37 +82,56 @@ extension ChatViewModel {
         await resumeQueueForActiveSession()
     }
 
-    /// 按需加载活跃会话的完整消息（摘要会话首访/切换到时触发）
+    /// 同一会话的后续读取接管加载标记。旧请求的异常和 defer 都不能影响新请求。
+    private func beginMessageLoad(_ id: UUID, showProgress: Bool = true) -> UUID {
+        let ticket = UUID()
+        messageLoadGenerations[id] = ticket
+        if showProgress { loadingMessageSessionIds.insert(id) }
+        return ticket
+    }
+
+    func invalidateMessageLoad(_ id: UUID, ifOwnedBy ticket: UUID? = nil) {
+        guard ticket == nil || messageLoadGenerations[id] == ticket else { return }
+        messageLoadGenerations[id] = nil
+        if loadingMessageSessionIds.contains(id) { loadingMessageSessionIds.remove(id) }
+    }
+
+    /// 首访只取尾页。相同会话的重复激活复用在途读取。
     func loadMessagesIfNeeded() async {
-        guard let id = activeSessionId,
-              sourceLoadingSessionID != id,
+        guard !Task.isCancelled, spaceScope.isCurrent, let id = activeSessionId,
+              sourceLoadingSessionID != id, !loadingMessageSessionIds.contains(id),
               let idx = sessions.firstIndex(where: { $0.id == id }),
               !sessions[idx].isMessagesLoaded else { return }
-        messageLoadGenerations[id, default: 0] += 1
-        let generation = messageLoadGenerations[id]
-        loadingMessageSessionIds.insert(id)
-        defer { loadingMessageSessionIds.remove(id) }
-        // 带上健康态加载：区分「正常短会话」与「读坏后只剩几条」。
-        // 读取失败则直接返回、不置 isMessagesLoaded：避免用空数组覆盖库内历史
-        guard let result = try? await sessionService?.getMessagePage(id: id) else {
+        let ticket = beginMessageLoad(id)
+        defer { invalidateMessageLoad(id, ifOwnedBy: ticket) }
+        let page = try? await sessionService?.getMessagePage(id: id)
+        guard !Task.isCancelled, spaceScope.isCurrent, spaceScope.space == space,
+              messageLoadGenerations[id] == ticket,
+              let current = sessions.firstIndex(where: { $0.id == id }),
+              !sessions[current].isMessagesLoaded, !protectsLocalState(id) else { return }
+        guard let page else {
             failedMessageLoadSessionIds.insert(id)
             return
         }
-        // 双重查找：加载期间会话可能被删除
-        guard spaceScope.isCurrent && spaceScope.space == space, messageLoadGenerations[id] == generation, let currentIdx = sessions.firstIndex(where: { $0.id == id }), !sessions[currentIdx].isMessagesLoaded, !protectsLocalState(id) else { return }
-        failedMessageLoadSessionIds.remove(id)
-        sessions[currentIdx].messages = result.messages
-        sessions[currentIdx].messageOffset = result.offset
-        sessions[currentIdx].restorationToken = result.restorationToken
-        sessions[currentIdx].pendingConfirmation = result.pendingConfirmation
-        sessions[currentIdx].pendingQuestion = result.pendingQuestion
+        applyMessagePage(page, at: current)
         lastMessageAccess[id] = Date()
-        sessions[currentIdx].messageLoadHealth = result.health
-        sessions[currentIdx].isMessagesLoaded = true
-        restorePendingInteractions(sessionID: id)
-        // 消息就绪后刷新右侧轨迹面板
         trimLoadedSessions()
-        loadActiveTrace()
+        if activeSessionId == id { loadActiveTrace() }
+    }
+
+    /// 正文、版本与挂起快照必须来自同一次数据库读取。
+    func applyMessagePage(_ page: LoadedMessagePage, at index: Int) {
+        let id = sessions[index].id
+        if activeSessionId == id { turnIndex.invalidate() }
+        sessions[index].messages = page.messages
+        sessions[index].messageOffset = page.offset
+        sessions[index].restorationToken = page.restorationToken
+        sessions[index].pendingConfirmation = page.pendingConfirmation
+        sessions[index].pendingQuestion = page.pendingQuestion
+        sessions[index].messageLoadHealth = page.health
+        sessions[index].isMessagesLoaded = true
+        failedMessageLoadSessionIds.remove(id)
+        restorePendingInteractions(sessionID: id)
     }
 
     private func restorePendingInteractions(sessionID id: UUID) {
@@ -123,7 +142,7 @@ extension ChatViewModel {
         if let snapshot = sessions[currentIdx].pendingConfirmation,
            pendingConfirmations[id] == nil, pendingQuestions[id] == nil, !isSessionRunning(id),
            runState.current(for: id) == nil,
-           locate(snapshot.messageId) != nil {
+           sessions[currentIdx].messages.contains(where: { $0.id == snapshot.messageId }) {
             pendingConfirmations[id] = PendingConfirmation(
                 messageId: snapshot.messageId,
                 toolName: snapshot.toolName,
@@ -139,7 +158,7 @@ extension ChatViewModel {
         if let snapshot = sessions[currentIdx].pendingQuestion,
            pendingQuestions[id] == nil, !isSessionRunning(id),
            runState.current(for: id) == nil,
-           locate(snapshot.messageId) != nil {
+           sessions[currentIdx].messages.contains(where: { $0.id == snapshot.messageId }) {
             pendingQuestions[id] = PendingQuestion(
                 messageId: snapshot.messageId,
                 form: snapshot.form
@@ -163,16 +182,20 @@ extension ChatViewModel {
         guard let id = activeSessionId, let index = sessions.firstIndex(where: { $0.id == id }),
               sessions[index].messageOffset > 0, !loadingMessageSessionIds.contains(id), !protectsLocalState(id), let service = sessionService else { return }
         let before = sessions[index].messageOffset
-        loadingMessageSessionIds.insert(id)
-        defer { loadingMessageSessionIds.remove(id) }
+        let ticket = beginMessageLoad(id)
+        defer { invalidateMessageLoad(id, ifOwnedBy: ticket) }
         do {
             let page = try await service.getMessagePage(id: id, before: before)
-            guard let current = sessions.firstIndex(where: { $0.id == id }), sessions[current].messageOffset == before,
+            guard !Task.isCancelled, messageLoadGenerations[id] == ticket,
+                  let current = sessions.firstIndex(where: { $0.id == id }), sessions[current].messageOffset == before,
                   !protectsLocalState(id), sessions[current].restorationToken == page.restorationToken else { return }
             sessions[current].messages.insert(contentsOf: page.messages, at: 0)
             sessions[current].messageOffset = page.offset
             if page.health != .healthy { sessions[current].messageLoadHealth = page.health }
-        } catch { errorMessage = L.errorDescription(error) }
+        } catch {
+            guard !Task.isCancelled, messageLoadGenerations[id] == ticket, activeSessionId == id else { return }
+            errorMessage = L.actionableError(error, fallbackKey: "error.database")
+        }
     }
 
     /// 按 ID 安全查找会话（供视图层使用，避免下标访问）
@@ -180,9 +203,7 @@ extension ChatViewModel {
         sessions.first(where: { $0.id == id })
     }
 
-    /// Explicit user navigation may load older messages, using the same guarded
-    /// full-session loader as export. It never swaps a partial middle page into
-    /// the writable conversation or changes the selected answer variation.
+    /// 定位任务来源时补齐历史前缀，不以中间页替换可写会话，也不改变已选回答版本。
     @discardableResult
     func openTaskSource(sessionID: UUID, messageID: UUID? = nil) async -> Bool {
         let ticket = UUID(); sourceNavigationID = ticket
@@ -215,44 +236,59 @@ extension ChatViewModel {
         return true
     }
 
-    /// 导出用：按 ID 取完整会话（懒加载会话先补载消息并同步内存缓存）
+    /// 历史编辑、定位与分支需要补齐可写会话的完整前缀。
     func loadFullSession(id: UUID, expecting version: SessionRestoreVersion? = nil) async -> ChatSession? {
-        guard let session = sessions.first(where: { $0.id == id }) else { return nil }
+        guard !Task.isCancelled, let session = session(id: id),
+              version.map({ $0.id == id && $0.token == session.restorationToken }) != false else { return nil }
         if session.isMessagesLoaded && session.messageOffset == 0 { return session }
         // 跨 await 只携带 id 与请求世代：期间会话可能被删除、重排，或被另一路径加载/运行改写；
         // 返回后重新定位并校验世代，绝不复用旧下标，也不覆盖已更新的内容
-        messageLoadGenerations[id, default: 0] += 1
-        let generation = messageLoadGenerations[id] ?? 0
-        guard let result = try? await sessionService?.getMessagesDetailed(id: id),
-              version.map({ $0.id == id && $0.token == result.restorationToken }) != false else { return nil }
+        let ticket = beginMessageLoad(id, showProgress: false)
+        defer { invalidateMessageLoad(id, ifOwnedBy: ticket) }
+        // fetch 能区分已删除会话与真实的空会话，读取失败时保留当前页。
+        guard let result = try? await sessionService?.fetch(id: id),
+              !Task.isCancelled, result.restorationToken == session.restorationToken else { return nil }
         // 目标已删除：停止写回
-        guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return nil }
+        guard let idx = sessions.firstIndex(where: { $0.id == id }),
+              sessions[idx].restorationToken == result.restorationToken else { return nil }
         // 世代已变化（并发补载）或已被新运行加载：不复用本次结果覆盖当前内容
-        guard messageLoadGenerations[id] == generation, (!sessions[idx].isMessagesLoaded || sessions[idx].messageOffset > 0), !protectsLocalState(id) else {
+        guard messageLoadGenerations[id] == ticket, (!sessions[idx].isMessagesLoaded || sessions[idx].messageOffset > 0), !protectsLocalState(id) else {
             return sessions[idx].isMessagesLoaded && sessions[idx].messageOffset == 0 ? sessions[idx] : nil
         }
+        applyFullHistory(result, at: idx)
+        return sessions[idx]
+    }
+
+    private func applyFullHistory(_ result: ChatSession, at idx: Int) {
+        if activeSessionId == sessions[idx].id { turnIndex.invalidate() }
         sessions[idx].messages = result.messages
         sessions[idx].messageOffset = 0
         sessions[idx].restorationToken = result.restorationToken
         sessions[idx].pendingConfirmation = result.pendingConfirmation
         sessions[idx].pendingQuestion = result.pendingQuestion
-        sessions[idx].messageLoadHealth = result.health
+        sessions[idx].messageLoadHealth = result.messageLoadHealth
         sessions[idx].isMessagesLoaded = true
-        return sessions[idx]
+        failedMessageLoadSessionIds.remove(sessions[idx].id)
     }
 
     /// 修复活跃会话的损坏消息：坏行移入隔离区、可读行压实 seq，再重新加载。
     /// 修复后健康态回到 healthy，可继续正常对话；坏行原文仍保留在隔离表可溯源
     func repairActiveSessionCorruption() async {
-        guard let id = activeSessionId, let service = sessionService else { return }
+        guard let id = activeSessionId, let session = session(id: id), !loadingMessageSessionIds.contains(id),
+              session.messageLoadHealth != .healthy, let database = spaceScope.database else { return }
+        let version = SessionRestoreVersion(id: id, token: session.restorationToken)
+        let service = SessionService(databaseQueue: database, expectedRestoreVersion: version)
+        let ticket = beginMessageLoad(id)
+        defer { invalidateMessageLoad(id, ifOwnedBy: ticket) }
         do {
             let result = try await service.repairCorruptedMessages(sessionId: id)
-            let loaded = try await service.getMessagesDetailed(id: id)
-            guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
-            sessions[idx].messages = loaded.messages
-            sessions[idx].messageLoadHealth = loaded.health
-            sessions[idx].isMessagesLoaded = true
-            failedMessageLoadSessionIds.remove(id)
+            guard let loaded = try await service.fetch(id: id) else { throw SessionServiceError.recordDecodingFailed }
+            guard messageLoadGenerations[id] == ticket, loaded.restorationToken == version.token,
+                  let idx = sessions.firstIndex(where: { $0.id == id }),
+                  sessions[idx].restorationToken == version.token else { return }
+            // 修复已从零压实 seq。完整回读不能沿用修复前的尾页偏移。
+            applyFullHistory(loaded, at: idx)
+            guard activeSessionId == id, spaceScope.isCurrent else { return }
             loadActiveTrace()
             errorMessage = L.format(
                 "chat.corruption.repaired",
@@ -260,6 +296,7 @@ extension ChatViewModel {
                 result.quarantinedCount
             )
         } catch {
+            guard messageLoadGenerations[id] == ticket, activeSessionId == id, spaceScope.isCurrent else { return }
             errorMessage = L.string("chat.corruption.repair_failed")
         }
     }
@@ -273,8 +310,8 @@ extension ChatViewModel {
         await loadMessagesIfNeeded()
     }
 
-    func newSession(workspaceId: UUID? = nil, workflowHint: ChatMode = .chat) {
-        var session = ChatSession()
+    func newSession(workspaceId: UUID? = nil, workflowHint: ChatMode = .chat, providerID: UUID? = nil) {
+        var session = ChatSession(providerID: providerID ?? selectedChatModel(for: nil)?.id)
         // 新建对话继承当前工作区；工作流由首轮请求自动决定。
         session.workspaceId = (workspaceId ?? preferredWorkspaceId
             ?? workspaces.first(where: { $0.isDefault })?.id)?.uuidString
@@ -292,6 +329,44 @@ extension ChatViewModel {
         preferredAutoReview = false
         sessions.insert(session, at: 0)
         activeSessionId = session.id
+    }
+
+    /// 当前空间存在可安全追加草稿的活跃会话：保留原草稿、附件与权限边界，绝不自动发送。
+    var canAppendDraftToActiveSession: Bool {
+        guard let id = activeSessionId,
+              let session = session(id: id),
+              !session.isArchived,
+              session.isMessagesLoaded,
+              session.messageLoadHealth == .healthy,
+              !isExecutionBlocked(id),
+              !isComposingGoal,
+              activeSkillGenerationOffer == nil else { return false }
+        return true
+    }
+
+    /// 优先将跨模块引用内容追加到当前活跃对话草稿（保留既有输入、附件和会话权限）；
+    /// 若当前无合适活跃会话或工作区冲突，则安全回退到新建独立草稿会话。
+    @discardableResult
+    func appendToActiveOrPrepareDraft(_ text: String, workspaceID: UUID? = nil, mode: ChatMode? = nil,
+                                      isCurrent: @escaping @MainActor () -> Bool = { true }) async -> Bool {
+        let originSpace = space
+        await load()
+        guard !Task.isCancelled, spaceScope.selectedSpace == originSpace, isCurrent(), isLoaded else { return false }
+        if canAppendDraftToActiveSession,
+           let id = activeSessionId,
+           let session = session(id: id),
+           workspaceID == nil || resolvedWorkspaceId(session.workspaceId) == workspaceID {
+            let trimmedNew = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedNew.isEmpty else { return true }
+            if inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                inputText = text
+            } else {
+                inputText += "\n\n" + text
+            }
+            saveDraftForActive()
+            return true
+        }
+        return await prepareProductDraft(text, workspaceID: workspaceID, mode: mode, isCurrent: isCurrent)
     }
 
     /// Reuse and follow-up routes prepare a separate, recoverable conversation.
@@ -323,8 +398,7 @@ extension ChatViewModel {
                 guard unchanged() else { return false }
             }
             let workspace = taskWorkspace(id: workspaceID?.uuidString) ?? workspaces.first(where: \.isDefault)
-            var draft = ChatSession()
-            draft.workspaceId = workspace?.id.uuidString
+            var draft = ChatSession(workspaceId: workspace?.id.uuidString, providerID: selectedChatModel(for: nil)?.id)
             draft.mode = mode ?? .chat
             draft.autoReviewEnabled = preferredAutoReview
             draft.allowsHostExecution = preferredHostExecution

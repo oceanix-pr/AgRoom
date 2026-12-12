@@ -38,7 +38,7 @@ final class NativeAppToolbar: NSObject, NSToolbarDelegate {
         let item = NSToolbarItem(itemIdentifier: id)
         item.label = node.textKey.map(model.text) ?? ""
         let host = NSHostingView(rootView: NativeAppToolbarContent(node: node, ancestors: entry.ancestors, model: model))
-        host.frame = NSRect(x: 0, y: 0, width: max(80, host.fittingSize.width), height: 30)
+        host.frame = NSRect(x: 0, y: 0, width: max(28, host.fittingSize.width), height: 30)
         item.view = host
         return item
     }

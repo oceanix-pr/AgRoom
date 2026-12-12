@@ -34,6 +34,8 @@ extension ChatViewModel {
             return L.string("coding.completion.failed")
         case .codeChecksPassed:
             return L.string("coding.completion.passed")
+        case .arrangedTeamFailed:
+            return L.string("product.completion.team_failed")
         case .operationNeedsReview:
             return L.string("product.completion.review")
         case .requestedSourceMissing:

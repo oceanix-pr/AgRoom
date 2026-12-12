@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import GRDB
 import Synchronization
@@ -103,13 +104,15 @@ struct ArchitectureV4Tests {
         let pool = makePublicPool()
         defer { pool.invalidateAll() }
         let key = UUID().uuidString
-        let p = DuckDuckGoSearchChannel(space: .personal, pool: pool), w = DuckDuckGoSearchChannel(space: .work, pool: pool)
+        let cache = DuckDuckGoSearchChannel.CacheStore()
+        let p = DuckDuckGoSearchChannel(space: .personal, pool: pool, cacheStore: cache)
+        let w = DuckDuckGoSearchChannel(space: .work, pool: pool, cacheStore: cache)
         let a = try #require(await p.search(query: key).first)
         let b = try #require(await w.search(query: key).first)
         #expect(a.title != b.title)
         #expect(await p.search(query: key).first == a)
         #expect(await w.search(query: key).first == b)
-        DuckDuckGoSearchChannel.clear(space: .personal)
+        cache.clear(space: .personal)
         #expect(await p.search(query: key).first != a)
         #expect(await w.search(query: key).first == b)
     }
@@ -126,13 +129,123 @@ struct ArchitectureV4Tests {
         #expect(try Data(contentsOf: copy) == Data("first".utf8))
         let link = root.appendingPathComponent("alias.txt")
         try fm.createSymbolicLink(at: link, withDestinationURL: source)
-        #expect(throws: SafeFileError.unsafePath) { try AttachmentService.importFile(at: link, destinationDirectory: archive) }
-        #expect(throws: SafeFileError.unsafePath) { try AttachmentService.importFile(at: root, destinationDirectory: archive) }
+        #expect(throws: AttachmentService.ImportError.unsafePath) { try AttachmentService.importFile(at: link, destinationDirectory: archive) }
+        #expect(throws: AttachmentService.ImportError.notRegularFile) { try AttachmentService.importFile(at: root, destinationDirectory: archive) }
         let handle = try FileHandle(forWritingTo: source)
         try handle.truncate(atOffset: UInt64(AttachmentService.maximumFileBytes) + 1)
         try handle.close()
-        #expect(throws: SafeFileError.tooLarge) { try AttachmentService.importFile(at: source, destinationDirectory: archive) }
+        #expect(throws: AttachmentService.ImportError.tooLarge) { try AttachmentService.importFile(at: source, destinationDirectory: archive) }
         #expect(try fm.contentsOfDirectory(atPath: archive.path) == [copy.lastPathComponent])
+    }
+
+    @Test("Explicit hard-linked uploads become independent files while managed readers remain strict")
+    func hardLinkedImport() throws {
+        let fm = FileManager.default, root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let original = root.appendingPathComponent("original.txt"), linked = root.appendingPathComponent("共享 attachment.txt")
+        try Data("first".utf8).write(to: original)
+        try fm.linkItem(at: original, to: linked)
+        let parent = try SafeDirectoryHandle(url: root, create: false)
+        #expect(throws: SafeFileError.unsafePath) { try parent.read(linked.lastPathComponent, limit: 1024) }
+        let copy = try AttachmentService.importFile(at: linked, destinationDirectory: root.appendingPathComponent("attachments"))
+        let writer = try FileHandle(forWritingTo: original)
+        try writer.write(contentsOf: Data("other".utf8)); try writer.close()
+        #expect(try Data(contentsOf: copy) == Data("first".utf8))
+        var sourceInfo = stat(), copyInfo = stat()
+        #expect(lstat(linked.path, &sourceInfo) == 0 && lstat(copy.path, &copyInfo) == 0)
+        #expect(copyInfo.st_nlink == 1 && sourceInfo.st_ino != copyInfo.st_ino)
+    }
+
+    @Test("Selected files need search permission on parents, not directory enumeration")
+    func searchableParentImport() throws {
+        let fm = FileManager.default, root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let parent = root.appendingPathComponent("search-only"), archive = root.appendingPathComponent("archive")
+        defer { chmod(parent.path, 0o700); try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let source = parent.appendingPathComponent("source.txt")
+        try Data("readable".utf8).write(to: source)
+        try #require(chmod(parent.path, 0o111) == 0)
+        let copy = try AttachmentService.importFile(at: source, destinationDirectory: archive)
+        #expect(try Data(contentsOf: copy) == Data("readable".utf8))
+    }
+
+    @Test("Attachment failures distinguish missing files, permissions, links, special files and destinations")
+    func importFailureReasons() throws {
+        let fm = FileManager.default, root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let parent = root.appendingPathComponent("parent"), archive = root.appendingPathComponent("archive")
+        let source = parent.appendingPathComponent("source.txt")
+        defer { chmod(source.path, 0o600); try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        #expect(throws: AttachmentService.ImportError.fileNotFound) {
+            try AttachmentService.importFile(at: source, destinationDirectory: archive)
+        }
+        try Data("fixture".utf8).write(to: source)
+        let link = root.appendingPathComponent("linked-parent")
+        try fm.createSymbolicLink(at: link, withDestinationURL: parent)
+        #expect(throws: AttachmentService.ImportError.unsafePath) {
+            try AttachmentService.importFile(at: link.appendingPathComponent(source.lastPathComponent), destinationDirectory: archive)
+        }
+        let fifo = root.appendingPathComponent("pipe")
+        try #require(mkfifo(fifo.path, 0o600) == 0)
+        #expect(throws: AttachmentService.ImportError.notRegularFile) {
+            try AttachmentService.importFile(at: fifo, destinationDirectory: archive)
+        }
+        if getuid() != 0 {
+            try #require(chmod(source.path, 0) == 0)
+            #expect(throws: AttachmentService.ImportError.permissionDenied) {
+                try AttachmentService.importFile(at: source, destinationDirectory: archive)
+            }
+            try #require(chmod(source.path, 0o600) == 0)
+        }
+        #expect(throws: AttachmentService.ImportError.destinationUnavailable) {
+            try AttachmentService.importFile(at: source, destinationDirectory: link)
+        }
+        #expect(!fm.fileExists(atPath: archive.path))
+        #expect(AttachmentService.importFailureReason(NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))) == .diskFull)
+        #expect(AttachmentService.importFailureReason(NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)) == .permissionDenied)
+    }
+
+    @Test("Attachment snapshots distinguish metadata churn from content and identity changes")
+    func importSnapshotChanges() throws {
+        let fm = FileManager.default, root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("source.txt")
+        try Data("fixture".utf8).write(to: source)
+        let reader = try AttachmentImportSource(url: source)
+        var metadataOnly = try reader.snapshot()
+        metadataOnly.st_ctimespec.tv_sec -= 1
+        #expect(try reader.verifySnapshot(metadataOnly) == false)
+        #expect(try reader.verifySnapshot(reader.snapshot()))
+        let beforeWrite = try reader.snapshot()
+        let writer = try FileHandle(forWritingTo: source)
+        try writer.truncate(atOffset: 1); try writer.close()
+        #expect(throws: AttachmentService.ImportError.sourceChanged) { try reader.verifySnapshot(beforeWrite) }
+        let beforeReplacement = try reader.snapshot()
+        try fm.moveItem(at: source, to: root.appendingPathComponent("moved.txt"))
+        try Data("x".utf8).write(to: source)
+        #expect(throws: AttachmentService.ImportError.sourceChanged) { try reader.verifySnapshot(beforeReplacement) }
+    }
+
+    @Test("Attachment imports preserve both space boundaries, including linked paths")
+    func attachmentImportSpaceIsolation() throws {
+        for space in [AppSpace.personal, .work] {
+            let other = AttachmentService.attachmentsDirectory(space: space == .personal ? "work" : "personal")
+            #expect(throws: AttachmentService.ImportError.otherSpace) {
+                try AttachmentService.importFile(at: other.appendingPathComponent("synthetic-do-not-read.txt"), space: space.rawValue)
+            }
+        }
+        let fm = FileManager.default, root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let other = root.appendingPathComponent("other"), link = root.appendingPathComponent("shortcut")
+        try fm.createDirectory(at: other, withIntermediateDirectories: true)
+        try Data("other-space fixture".utf8).write(to: other.appendingPathComponent("source.txt"))
+        try fm.createSymbolicLink(at: link, withDestinationURL: other)
+        #expect(throws: AttachmentService.ImportError.otherSpace) {
+            try AttachmentService.importFile(at: link.appendingPathComponent("source.txt"), destinationDirectory: root.appendingPathComponent("archive"), excluding: other)
+        }
+        #expect(!fm.fileExists(atPath: root.appendingPathComponent("archive").path))
     }
 
     @Test("Archive sweep preserves variations, text references, live runs, user files and other spaces")

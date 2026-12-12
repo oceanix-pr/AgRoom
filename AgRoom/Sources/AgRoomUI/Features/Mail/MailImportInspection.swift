@@ -110,7 +110,7 @@ struct MailImportInspectionView: View {
                 if model.error != nil { Button(L.string("common.retry")) { Task { await model.load() } } }
                 Button(L.string("common.close")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
-        }.padding(20).frame(width: 720, height: 680)
+        }.padding(20).resizableSheet(minWidth: 580, idealWidth: 740, minHeight: 500, idealHeight: 660)
         .background(Color(nsColor: .windowBackgroundColor))
         .task { await model.load() }
         .onDisappear { model.cancel() }

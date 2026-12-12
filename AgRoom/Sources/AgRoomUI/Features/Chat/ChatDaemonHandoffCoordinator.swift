@@ -19,6 +19,9 @@ extension ChatViewModel {
             run.isStreaming
                 && run.goalID == nil
                 && !run.isHandingOff
+                && !run.isFinishing && !run.hasFinalResponse
+                && persistFailuresBySession[run.sessionID] == nil
+                && permissionWriteTasks[run.sessionID] == nil
                 && !stoppingSessionIds.contains(run.sessionID)
                 && sendQueue.immediate(for: run.sessionID) == nil
                 && run.engine?.isAtRecoverableBoundary == true
@@ -34,26 +37,91 @@ extension ChatViewModel {
     var canHandoffToDaemon: Bool { !handoffableRuns().isEmpty }
     var activeHandoffableRunCount: Int { handoffableRuns().count }
     var hasUncertainHandoffClaims: Bool { !uncertainHandoffs.isEmpty }
-    /// A still executing or unsaved local run cannot disappear with App exit.
-    /// A confirmation/question already durably suspended has a review-only
-    /// restart path and need not keep the process alive.
-    var hasUnhandoffableRunningRuns: Bool {
-        if hasUncertainHandoffClaims || !attachmentPreparations.isEmpty { return true }
-        let eligible = Set(handoffableRuns().map(\.id))
-        return runState.allRuns.contains { run in
-            guard !run.isHandingOff else { return false }
-            if run.isFinishing { return true }
-            if savingCounts[run.sessionID, default: 0] > 0 ||
-                persistFailuresBySession[run.sessionID] != nil ||
-                permissionWriteTasks[run.sessionID] != nil { return true }
-            if !run.isStreaming && !run.suspensionPersisted { return true }
-            return run.isStreaming && !eligible.contains(run.id)
+
+    /// 当前运行是否支持退出移交守护进程（供运行条前置提示，避免退出时突然被拦）。
+    enum BackgroundRunCapability: Equatable {
+        case handoffSupported
+        case foregroundOnly(reasonKey: String)
+    }
+
+    func backgroundRunCapability(forSession sessionID: UUID) -> BackgroundRunCapability? {
+        guard let run = runState.allRuns.first(where: { $0.sessionID == sessionID }), run.isStreaming else { return nil }
+        if run.goalID != nil {
+            return .foregroundOnly(reasonKey: "daemon.blocker.goal")
         }
+        if run.engine?.hasRemoteMCPTools == true {
+            return .foregroundOnly(reasonKey: "daemon.blocker.remote_mcp")
+        }
+        if run.engine?.isAtRecoverableBoundary != true {
+            return .foregroundOnly(reasonKey: "daemon.blocker.tool_batch")
+        }
+        if pendingConfirmations[sessionID] != nil || pendingQuestions[sessionID] != nil {
+            return .foregroundOnly(reasonKey: "daemon.blocker.waiting_user")
+        }
+        return .handoffSupported
+    }
+
+    // A durably suspended card can be reviewed after restart. Never cancel
+    // a frozen claim as a local run, even when its record is uncertain.
+    var localQuitRuns: [ChatRunContext] {
+        runState.allRuns.filter { run in
+            !run.isHandingOff && (run.isStreaming || run.isFinishing || run.hasFinalResponse
+                || !run.suspensionPersisted || savingCounts[run.sessionID, default: 0] > 0
+                || persistFailuresBySession[run.sessionID] != nil || permissionWriteTasks[run.sessionID] != nil)
+        }
+    }
+
+    var hasLocalQuitWork: Bool {
+        !attachmentPreparations.isEmpty || !preparingGoalSessions.isEmpty || !localQuitRuns.isEmpty
+    }
+
+    var hasUnhandoffableRunningRuns: Bool {
+        if hasUncertainHandoffClaims || !attachmentPreparations.isEmpty || !preparingGoalSessions.isEmpty { return true }
+        let eligible = Set(handoffableRuns().map(\.id))
+        return localQuitRuns.contains { !eligible.contains($0.id) }
+    }
+
+    func stopLocalWorkForQuit() {
+        for preparation in attachmentPreparations.values { preparation.cancel() }
+        for run in localQuitRuns where !run.hasFinalResponse && !run.isFinishing {
+            requestStop(run: run)
+        }
+    }
+
+    /// 交接尝试后，未能写入交接记录的运行也需要列入停止确认。
+    func quitBlockerLines(includingRemainingRuns: Bool = false) -> [String] {
+        var lines: [String] = []
+        let spaceLabel = L.string(space.nameKey)
+        let eligible = Set(handoffableRuns().map(\.id))
+        if !attachmentPreparations.isEmpty {
+            lines.append("• [\(spaceLabel)] \(L.string("daemon.blocker.attachments"))")
+        }
+        if !preparingGoalSessions.isEmpty {
+            lines.append("• [\(spaceLabel)] \(L.string("daemon.blocker.goal"))")
+        }
+        for run in localQuitRuns where includingRemainingRuns || !eligible.contains(run.id) {
+            let title = sessions.first(where: { $0.id == run.sessionID })?.displayTitle ?? L.string("chat.new")
+            let reasonKey: String
+            if run.goalID != nil {
+                reasonKey = "daemon.blocker.goal"
+            } else if run.engine?.hasRemoteMCPTools == true {
+                reasonKey = "daemon.blocker.remote_mcp"
+            } else if run.isFinishing || savingCounts[run.sessionID, default: 0] > 0 {
+                reasonKey = "daemon.blocker.saving"
+            } else if run.engine?.isAtRecoverableBoundary != true {
+                reasonKey = "daemon.blocker.tool_batch"
+            } else {
+                reasonKey = "daemon.blocker.active"
+            }
+            lines.append("• [\(spaceLabel)] \(title) — \(L.string(reasonKey))")
+        }
+        return lines
     }
 
     /// 写移交文件并取消本地任务（App 退出路径由 ChatRunRegistry 调用）。
     /// A、B 同时运行时逐个按运行登记处移交，已执行的工具不会重跑；返回成功移交的轮数
     func handoffToDaemon() -> Int {
+        revokeForegroundInteractions()
         var count = 0
         // A previous create may have returned after an uncertain rename. The
         // same frozen record can be retried only after proving absence, or
@@ -62,11 +130,8 @@ extension ChatViewModel {
             let origin = DaemonRecordOrigin.space(pending.record.space)
             var presence = handoffStore.recordPresence(matching: pending.record, origin: origin)
             if case .absent = presence {
-                if handoffStore.createHandoffRecord(pending.record) {
-                    presence = handoffStore.recordPresence(matching: pending.record, origin: origin)
-                } else {
-                    presence = handoffStore.recordPresence(matching: pending.record, origin: origin)
-                }
+                _ = handoffStore.createHandoffRecord(pending.record)
+                presence = handoffStore.recordPresence(matching: pending.record, origin: origin)
             }
             guard case .valid = presence else { continue }
             uncertainHandoffs[sessionID] = nil
@@ -104,56 +169,28 @@ extension ChatViewModel {
                 settings: handoffSettings
             )
             record.restorationToken = sessions.first(where: { $0.id == run.sessionID })?.restorationToken
-            if !handoffStore.createHandoffRecord(record) {
-                switch handoffStore.recordPresence(matching: record, origin: .space(run.space)) {
-                case .absent:
-                    engine.releaseHandoffClaim(claim)
-                    continue
-                case .valid:
-                    // The atomic rename completed despite the reported error.
-                    break
-                case .uncertain:
-                    // Do not let a possibly written record race the local run.
-                    // Preserve the original file for inspection; do not replace
-                    // possibly corrupted evidence with a new record.
-                    HubLogger.shared.error("Daemon handoff record state is uncertain; local execution will stop")
-                    engine.commitHandoffClaim(claim)
-                    run.isHandingOff = true
-                    handedOffSessionIds.insert(run.sessionID)
-                    handedOffRecordIDs[run.sessionID] = record.id
-                    uncertainHandoffs[run.sessionID] = (run, record)
-                    sessionWriteGenerations[run.sessionID, default: 0] &+= 1
-                    run.streamBuffer = ""
-                    run.reasoningBuffer = ""
-                    run.task?.cancel()
-                    continue
-                }
-            } else if case .valid = handoffStore.recordPresence(matching: record, origin: .space(run.space)) {
-                // The returned success must still refer to this exact frozen
-                // generation; a concurrent replacement is not a handoff.
-            } else {
-                engine.commitHandoffClaim(claim)
-                run.isHandingOff = true
-                handedOffSessionIds.insert(run.sessionID)
-                handedOffRecordIDs[run.sessionID] = record.id
-                uncertainHandoffs[run.sessionID] = (run, record)
-                sessionWriteGenerations[run.sessionID, default: 0] &+= 1
-                run.streamBuffer = ""
-                run.reasoningBuffer = ""
-                run.task?.cancel()
+            let created = handoffStore.createHandoffRecord(record)
+            let presence = handoffStore.recordPresence(matching: record, origin: .space(run.space))
+            // Only a failed write with proven absence permits the local engine to continue.
+            if !created, case .absent = presence {
+                engine.releaseHandoffClaim(claim)
                 continue
             }
             engine.commitHandoffClaim(claim)
-            // 移交成功后立即释放本地运行槽。Daemon 的完成通知可能先于
-            // 取消回调到达；若仍保留 current，刷新会把权威写回误判为本地运行而跳过。
-            // 迟到的流事件和 catch 路径仍由 isHandingOff 拒绝写回。
             run.isHandingOff = true
             handedOffSessionIds.insert(run.sessionID)
             handedOffRecordIDs[run.sessionID] = record.id
             sessionWriteGenerations[run.sessionID, default: 0] &+= 1
-            run.streamBuffer = ""
-            run.reasoningBuffer = ""
+            run.discardPendingDeltas()
+            // Register an uncertain claim before cancellation can trigger local cleanup.
+            guard case .valid = presence else {
+                HubLogger.shared.error("Daemon handoff record state is uncertain; local execution will stop")
+                uncertainHandoffs[run.sessionID] = (run, record)
+                run.task?.cancel()
+                continue
+            }
             run.task?.cancel()
+            // Release the slot before a fast daemon completion can be mistaken for a local run.
             finishRun(run: run)
             count += 1
         }
@@ -217,52 +254,23 @@ extension ChatViewModel {
         let loadedIds = sessions.filter { $0.isMessagesLoaded && !protectsLocalState($0.id) }.map(\.id)
         var authoritativeReloads = Set(sessions.filter { !$0.isMessagesLoaded }.map(\.id))
         for id in loadedIds {
-            guard let initial = sessions.first(where: { $0.id == id }) else { continue }
             if id != activeSessionId {
                 if let index = sessions.firstIndex(where: { $0.id == id }), !protectsLocalState(id) {
-                    sessions[index].messages = []; sessions[index].isMessagesLoaded = false; sessions[index].messageOffset = 0
+                    unloadHistory(at: index)
                     authoritativeReloads.insert(id)
                 }
                 continue
             }
-            if let page = try? await sessionService.getMessagePage(id: id) {
-                // 重新定位：上面的 await 期间数组可能已经变化
-                guard let current = sessions.firstIndex(where: { $0.id == id }), !protectsLocalState(id), sessions[current].messages == initial.messages else { continue }
-                sessions[current].messages = page.messages
-                sessions[current].messageOffset = page.offset
-                sessions[current].restorationToken = page.restorationToken
-                sessions[current].messageLoadHealth = page.health
-                authoritativeReloads.insert(id)
-            }
-            // 后台写回后库内用量已是权威：清掉本会话本地实时快照，避免重复计入。
-            // 本会话仍在本地运行则保留（快照尚未落库，清掉会丢本轮累计）
-            if !isSessionRunning(id) { liveTokenUsageBySession[id] = nil }
-            // 后台停在确认/提问挂起上：恢复挂起卡（与 loadMessagesIfNeeded 同守卫——
-            // 本会话无运行/无内存挂起态时，库内快照才是权威来源）
-            let pending = try? await sessionService.getPendingSnapshots(id: id)
-            guard let current = sessions.firstIndex(where: { $0.id == id }) else { continue }
-            if let snapshot = pending?.confirmation,
-               pendingConfirmations[id] == nil, pendingQuestions[id] == nil,
-               !isSessionRunning(id), runState.current(for: id) == nil,
-               locate(snapshot.messageId) != nil {
-                sessions[current].pendingConfirmation = snapshot
-                pendingConfirmations[id] = PendingConfirmation(
-                    messageId: snapshot.messageId,
-                    toolName: snapshot.toolName,
-                    argumentsDisplay: snapshot.argumentsDisplay,
-                    changePreview: snapshot.changePreview,
-                    requirement: (snapshot.requirement ?? ConfirmationRequirement(kind: .normal, scope: .tool))
-                        .withAutoReviewReason("recovery_requires_confirmation")
-                )
-                recordRestoredConfirmation(sessionId: id)
-            }
-            if let snapshot = pending?.question,
-                pendingQuestions[id] == nil,
-                !isSessionRunning(id), runState.current(for: id) == nil,
-                locate(snapshot.messageId) != nil {
-                sessions[current].pendingQuestion = snapshot
-                pendingQuestions[id] = PendingQuestion(messageId: snapshot.messageId, form: snapshot.form)
-            }
+            guard let initial = session(id: id),
+                  let page = try? await sessionService.getMessagePage(id: id),
+                  let current = sessions.firstIndex(where: { $0.id == id }),
+                  sessions[current].isMessagesLoaded, !protectsLocalState(id),
+                  sessions[current].restorationToken == page.restorationToken,
+                  sessions[current].messages == initial.messages else { continue }
+            invalidateMessageLoad(id)
+            applyMessagePage(page, at: current)
+            authoritativeReloads.insert(id)
+            liveTokenUsageBySession[id] = nil
         }
         // Keep ownership until local message bytes are replaced by daemon data
         // or unloaded. Old save tasks retain the generation captured at enqueue.
@@ -291,7 +299,7 @@ extension ChatViewModel {
             autoReviewingSessionIds.remove(summary.id)
             stoppingSessionIds.remove(summary.id)
             sendQueue.removeAll(for: summary.id)
-            messageLoadGenerations[summary.id, default: 0] += 1
+            invalidateMessageLoad(summary.id)
             sessions[index] = summary
             tracePanelBySession[summary.id] = nil
         }

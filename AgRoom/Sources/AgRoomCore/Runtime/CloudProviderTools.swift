@@ -200,6 +200,7 @@ struct DiscoveryRetry: Codable, Sendable, Equatable {
 
 /// 多模态图片输入（原始字节 + MIME 类型；序列化时按协议转 base64/data-URI）
 public struct EngineImage: Sendable {
+    var transientObservation = false
     public let data: Data
     public let mimeType: String
 
@@ -211,6 +212,8 @@ public struct EngineImage: Sendable {
 
 /// 一次工具调用（参数以 JSON 字符串传递，避免 [String: Any] 的 Sendable 问题）
 public struct ToolCallRaw: Sendable, Equatable {
+    var isInteraction: Bool { name.hasPrefix("browser_") || name.hasPrefix("computer_") }
+    var traceArguments: String { isInteraction ? "{}" : argumentsJSON }
     public let id: String
     public let name: String
     public let argumentsJSON: String
@@ -304,23 +307,30 @@ public struct ChatReply: Sendable {
     }
 }
 
+private extension Character {
+    // Swift 把 CRLF 视为一个扩展字素，不能按两个 Character 删除。
+    var isToolMarkupNewline: Bool { self == "\n" || self == "\r\n" }
+}
+
 /// 检测模型把工具调用当正文输出的残缺标记。
 /// 只在“本次请求带了工具、但提供方没有返回任何 tool_calls”时使用；
 /// 跳过 Markdown 代码块，避免把正常的 XML 示例误判为未执行工具。
 enum ToolCallMarkupDetector {
     static func containsUnparsedToolCall(_ text: String) -> Bool {
         let body = strippingFencedCodeBlocks(text)
-        let hasToolCall = body.contains("<tool_call") || body.contains("</tool_call>")
+        let hasOpenToolCall = body.contains("<tool_call>")
+        let hasToolCall = hasOpenToolCall || body.contains("<tool_call") || body.contains("</tool_call>")
         let hasFunction = body.contains("<function=") || body.contains("</function>")
         let hasParameter = body.contains("<parameter=") || body.contains("</parameter>")
+        if hasOpenToolCall && body.contains("</tool_call>") { return true }
         if hasToolCall && (hasFunction || hasParameter) { return true }
         return hasFunction && hasParameter
     }
 
-    private static func strippingFencedCodeBlocks(_ text: String) -> String {
+    static func strippingFencedCodeBlocks(_ text: String) -> String {
         var output: [String] = []
         var inFence = false
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isToolMarkupNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("```") {
                 inFence.toggle()
@@ -329,6 +339,494 @@ enum ToolCallMarkupDetector {
             if !inFence { output.append(String(line)) }
         }
         return output.joined(separator: "\n")
+    }
+}
+
+/// 兼容本地推理引擎（MLX / Ollama / llama.cpp / LM Studio 等）未配置服务端 tool parser 时，
+/// 模型直接将 `<tool_call>...</tool_call>` 输出在正文中的场景。
+/// 支持两种主流模板：
+/// 1. Qwen3-Coder / Qwen3.5 / Qwen4 XML：`<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`
+/// 2. Qwen2.5 / Qwen3 / Hermes JSON：`<tool_call>{"name": "NAME", "arguments": {...}}</tool_call>`
+/// 严格 fail-closed：跳过 Markdown 代码块、工具名必须命中本次请求的白名单、若存在残缺/未知调用则返回 nil 交由上层抛 `.unparsedToolCall`。
+enum ToolCallMarkupParser {
+    struct ParsedReply: Sendable {
+        let cleanedText: String
+        let calls: [ToolCallRaw]
+    }
+
+    private static let openTag = "<tool_call>"
+    private static let closeTag = "</tool_call>"
+    private static let functionOpenPrefix = "<function="
+    private static let functionCloseTag = "</function>"
+
+    static func parse(text: String, requestedTools: [ToolDefinition]) throws -> ParsedReply? {
+        guard !requestedTools.isEmpty,
+              (text.contains(openTag) || text.contains(functionOpenPrefix)) else { return nil }
+        var toolsByName: [String: ToolDefinition] = [:]
+        toolsByName.reserveCapacity(requestedTools.count)
+        for tool in requestedTools {
+            toolsByName[tool.name] = tool
+        }
+
+        var cleaned = ""
+        var calls: [ToolCallRaw] = []
+        var cursor = text.startIndex
+        var inFence = false
+        var atLineStart = true
+
+        while cursor < text.endIndex {
+            let newline = text[cursor...].firstIndex(where: \.isToolMarkupNewline)
+            let line = text[cursor..<(newline ?? text.endIndex)]
+            let nextLine = newline.map { text.index(after: $0) } ?? text.endIndex
+            let fence = atLineStart && line.trimmingCharacters(in: .whitespaces).hasPrefix("```")
+            if fence { inFence.toggle() }
+            if fence || inFence {
+                cleaned += text[cursor..<nextLine]
+                cursor = nextLine
+                atLineStart = true
+                continue
+            }
+
+            if text[cursor...].hasPrefix(openTag) {
+                let bodyStart = text.index(cursor, offsetBy: openTag.count)
+                guard let closeRange = text[bodyStart...].range(of: closeTag) else {
+                    // 未闭合的 `<tool_call>`：fail-closed，不静默放行
+                    return nil
+                }
+                let body = String(text[bodyStart..<closeRange.lowerBound])
+                guard let blockCalls = try parseBlock(body, toolsByName: toolsByName, baseIndex: calls.count),
+                      !blockCalls.isEmpty else {
+                    return nil
+                }
+                calls.append(contentsOf: blockCalls)
+                if calls.count > LLMResponseLimits.toolCalls {
+                    throw LLMError.responseTooLarge
+                }
+                cursor = closeRange.upperBound
+                atLineStart = false
+                continue
+            }
+
+            if text[cursor...].hasPrefix(functionOpenPrefix) {
+                guard let fnCloseRange = text[cursor...].range(of: functionCloseTag) else {
+                    return nil
+                }
+                let block = String(text[cursor..<fnCloseRange.upperBound])
+                guard let blockCalls = try parseXMLFunctions(block, toolsByName: toolsByName, baseIndex: calls.count),
+                      !blockCalls.isEmpty else {
+                    return nil
+                }
+                calls.append(contentsOf: blockCalls)
+                if calls.count > LLMResponseLimits.toolCalls {
+                    throw LLMError.responseTooLarge
+                }
+                var nextCursor = fnCloseRange.upperBound
+                // 兼容服务端半解析吞掉 `<tool_call>` 却残留闭合 `</tool_call>` 的场景
+                var probe = nextCursor
+                skipWhitespace(in: text, cursor: &probe)
+                if probe < text.endIndex, text[probe...].hasPrefix(closeTag) {
+                    nextCursor = text.index(probe, offsetBy: closeTag.count)
+                }
+                cursor = nextCursor
+                atLineStart = false
+                continue
+            }
+
+            // 推进到下一个 `<tool_call>` / `<function=` 或下一行起点，保持行首围栏判断准确
+            let nextOpen = line.range(of: openTag)?.lowerBound ?? line.endIndex
+            let nextFunction = line.range(of: functionOpenPrefix)?.lowerBound ?? line.endIndex
+            let nextMarker = min(nextOpen, nextFunction)
+            if nextMarker < line.endIndex {
+                cleaned += text[cursor..<nextMarker]
+                cursor = nextMarker
+                atLineStart = false
+            } else {
+                cleaned += text[cursor..<nextLine]
+                cursor = nextLine
+                atLineStart = true
+            }
+        }
+
+        guard !calls.isEmpty else { return nil }
+        let trimmedText = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 若移除合法块后正文中仍残留未闭合/孤立的工具调用标签，整体按 fail-closed 失败
+        guard !ToolCallMarkupDetector.containsUnparsedToolCall(trimmedText) else { return nil }
+        return ParsedReply(cleanedText: trimmedText, calls: calls)
+    }
+
+    /// 返回脱敏的失败诊断原因（不记录参数值与用户正文），用于日志定位本地模型工具模板问题。
+    static func diagnoseFailure(text: String, requestedTools: [ToolDefinition]) -> String {
+        let body = ToolCallMarkupDetector.strippingFencedCodeBlocks(text)
+        if body.contains(openTag) && !body.contains(closeTag) { return "unclosed_tool_call" }
+        if body.contains(functionOpenPrefix) && !body.contains(functionCloseTag) { return "unclosed_function" }
+        if body.contains("<parameter=") && !body.contains("</parameter>") { return "unclosed_parameter" }
+        let allowed = Set(requestedTools.map(\.name))
+        var unknownNames: [String] = []
+        var search = body.startIndex
+        while let range = body[search...].range(of: functionOpenPrefix) {
+            let nameStart = range.upperBound
+            guard let nameEnd = body[nameStart...].firstIndex(of: ">") else { return "malformed_function_tag" }
+            let name = body[nameStart..<nameEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty, !allowed.contains(name) {
+                let safe = String(name.prefix(48).map { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "." ? $0 : "?" })
+                if !unknownNames.contains(safe) { unknownNames.append(safe) }
+            }
+            search = body.index(after: nameEnd)
+        }
+        if !unknownNames.isEmpty {
+            return "unknown_tool(\(unknownNames.prefix(3).joined(separator: ",")))"
+        }
+        if let openRange = body.range(of: openTag),
+           let closeRange = body[openRange.upperBound...].range(of: closeTag) {
+            let inner = body[openRange.upperBound..<closeRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            if inner.isEmpty { return "empty_tool_call_block" }
+            if inner.hasPrefix("{") || inner.hasPrefix("[") {
+                guard let data = inner.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) else {
+                    return "invalid_json_call"
+                }
+                if let dict = json as? [String: Any], let name = dict["name"] as? String, !allowed.contains(name) {
+                    let safe = String(name.prefix(48).map { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "." ? $0 : "?" })
+                    return "unknown_json_tool(\(safe))"
+                }
+                return "invalid_json_call_schema"
+            }
+        }
+        return "dangling_or_malformed_markup"
+    }
+
+    private static func parseBlock(
+        _ body: String,
+        toolsByName: [String: ToolDefinition],
+        baseIndex: Int
+    ) throws -> [ToolCallRaw]? {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("<function=") {
+            return try parseXMLFunctions(trimmed, toolsByName: toolsByName, baseIndex: baseIndex)
+        }
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+            return try parseJSONCalls(trimmed, toolsByName: toolsByName, baseIndex: baseIndex)
+        }
+        return nil
+    }
+
+    private static func parseXMLFunctions(
+        _ body: String,
+        toolsByName: [String: ToolDefinition],
+        baseIndex: Int
+    ) throws -> [ToolCallRaw]? {
+        let fnPrefix = "<function="
+        let fnClose = "</function>"
+        let paramPrefix = "<parameter="
+        let paramClose = "</parameter>"
+
+        var calls: [ToolCallRaw] = []
+        var cursor = body.startIndex
+
+        while cursor < body.endIndex {
+            skipWhitespace(in: body, cursor: &cursor)
+            guard cursor < body.endIndex else { break }
+            guard body[cursor...].hasPrefix(fnPrefix) else { return nil }
+            let nameStart = body.index(cursor, offsetBy: fnPrefix.count)
+            guard let nameEnd = body[nameStart...].firstIndex(of: ">") else { return nil }
+            let name = body[nameStart..<nameEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, let tool = toolsByName[name] else { return nil }
+
+            let expectedTypes = propertyTypes(for: tool)
+            var arguments: [String: Any] = [:]
+            cursor = body.index(after: nameEnd)
+
+            var closedFunction = false
+            while cursor < body.endIndex {
+                skipWhitespace(in: body, cursor: &cursor)
+                guard cursor < body.endIndex else { break }
+                if body[cursor...].hasPrefix(fnClose) {
+                    cursor = body.index(cursor, offsetBy: fnClose.count)
+                    closedFunction = true
+                    break
+                }
+                guard body[cursor...].hasPrefix(paramPrefix) else { return nil }
+                let paramNameStart = body.index(cursor, offsetBy: paramPrefix.count)
+                guard let paramNameEnd = body[paramNameStart...].firstIndex(of: ">") else { return nil }
+                let paramName = body[paramNameStart..<paramNameEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !paramName.isEmpty else { return nil }
+                let valueStart = body.index(after: paramNameEnd)
+                guard let paramCloseRange = body[valueStart...].range(of: paramClose) else { return nil }
+                let rawValue = stripSingleEdgeNewlines(String(body[valueStart..<paramCloseRange.lowerBound]))
+                arguments[paramName] = coerceParameterValue(rawValue, expectedTypes: expectedTypes[paramName])
+                cursor = paramCloseRange.upperBound
+            }
+
+            guard closedFunction else { return nil }
+            let data = try JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])
+            guard let argumentsJSON = String(data: data, encoding: .utf8) else { return nil }
+            try LLMResponseLimits.check(argumentsJSON, limit: LLMResponseLimits.argumentBytes)
+            let callIndex = baseIndex + calls.count + 1
+            calls.append(ToolCallRaw(
+                id: "call_local_\(callIndex)_\(UUID().uuidString.prefix(8))",
+                name: name,
+                argumentsJSON: argumentsJSON
+            ))
+        }
+
+        return calls.isEmpty ? nil : calls
+    }
+
+    private static func parseJSONCalls(
+        _ body: String,
+        toolsByName: [String: ToolDefinition],
+        baseIndex: Int
+    ) throws -> [ToolCallRaw]? {
+        guard let data = body.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) else {
+            return nil
+        }
+        let objects: [[String: Any]]
+        if let single = raw as? [String: Any] {
+            objects = [single]
+        } else if let array = raw as? [[String: Any]] {
+            objects = array
+        } else {
+            return nil
+        }
+
+        var calls: [ToolCallRaw] = []
+        for obj in objects {
+            guard let rawName = obj["name"] as? String else { return nil }
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, toolsByName[name] != nil else { return nil }
+
+            let rawArgs = obj["arguments"] ?? obj["parameters"]
+            let argumentsJSON: String
+            if rawArgs == nil || rawArgs is NSNull {
+                argumentsJSON = "{}"
+            } else if let dict = rawArgs as? [String: Any] {
+                let encoded = try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
+                guard let text = String(data: encoded, encoding: .utf8) else { return nil }
+                argumentsJSON = text
+            } else if let text = rawArgs as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    argumentsJSON = "{}"
+                } else {
+                    guard let argData = trimmed.data(using: .utf8),
+                          (try? JSONSerialization.jsonObject(with: argData)) != nil else {
+                        return nil
+                    }
+                    argumentsJSON = trimmed
+                }
+            } else {
+                return nil
+            }
+
+            try LLMResponseLimits.check(argumentsJSON, limit: LLMResponseLimits.argumentBytes)
+            let callIndex = baseIndex + calls.count + 1
+            let explicitID = (obj["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let callID = (explicitID?.isEmpty == false) ? explicitID! : "call_local_\(callIndex)_\(UUID().uuidString.prefix(8))"
+            calls.append(ToolCallRaw(id: callID, name: name, argumentsJSON: argumentsJSON))
+        }
+
+        return calls.isEmpty ? nil : calls
+    }
+
+    private static func skipWhitespace(in text: String, cursor: inout String.Index) {
+        while cursor < text.endIndex, text[cursor].isWhitespace {
+            cursor = text.index(after: cursor)
+        }
+    }
+
+    /// XML 模板通常在 `<parameter=k>\nvalue\n</parameter>` 首尾各放一个排版换行；
+    /// 仅剥离至多一个首换行与一个尾换行，保留多行代码或文本内部的真实换行。
+    private static func stripSingleEdgeNewlines(_ value: String) -> String {
+        var result = value[...]
+        if result.first?.isToolMarkupNewline == true { result.removeFirst() }
+        if result.last?.isToolMarkupNewline == true { result.removeLast() }
+        return String(result)
+    }
+
+    private static func propertyTypes(for tool: ToolDefinition) -> [String: Set<String>] {
+        guard let data = tool.parametersSchemaJSON.data(using: .utf8),
+              let schema = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let properties = schema["properties"] as? [String: [String: Any]] else {
+            return [:]
+        }
+        var result: [String: Set<String>] = [:]
+        for (key, prop) in properties {
+            var types: Set<String> = []
+            if let single = prop["type"] as? String {
+                types.insert(single)
+            } else if let list = prop["type"] as? [String] {
+                types.formUnion(list)
+            }
+            if !types.isEmpty { result[key] = types }
+        }
+        return result
+    }
+
+    private static func coerceParameterValue(_ raw: String, expectedTypes: Set<String>?) -> Any {
+        guard let expectedTypes, !expectedTypes.isEmpty else { return raw }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if expectedTypes.contains("null"), trimmed == "null" {
+            return NSNull()
+        }
+        if expectedTypes.contains("boolean") {
+            if trimmed.lowercased() == "true" { return true }
+            if trimmed.lowercased() == "false" { return false }
+        }
+        if expectedTypes.contains("integer"), let intValue = Int(trimmed) {
+            return intValue
+        }
+        if expectedTypes.contains("number") {
+            if let intValue = Int(trimmed) { return intValue }
+            if let doubleValue = Double(trimmed), doubleValue.isFinite { return doubleValue }
+        }
+        if expectedTypes.contains("array") || expectedTypes.contains("object"),
+           let data = trimmed.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) {
+            if expectedTypes.contains("array"), parsed is [Any] { return parsed }
+            if expectedTypes.contains("object"), parsed is [String: Any] { return parsed }
+        }
+        return raw
+    }
+}
+
+/// 流式正文过滤器：在请求携带工具时，拦截模型以纯文本吐出的 `<tool_call>...</tool_call>`，
+/// 避免原始 XML/JSON 标记刷到聊天气泡里；同时保留 Markdown 代码块里的示例与普通正文。
+struct ToolCallStreamFilter: Sendable {
+    private enum ActiveMarkup: Sendable { case toolCall, bareFunction }
+
+    private static let openTag = "<tool_call>"
+    private static let closeTag = "</tool_call>"
+    private static let functionOpenPrefix = "<function="
+    private static let functionCloseTag = "</function>"
+
+    private var pending = ""
+    private var activeMarkup: ActiveMarkup?
+    private var consumeTrailingToolCallClose = false
+    private var skipMarkupNewline = false
+    private var inFence = false
+    private var atLineStart = true
+
+    mutating func consume(_ chunk: String) -> String {
+        guard !chunk.isEmpty else { return "" }
+        // 只跨分片保留尚不能判定的后缀。消费长回复时移动切片起点，避免逐行搬移剩余正文。
+        var buffer = chunk[...]
+        if !pending.isEmpty {
+            pending += chunk
+            buffer = pending[...]
+            pending = ""
+        }
+        var output = ""
+        while !buffer.isEmpty {
+            if let markup = activeMarkup {
+                let endTag = markup == .toolCall ? Self.closeTag : Self.functionCloseTag
+                guard let close = buffer.range(of: endTag) else {
+                    buffer = buffer.suffix(Self.trailingPrefixLength(of: buffer, matching: endTag))
+                    break
+                }
+                buffer = buffer[close.upperBound...]
+                activeMarkup = nil
+                consumeTrailingToolCallClose = markup == .bareFunction
+                skipMarkupNewline = true
+                atLineStart = true
+                continue
+            }
+
+            if consumeTrailingToolCallClose {
+                let trimmed = buffer.drop(while: { $0.isWhitespace })
+                if trimmed.isEmpty { break }
+                if trimmed.hasPrefix(Self.closeTag) {
+                    buffer = trimmed.dropFirst(Self.closeTag.count)
+                } else if Self.closeTag.hasPrefix(trimmed) {
+                    break
+                }
+                consumeTrailingToolCallClose = false
+            }
+
+            if skipMarkupNewline {
+                // 标签与换行可能分属不同分片，单独的 CR 要等下一片才能判断。
+                if buffer.isEmpty || buffer == "\r" { break }
+                skipMarkupNewline = false
+                if buffer.first?.isToolMarkupNewline == true {
+                    buffer.removeFirst()
+                    continue
+                }
+            }
+
+            let newline = buffer.firstIndex(where: \.isToolMarkupNewline)
+            let line = buffer[..<(newline ?? buffer.endIndex)]
+            let next = newline.map { buffer.index(after: $0) } ?? buffer.endIndex
+            if atLineStart, newline == nil, Self.couldBeFencePrefix(line) { break }
+            let fence = atLineStart && line.trimmingCharacters(in: .whitespaces).hasPrefix("```")
+            if fence { inFence.toggle() }
+            if fence || inFence {
+                output += buffer[..<next]
+                buffer = buffer[next...]
+                atLineStart = newline != nil
+                continue
+            }
+
+            if let (opening, markup) = Self.firstOpening(in: line) {
+                output += buffer[..<opening.lowerBound]
+                buffer = buffer[opening.upperBound...]
+                activeMarkup = markup
+                atLineStart = false
+                continue
+            }
+
+            if newline != nil {
+                output += buffer[..<next]
+                buffer = buffer[next...]
+                atLineStart = true
+                continue
+            }
+
+            let keep = max(
+                Self.trailingPrefixLength(of: buffer, matching: Self.openTag),
+                Self.trailingPrefixLength(of: buffer, matching: Self.functionOpenPrefix)
+            )
+            let emitEnd = buffer.index(buffer.endIndex, offsetBy: -keep)
+            if emitEnd != buffer.startIndex {
+                output += buffer[..<emitEnd]
+                buffer = buffer[emitEnd...]
+                atLineStart = false
+            }
+            break
+        }
+        pending = String(buffer)
+        return output
+    }
+
+    mutating func finish() -> String {
+        defer { self = Self() }
+        guard activeMarkup == nil else { return "" }
+        if consumeTrailingToolCallClose {
+            let trimmed = pending.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed == Self.closeTag { return "" }
+        }
+        return pending
+    }
+
+    private static func firstOpening(in line: Substring) -> (Range<String.Index>, ActiveMarkup)? {
+        switch (line.range(of: openTag), line.range(of: functionOpenPrefix)) {
+        case let (a?, b?): return a.lowerBound <= b.lowerBound ? (a, .toolCall) : (b, .bareFunction)
+        case let (a?, nil): return (a, .toolCall)
+        case let (nil, b?): return (b, .bareFunction)
+        case (nil, nil): return nil
+        }
+    }
+
+    private static func couldBeFencePrefix(_ text: Substring) -> Bool {
+        let stripped = text.drop(while: { $0 == " " || $0 == "\t" })
+        return stripped.isEmpty || stripped == "`" || stripped == "``"
+    }
+
+    private static func trailingPrefixLength(of text: Substring, matching tag: String) -> Int {
+        // 所有模板标记只在起始位置含有 '<'。
+        guard let start = text.suffix(tag.count - 1).lastIndex(of: "<") else { return 0 }
+        let suffix = text[start...]
+        return tag.hasPrefix(suffix) ? suffix.count : 0
     }
 }
 
@@ -404,7 +902,7 @@ extension CloudProvider {
         defer { Task { await ProviderConcurrencyGate.shared.release(ticket) } }
         let request = try buildChatRequest(messages: messages, tools: tools, config: config, stream: false, omitTemperature: omitTemperature)
         let progress = ProviderUsageProgress()
-        return try await withUsage(model: config.modelName, progress: progress) {
+        return try await withUsage(request: request, model: config.modelName, progress: progress) {
             let (data, response) = try await boundedData(for: request)
 
             guard let httpResponse = response as? HTTPURLResponse else {
@@ -441,7 +939,7 @@ extension CloudProvider {
             switch wireProtocol(for: config) {
             case .responses: reply = try parseResponsesReply(json)
             case .anthropicMessages: reply = try parseAnthropicReply(json)
-            case .chatCompletions: reply = try parseOpenAIReply(json)
+            case .chatCompletions: reply = try parseOpenAIReply(json, requestedTools: tools)
             }
             try LLMResponseLimits.validate(reply)
             await ProviderConcurrencyGate.shared.recordSuccess(providerKey)
@@ -499,7 +997,7 @@ extension CloudProvider {
         defer { onUsage?(progress.snapshot) }
         let generation = onGenerationMetrics.map { StreamGenerationTracker(onMetrics: $0) }
         defer { generation?.finish(outputTokens: progress.snapshot.output) }
-        return try await withUsage(model: config.modelName, progress: progress) {
+        return try await withUsage(request: request, model: config.modelName, progress: progress) {
             let (bytes, response) = try await responseBytes(for: request)
             defer { bytes.task.cancel() }
 
@@ -552,7 +1050,7 @@ extension CloudProvider {
                         onDelta: onDelta,
                         onReasoningDelta: onReasoningDelta,
                         monitor: monitor,
-                        toolsWereRequested: !tools.isEmpty,
+                        requestedTools: tools,
                         usageProgress: progress,
                         generation: generation
                     )
@@ -571,21 +1069,19 @@ extension CloudProvider {
     /// 静默超过该阈值几乎必然是断连（NAT 超时/网络切换/服务端挂起）
     static let streamStallThreshold: TimeInterval = 600
 
-    /// 看门狗巡检间隔（30s 一拍；阈值到达即触发，精度不受间隔影响过大）
-    private static let stallWatchdogTick: UInt64 = 30_000_000_000
+    private static let stallWatchdogTick: Duration = .seconds(30)
 
-    /// 流式活动监视：解析任务每收到一行 SSE 调 touch()，看门狗周期巡检静默时长。
-    /// NSLock 保护（行级高频小临界区）
+    /// 以连续时钟衡量静默时长，系统校时不会触发误报或推迟断连检测。
     final class StreamActivityMonitor: @unchecked Sendable {
         private let lock = NSLock()
-        private var lastActivity = Date()
+        private var lastActivity = ContinuousClock.now
 
-        func touch() {
-            lock.withLock { lastActivity = Date() }
+        func touch(at now: ContinuousClock.Instant = .now) {
+            lock.withLock { lastActivity = max(lastActivity, now) }
         }
 
-        func idleSeconds() -> TimeInterval {
-            lock.withLock { Date().timeIntervalSince(lastActivity) }
+        func isStalled(at now: ContinuousClock.Instant = .now) -> Bool {
+            lock.withLock { now - lastActivity > .seconds(CloudProvider.streamStallThreshold) }
         }
     }
 
@@ -601,8 +1097,8 @@ extension CloudProvider {
             }
             group.addTask {
                 while true {
-                    try await Task.sleep(nanoseconds: Self.stallWatchdogTick)
-                    if monitor.idleSeconds() > Self.streamStallThreshold {
+                    try await Task.sleep(for: Self.stallWatchdogTick)
+                    if monitor.isStalled() {
                         throw LLMError.streamStalled(seconds: Int(Self.streamStallThreshold))
                     }
                 }
@@ -621,7 +1117,7 @@ extension CloudProvider {
         onDelta: @Sendable (String) -> Void,
         onReasoningDelta: (@Sendable (String) -> Void)? = nil,
         monitor: StreamActivityMonitor,
-        toolsWereRequested: Bool,
+        requestedTools: [ToolDefinition],
         usageProgress: ProviderUsageProgress,
         generation: StreamGenerationTracker? = nil
     ) async throws -> ChatReply {
@@ -631,6 +1127,7 @@ extension CloudProvider {
             var arguments = ""
         }
         var text = ""
+        var streamFilter = requestedTools.isEmpty ? nil : ToolCallStreamFilter()
         // 推理模型的思考增量（DeepSeek/GLM/Qwen 等走 reasoning_content，OpenRouter 系走 reasoning）。
         // 只走专用 onReasoningDelta 通道外发（如技能生成面板），不混入 onDelta 正文——
         // 聊天引擎共用此流，正文必须保持干净；正文为空时仍兜底为文本——
@@ -643,6 +1140,16 @@ extension CloudProvider {
         // 完成标记：OpenAI 兼容协议以 `data: [DONE]` 或非空 finish_reason 表示正常结束。
         // 两者皆无即连接在协议完成前被关闭（异常 EOF），不得当作成功返回
         var sawDone = false
+
+        func emitContentDelta(_ chunk: String) {
+            guard !chunk.isEmpty else { return }
+            if streamFilter != nil {
+                let visible = streamFilter!.consume(chunk)
+                if !visible.isEmpty { onDelta(visible) }
+            } else {
+                onDelta(chunk)
+            }
+        }
 
         // 增量可能停在组合字符或 emoji 序列中间，按 UTF-8 前缀去重而非完整 Character 数。
         func snapshotSuffix(_ value: String, after prefix: String) -> String? {
@@ -659,11 +1166,12 @@ extension CloudProvider {
                 // 丢弃损坏事件可能只留下 finish_reason，或错误执行同批中的其余调用。
                 throw LLMError.responseParsingFailed(reason: "Invalid Chat Completions stream event")
             }
-            // SSE error 事件：部分网关在流中返回 {"error": {...}}（限流/过载等），
-            // 必须在解析正文前识别，否则会被下面的 choices 守卫静默跳过
+            // SSE error 事件：部分网关在流中返回 {"error": {...}}（限流/过载/瞬时模型空输出等），
+            // 必须在解析正文前识别，否则会被下面的 choices 守卫静默跳过；同时提取结构化错误分类以供有限退避重试。
             if let error = json["error"] as? [String: Any] {
                 let message = (error["message"] as? String) ?? "stream returned an error event"
-                throw LLMError.networkError(statusCode: -1, message: message)
+                let status = Self.streamErrorStatusCode(errorObject: error, message: message)
+                throw LLMError.networkError(statusCode: status, message: message)
             }
             usageProgress.observe(json, anthropic: false)
             guard let choices = json["choices"] as? [[String: Any]],
@@ -691,7 +1199,7 @@ extension CloudProvider {
                 text += content
                 try LLMResponseLimits.check(text)
                 generation?.observe(content)
-                onDelta(content)
+                emitContentDelta(content)
             }
             if let value = delta["tool_calls"], !(value is NSNull) {
                 guard let fragments = value as? [[String: Any]] else {
@@ -742,7 +1250,7 @@ extension CloudProvider {
                     }
                     text = content
                     try LLMResponseLimits.check(text)
-                    if !tail.isEmpty { generation?.observe(tail); onDelta(tail) }
+                    if !tail.isEmpty { generation?.observe(tail); emitContentDelta(tail) }
                 }
                 if let reasoning = (message["reasoning_content"] as? String) ?? (message["reasoning"] as? String) {
                     guard let tail = snapshotSuffix(reasoning, after: reasoningText) else {
@@ -829,14 +1337,22 @@ extension CloudProvider {
             text = reasoningText
             usedReasoningBackfill = true
         }
-        if toolsWereRequested, calls.isEmpty,
-           ToolCallMarkupDetector.containsUnparsedToolCall(text)
-            || ToolCallMarkupDetector.containsUnparsedToolCall(reasoningText) {
-            throw LLMError.unparsedToolCall
+        var finalCalls = calls
+        try Self.resolveFallbackToolCalls(
+            text: &text,
+            reasoningText: &reasoningText,
+            usedReasoningBackfill: &usedReasoningBackfill,
+            calls: &finalCalls,
+            finishReason: &finishReason,
+            requestedTools: requestedTools,
+            streaming: true
+        )
+        if let remaining = streamFilter?.finish(), !remaining.isEmpty {
+            onDelta(remaining)
         }
         return ChatReply(
             text: text,
-            toolCalls: calls,
+            toolCalls: finalCalls,
             promptTokens: usageProgress.snapshot.input,
             completionTokens: usageProgress.snapshot.output,
             finishReason: finishReason,
@@ -922,10 +1438,11 @@ extension CloudProvider {
             usageProgress.observe(json, anthropic: true)
             switch type {
             case "error":
-                // Anthropic 在流中通过 error 事件报告过载/服务端错误；抛出以便上层决定是否退避
+                // Anthropic 在流中通过 error 事件报告过载/服务端错误；保留可重试状态码以便上层退避
                 let errorObject = json["error"] as? [String: Any]
                 let message = (errorObject?["message"] as? String) ?? "stream returned an error event"
-                throw LLMError.networkError(statusCode: -1, message: message)
+                let status = Self.streamErrorStatusCode(errorObject: errorObject, message: message)
+                throw LLMError.networkError(statusCode: status, message: message)
             case "message_start":
                 break // Usage is merged before dispatching this event.
             case "content_block_start":
@@ -1109,6 +1626,12 @@ extension CloudProvider {
             if config.requestToolChoiceNone == true {
                 if isAnthropic { body["tool_choice"] = ["type": "none"] }
                 else { body["tool_choice"] = "none" }
+            } else if let name = config.requestForcedTool, tools.contains(where: { $0.name == name }) {
+                // Do not assume an arbitrary OpenAI-compatible gateway supports named tool_choice.
+                if isAnthropic, body["thinking"] == nil { body["tool_choice"] = ["type": "tool", "name": name] }
+                else if !isAnthropic, URL(string: endpoint)?.host?.lowercased() == "api.openai.com" {
+                    body["tool_choice"] = ["type": "function", "function": ["name": name]] as [String: Any]
+                }
             }
         }
 
@@ -1302,7 +1825,62 @@ extension CloudProvider {
 
     // MARK: - Response Parsing
 
-    private func parseOpenAIReply(_ json: [String: Any]) throws -> ChatReply {
+    /// 当 OpenAI 兼容端点未返回标准 `tool_calls` 时，从正文（或正文为空时的推理通道）兜底解析工具调用标记；
+    /// 若正文已有正常回答，仅推理文本提及工具标签不误判为未解析工具调用；fail-closed 前输出脱敏诊断日志。
+    private static func resolveFallbackToolCalls(
+        text: inout String,
+        reasoningText: inout String,
+        usedReasoningBackfill: inout Bool,
+        calls: inout [ToolCallRaw],
+        finishReason: inout String?,
+        requestedTools: [ToolDefinition],
+        streaming: Bool
+    ) throws {
+        guard !requestedTools.isEmpty, calls.isEmpty else { return }
+        if !usedReasoningBackfill {
+            if let parsed = try ToolCallMarkupParser.parse(text: text, requestedTools: requestedTools) {
+                text = parsed.cleanedText
+                calls = parsed.calls
+                if finishReason == nil || finishReason == "stop" {
+                    finishReason = "tool_calls"
+                }
+                return
+            }
+            if ToolCallMarkupDetector.containsUnparsedToolCall(text) {
+                let reason = ToolCallMarkupParser.diagnoseFailure(text: text, requestedTools: requestedTools)
+                HubLogger.shared.warning(
+                    "Unparsed tool call rejected (mode=\(streaming ? "stream" : "non-stream"), source=content, "
+                        + "finishReason=\(finishReason ?? "nil"), reason=\(reason), "
+                        + "contentChars=\(text.count), reasoningChars=\(reasoningText.count), "
+                        + "requestedTools=\(requestedTools.count))"
+                )
+                throw LLMError.unparsedToolCall
+            }
+        } else {
+            if let parsed = try ToolCallMarkupParser.parse(text: reasoningText, requestedTools: requestedTools) {
+                reasoningText = parsed.cleanedText
+                text = ""
+                usedReasoningBackfill = false
+                calls = parsed.calls
+                if finishReason == nil || finishReason == "stop" {
+                    finishReason = "tool_calls"
+                }
+                return
+            }
+            if ToolCallMarkupDetector.containsUnparsedToolCall(reasoningText) {
+                let reason = ToolCallMarkupParser.diagnoseFailure(text: reasoningText, requestedTools: requestedTools)
+                HubLogger.shared.warning(
+                    "Unparsed tool call rejected (mode=\(streaming ? "stream" : "non-stream"), source=reasoning, "
+                        + "finishReason=\(finishReason ?? "nil"), reason=\(reason), "
+                        + "contentChars=0, reasoningChars=\(reasoningText.count), "
+                        + "requestedTools=\(requestedTools.count))"
+                )
+                throw LLMError.unparsedToolCall
+            }
+        }
+    }
+
+    private func parseOpenAIReply(_ json: [String: Any], requestedTools: [ToolDefinition]) throws -> ChatReply {
         guard let choices = json["choices"] as? [[String: Any]],
               let message = choices.first?["message"] as? [String: Any] else {
             return ChatReply(text: "", toolCalls: [])
@@ -1310,8 +1888,9 @@ extension CloudProvider {
         let content = message["content"] as? String ?? ""
         // 兜底：推理模型耗尽补全预算时 content 为 null，思考内容在 reasoning_content / reasoning
         let reasoning = (message["reasoning_content"] as? String) ?? (message["reasoning"] as? String) ?? ""
-        let usedBackfill = content.isEmpty && !reasoning.isEmpty
-        let text = usedBackfill ? reasoning : content
+        var reasoningText = reasoning
+        var usedBackfill = content.isEmpty && !reasoningText.isEmpty
+        var text = usedBackfill ? reasoningText : content
         var calls: [ToolCallRaw] = []
         if let toolCalls = message["tool_calls"] as? [[String: Any]] {
             for call in toolCalls {
@@ -1324,14 +1903,24 @@ extension CloudProvider {
                 ))
             }
         }
+        var finishReason = choices.first?["finish_reason"] as? String
+        try Self.resolveFallbackToolCalls(
+            text: &text,
+            reasoningText: &reasoningText,
+            usedReasoningBackfill: &usedBackfill,
+            calls: &calls,
+            finishReason: &finishReason,
+            requestedTools: requestedTools,
+            streaming: false
+        )
         let usage = json["usage"] as? [String: Any]
         return ChatReply(
             text: text,
             toolCalls: calls,
             promptTokens: usage?["prompt_tokens"] as? Int,
             completionTokens: usage?["completion_tokens"] as? Int,
-            finishReason: choices.first?["finish_reason"] as? String,
-            reasoning: reasoning.isEmpty ? nil : reasoning,
+            finishReason: finishReason,
+            reasoning: reasoningText.isEmpty ? nil : reasoningText,
             textUsedReasoningBackfill: usedBackfill,
             usage: {
                 var result = ProviderTokenUsage.decode(usage, anthropic: isAnthropic)
@@ -1390,5 +1979,46 @@ extension CloudProvider {
             continuation: EngineContinuation(anthropicBlocksJSON:
                 String(decoding: try JSONSerialization.data(withJSONObject: blocks), as: UTF8.self))
         )
+    }
+
+    /// 将 SSE 流内 `error` 事件归类为可重试状态码（429 / 5xx），其余一律保持 -1（既不盲目重试也不触发 400/422 参数自适应）。
+    static func streamErrorStatusCode(errorObject: [String: Any]?, message: String) -> Int {
+        for key in ["status", "http_status", "status_code", "code"] {
+            if let value = errorObject?[key] as? Int, value == 429 || (500...599).contains(value) {
+                return value
+            }
+            if let text = errorObject?[key] as? String, let value = Int(text),
+               value == 429 || (500...599).contains(value) {
+                return value
+            }
+        }
+        let type = (errorObject?["type"] as? String ?? "").lowercased()
+        let code = (errorObject?["code"] as? String ?? "").lowercased()
+        let tag = type + " " + code
+        if tag.contains("invalid_request") || tag.contains("authentication") || tag.contains("permission")
+            || tag.contains("forbidden") || tag.contains("not_found") || tag.contains("invalid_api_key") {
+            return -1
+        }
+        if tag.contains("rate_limit") || tag.contains("too_many_requests") { return 429 }
+        if tag.contains("overloaded") || tag.contains("service_unavailable") || tag.contains("capacity") { return 503 }
+        if tag.contains("server_error") || tag.contains("api_error") || tag.contains("internal_error")
+            || tag.contains("model_error") || tag.contains("model_output_error") {
+            return 500
+        }
+        let lower = message.lowercased()
+        if lower.contains("invalid api key") || lower.contains("unauthorized") || lower.contains("forbidden") {
+            return -1
+        }
+        if lower.contains("rate limit") || lower.contains("too many requests") { return 429 }
+        if lower.contains("overloaded") || lower.contains("temporarily unavailable") || lower.contains("service unavailable") {
+            return 503
+        }
+        if lower.contains("model output must contain either output text or tool calls")
+            || (lower.contains("model output error") && lower.contains("try again"))
+            || lower.contains("internal server error")
+            || lower.contains("server error") {
+            return 500
+        }
+        return -1
     }
 }

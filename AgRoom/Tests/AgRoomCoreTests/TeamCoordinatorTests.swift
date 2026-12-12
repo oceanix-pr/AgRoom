@@ -1158,37 +1158,52 @@ struct ProviderConcurrencyGateTests {
 
 @Suite("TeamProgressCenter")
 struct TeamProgressCenterTests {
+    @Test("A view receives the current snapshot immediately; the stream ends on clear or view cancellation")
+    func observeProgress() async {
+        let center = TeamProgressCenter(), run = TeamProgressCenter.Run(space: .work, taskID: UUID()), stage = UUID()
+        await center.begin(run, stage: stage, title: "Stage", agent: "Member")
+        let (observations, channel) = AsyncStream<[TeamProgressEntry]>.makeStream()
+        let view = Task {
+            await center.observe(run) { snapshot in channel.yield(snapshot) }
+            channel.finish()
+        }
+        defer { view.cancel(); channel.finish() }
+        var iterator = observations.makeAsyncIterator()
+        let initial = await iterator.next()
+        #expect(initial?.first?.toolName == "starting")
+        await center.record(run, stage: stage, tool: "read", succeeded: true, duration: 0, at: Date())
+        let latest = await iterator.next()
+        #expect(latest?.first?.toolName == "read")
+        await center.clear(run)
+        let cleared = await iterator.next(), end = await iterator.next()
+        #expect(cleared?.isEmpty == true && end == nil)
+        await view.value
+
+        let other = Task { await center.observe(run) { _ in } }
+        other.cancel()
+        await other.value
+    }
+
     @Test("updates per-subtask progress and clears with the task")
     func updatesProgress() async {
         let center = TeamProgressCenter()
         let taskID = UUID()
         let a = UUID()
         let b = UUID()
-        await center.update(
-            taskID: taskID,
-            subtaskID: a,
-            subtaskTitle: "A",
-            agentName: "Researcher",
-            toolName: "starting",
-            succeeded: nil,
-            duration: 0
-        )
-        await center.update(
-            taskID: taskID,
-            subtaskID: b,
-            subtaskTitle: "B",
-            agentName: "Analyst",
-            toolName: "web_search",
-            succeeded: true,
-            duration: 0.2
-        )
-        let entries = await center.progress(taskID: taskID)
+        let work = TeamProgressCenter.Run(space: .work, taskID: taskID)
+        let personal = TeamProgressCenter.Run(space: .personal, taskID: taskID)
+        await center.begin(work, stage: a, title: "A", agent: "Researcher")
+        await center.begin(work, stage: b, title: "B", agent: "Analyst")
+        await center.begin(personal, stage: a, title: "Other space", agent: "Other")
+        await center.record(work, stage: b, tool: "web_search", succeeded: true, duration: 0.2, at: Date())
+        let entries = await center.progress(in: work)
         #expect(entries.count == 2)
         #expect(entries.contains { $0.toolName == "web_search" && $0.succeeded == true })
 
-        await center.clear(taskID: taskID)
-        let afterClear = await center.progress(taskID: taskID)
-        #expect(afterClear.isEmpty)
+        await center.clear(work)
+        await center.record(work, stage: a, tool: "late", succeeded: true, duration: 0, at: Date())
+        #expect(await center.progress(in: work).isEmpty)
+        #expect(await center.progress(in: personal).map(\.agentName) == ["Other"])
     }
 }
 
@@ -1706,7 +1721,7 @@ struct TeamWorkerBudgetRegressionTests {
                               apiKey: "fixture", session: URLSession(configuration: config)), id)
     }
 
-    @Test("parent output limits are capped while smaller limits are preserved", arguments: [4_096, 1_048_576])
+    @Test("explicit finite team budgets share output fairly across concurrent workers while preserving smaller limits", arguments: [4_096, 1_048_576])
     func largeParentOutput(_ outputLimit: Int) async throws {
         let body = #"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"submit","type":"function","function":{"name":"team_submit_result","arguments":"{\"summary\":\"done\",\"outcome\":\"succeeded\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":50,"completion_tokens":20}}"#
         let (provider, id) = fixture(replies: Array(repeating: .init(body: body), count: 3))
@@ -1733,10 +1748,105 @@ struct TeamWorkerBudgetRegressionTests {
         #expect(requests.count == 3)
         for request in requests {
             let body = try #require(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
-            #expect(body["max_tokens"] as? Int == min(outputLimit, 8_192))
+            let maxTokens = try #require(body["max_tokens"] as? Int)
+            if outputLimit == 4_096 {
+                #expect(maxTokens == 4_096)
+            } else {
+                #expect(maxTokens > 8_192 && maxTokens <= 36_000)
+            }
         }
         #expect(await ledger.spent == 210)
         #expect(await ledger.reserved == 0)
+    }
+
+    @Test("default unbounded team workers use full configured output limit without 8192 clamp", arguments: [65_536, 1_048_576])
+    func unboundedWorkerUsesFullOutputLimit(_ outputLimit: Int) async throws {
+        let body = #"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"submit","type":"function","function":{"name":"team_submit_result","arguments":"{\"summary\":\"done\",\"outcome\":\"succeeded\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":50,"completion_tokens":20}}"#
+        let (provider, id) = fixture(replies: [.init(body: body)])
+        defer { CompatibilityProtocol.remove(id) }
+        let factory = DispatcherTeamWorkerFactory(provider: provider, agents: [Agent(name: "Researcher")],
+                                                 maxOutputTokens: outputLimit)
+        let ledger = ExecutionBudgetLedger(maxTokens: nil, maxToolCalls: 160)
+        let subtask = TeamSubtask(title: "Draft", objective: "Write a thorough report")
+        let worker = try await factory.makeWorker(taskID: UUID(), plan: TeamPlan(goal: "Draft", subtasks: [subtask]),
+            subtask: subtask, inputs: [], budget: .default, budgetLedger: ledger)
+        let result = try await worker.run()
+        #expect(result.outcome == .succeeded)
+        let request = try #require(CompatibilityProtocol.requests(id).first)
+        let json = try #require(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        #expect(json["max_tokens"] as? Int == outputLimit)
+    }
+
+    @Test("worker hitting max_steps retains team_submit_result on final turn and succeeds")
+    func stepLimitExhaustedWorkerCanStillSubmitResult() async throws {
+        let read = #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"clock1","type":"function","function":{"name":"get_current_time","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+        let read2 = #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"clock2","type":"function","function":{"name":"get_current_time","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":150,"completion_tokens":20}}"#
+        let submit = #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"submit","type":"function","function":{"name":"team_submit_result","arguments":"{\"summary\":\"complete\",\"outcome\":\"succeeded\",\"artifacts\":[{\"title\":\"Final Report\",\"kind\":\"report\",\"content\":\"P0 findings\"}]}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":200,"completion_tokens":40}}"#
+        let (provider, id) = fixture(replies: [.init(body: read), .init(body: read2), .init(body: submit)])
+        defer { CompatibilityProtocol.remove(id) }
+        let factory = DispatcherTeamWorkerFactory(provider: provider, agents: [Agent(name: "Researcher")])
+        let subtask = TeamSubtask(title: "Draft", objective: "Gather facts and submit", maxSteps: 2)
+        let plan = TeamPlan(goal: "Report", subtasks: [subtask], checks: [
+            TeamAcceptanceCheck(kind: .textContains, artifactTitle: "Final Report", value: "P0")
+        ])
+        let worker = try await factory.makeWorker(taskID: UUID(), plan: plan, subtask: subtask, inputs: [], budget: .default, budgetLedger: nil)
+        let result = try await worker.run()
+        #expect(result.outcome == .succeeded)
+        #expect(result.artifacts.first?.title == "Final Report")
+        let requests = CompatibilityProtocol.requests(id)
+        #expect(requests.count == 3)
+        // First request system prompt tells worker about exact required artifact title
+        let firstBody = try #require(JSONSerialization.jsonObject(with: requests[0].body) as? [String: Any])
+        let firstMessages = try #require(firstBody["messages"] as? [[String: Any]])
+        let systemText = firstMessages.first?["content"] as? String ?? ""
+        #expect(systemText.contains("Final Report"))
+        // Final step-exhaustion request advertises ONLY team_submit_result
+        let finalBody = try #require(JSONSerialization.jsonObject(with: requests[2].body) as? [String: Any])
+        let finalTools = try #require(finalBody["tools"] as? [[String: Any]])
+        let toolNames = finalTools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
+        #expect(toolNames == ["team_submit_result"])
+    }
+
+    @Test("worker hitting max_steps without submitting reports step limit reason accurately")
+    func stepLimitExhaustedWorkerReportsAccurateReason() async throws {
+        let read = #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"clock1","type":"function","function":{"name":"get_current_time","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+        let read2 = #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"clock2","type":"function","function":{"name":"get_current_time","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":150,"completion_tokens":20}}"#
+        let prose = #"{"choices":[{"delta":{"content":"Here is a prose summary without calling submit."},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":40}}"#
+        let (provider, id) = fixture(replies: [.init(body: read), .init(body: read2), .init(body: prose)])
+        defer { CompatibilityProtocol.remove(id) }
+        let factory = DispatcherTeamWorkerFactory(provider: provider, agents: [Agent(name: "Researcher")])
+        let subtask = TeamSubtask(title: "Draft", objective: "Gather facts", maxSteps: 2)
+        let worker = try await factory.makeWorker(taskID: UUID(), plan: TeamPlan(goal: "Report", subtasks: [subtask]),
+            subtask: subtask, inputs: [], budget: .default, budgetLedger: nil)
+        let result = try await worker.run()
+        #expect(result.outcome == .failed)
+        #expect(result.summary.contains("step limit (2)"))
+    }
+
+    @Test("worker retries automatically after reasoning delta followed by transient empty-output SSE error")
+    func workerRetriesTransientEmptyOutputSSEErrorAfterReasoning() async throws {
+        let id = UUID().uuidString
+        let reasoningThenEmptyError =
+            "data: " + #"{"choices":[{"delta":{"reasoning_content":"Thinking through the codebase..."}}]}"# + "\n\n"
+            + "data: " + #"{"error":{"message":"model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again"}}"# + "\n\n"
+        let submit =
+            "data: " + #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"submit","type":"function","function":{"name":"team_submit_result","arguments":"{\"summary\":\"recovered\",\"outcome\":\"succeeded\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":80,"completion_tokens":30}}"# + "\n\n"
+            + "data: [DONE]\n\n"
+        CompatibilityProtocol.register(id, replies: [.init(body: reasoningThenEmptyError), .init(body: submit)])
+        defer { CompatibilityProtocol.remove(id) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CompatibilityProtocol.self]
+        config.httpAdditionalHeaders = ["X-AgRoom-Test-Fixture": id]
+        let provider = CloudProvider(config: .init(name: "fixture", endpoint: "https://team.invalid/v1", model: "fixture"),
+                                     apiKey: "fixture", session: URLSession(configuration: config))
+        let factory = DispatcherTeamWorkerFactory(provider: provider, agents: [Agent(name: "Researcher")])
+        let subtask = TeamSubtask(title: "Draft", objective: "Analyze and submit")
+        let worker = try await factory.makeWorker(taskID: UUID(), plan: TeamPlan(goal: "Report", subtasks: [subtask]),
+            subtask: subtask, inputs: [], budget: .default, budgetLedger: nil)
+        let result = try await worker.run()
+        #expect(result.outcome == .succeeded)
+        #expect(result.summary == "recovered")
+        #expect(CompatibilityProtocol.requests(id).count == 2)
     }
 
     @Test("a default team can submit and verify after passing the old cumulative limit")

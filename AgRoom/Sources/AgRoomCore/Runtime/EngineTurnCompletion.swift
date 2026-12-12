@@ -17,6 +17,14 @@ extension DispatcherEngine {
             stateLock.withLock { _skillCompletionReceipt = review }
             return review
         }
+        if let spec = requestReport.executionSpec {
+            if spec.terminalFailure(in: trace) != nil {
+                let assessment = TaskCompletionAssessment(status: .incomplete, code: .arrangedTeamFailed)
+                stateLock.withLock { _skillCompletionReceipt = assessment }
+                return assessment
+            }
+            if !spec.isFulfilled(by: trace) { throw TurnArrangementError.missingReceipt }
+        }
         let (receipts, receipt) = stateLock.withLock { (_skillScriptReceipts, _legacyCompletion) }
         var completion = Self.finalAssessment(receipts: receipts, receipt: receipt)
         if let codingTask {
@@ -168,8 +176,9 @@ extension DispatcherEngine {
 
     /// A repair request is guidance, never permission to replay a host operation.
     func requestCodingRepair(_ completion: TaskCompletionAssessment, reply: ChatReply) async throws -> Bool {
-        guard completion.code == .codeVerificationFailed, stepsUsed < maxSteps,
-              permissionPolicy?.mode != .readOnly, let codingTask,
+        guard completion.code == .codeVerificationFailed, stepsUsed < maxSteps, let codingTask,
+              ProjectBuildTool.canSuggestCheck(registered: effectiveRegisteredToolNames().contains("project_build"),
+                  mode: permissionPolicy?.mode, taskAllowsHostChecks: taskExecutionScope?.allows(.codeExecution) == true),
               let state = try await codingTask.state(),
               state.latestChecks.contains(where: { $0.runID == codingTask.runID && !$0.succeeded }) else { return false }
         let accepted = stateLock.withLock { () -> Bool in

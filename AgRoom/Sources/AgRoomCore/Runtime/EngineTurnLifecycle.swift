@@ -86,13 +86,15 @@ extension DispatcherEngine {
     }
 
     /// Fits initial history around the actual system prompt, tool schema, input and output reserve.
-    public func preparedHistory(_ history: [EngineMessage], userMessage: String, images: [EngineImage] = []) -> [EngineMessage] {
+    public func preparedHistory(_ history: [EngineMessage], userMessage: String, images: [EngineImage] = [],
+                                executionSpec: TurnExecutionSpec? = nil) -> [EngineMessage] {
         if provider?.isImageGenerationModel(for: config) == true { return [] }
         guard !history.isEmpty else { return [] }
         let parameters = modelParameterSnapshot
         let rules = [EngineMessage(role: .system, text: systemPrompt)] + contextPrompts.map { EngineMessage(role: .system, text: $0) }
         let fixed = rules + [EngineMessage(role: .user, text: TurnReferenceContext.input(userMessage, references: turnReferences), images: images)]
-        let cost = TokenEstimator.estimate(messages: fixed, tools: publishedToolDefinitions)
+        let face = executionSpec.map { appendingDisclosures([$0.requiredTool], to: publishedToolDefinitions) } ?? publishedToolDefinitions
+        let cost = TokenEstimator.estimate(messages: fixed, tools: face)
         let budget = min(parameters?.historyTokenBudget ?? contextTokenBudget, max(0, contextTokenBudget - cost))
         guard history.allSatisfy({ $0.chatMessageID != nil }) else {
             return parameters?.history(history, tokenBudget: budget) ?? history
@@ -101,9 +103,24 @@ extension DispatcherEngine {
         if visible.startIndex > 0, visible.first?.role == .assistant, history[visible.startIndex - 1].role == .user {
             visible = visible.dropFirst()
         }
-        return ConversationHistory.resolve(Array(visible), origin: conversationOrigin, rules: rules, tools: publishedToolDefinitions,
+        return ConversationHistory.resolve(Array(visible), origin: conversationOrigin, rules: rules, tools: face,
                                            tokenBudget: budget, requiresAssistantReasoning: requiresReasoningForReplay,
                                            registeredNames: Set(effectiveRegisteredToolNames()))
+    }
+
+    /// Consult the already scoped tool registry, never a global roster. Recovery uses the same check.
+    func checkArrangement(_ spec: TurnExecutionSpec, resolved: Bool = false) throws {
+        guard spec.isValid else { throw TurnArrangementError.mismatch }
+        guard !resolved else { return }
+        guard !isImageGenerationRequest, let tool = toolsByName[spec.requiredTool] else { throw TurnArrangementError.unavailable }
+        switch spec {
+        case .skill(let slug):
+            guard (tool as? SkillLoadTool)?.skillNames.contains(slug) == true else { throw TurnArrangementError.unavailable }
+        case .agent(let stage):
+            guard let agentTool = tool as? AgentTool, agentTool.agent.id == stage.agentID,
+                  stage.skill.map(agentTool.canLoadSkill) ?? true else { throw TurnArrangementError.unavailable }
+        case .team: guard tool is TeamRunTool else { throw TurnArrangementError.unavailable }
+        }
     }
 
     /// 执行一轮对话：带上历史消息 + 本次用户输入（可含图片），进入工具循环
@@ -111,14 +128,17 @@ extension DispatcherEngine {
         userMessage: String,
         history: [EngineMessage],
         images: [EngineImage] = [],
-        imagePrompt: String? = nil
+        imagePrompt: String? = nil,
+        executionSpec: TurnExecutionSpec? = nil
     ) async throws -> DispatcherOutcome {
         let imageRequest = provider?.isImageGenerationModel(for: config) == true
         guard !imageRequest || allowsImageGeneration else { throw ImageGenerationError.textModelRequired }
+        if let spec = executionSpec { try checkArrangement(spec) }
         let candidates = history.compactMap(\.chatMessageID)
-        let history = preparedHistory(history, userMessage: userMessage, images: images)
+        let arrangedRequest = executionSpec.map { userMessage + "\n\n" + $0.directive } ?? userMessage
+        let history = preparedHistory(history, userMessage: arrangedRequest, images: images, executionSpec: executionSpec)
         let kept = Set(history.compactMap(\.chatMessageID))
-        let input = TurnReferenceContext.input(userMessage, references: imageRequest ? [] : turnReferences)
+        let input = TurnReferenceContext.input(arrangedRequest, references: imageRequest ? [] : turnReferences)
         let pinnedUserDigest = ResponsesContextWindow.digest(input)
         let directive = ToolRoutingHints.routingDirective(userMessage)
         let requestedSource = taskExecutionScope?.mailTarget == nil
@@ -138,12 +158,15 @@ extension DispatcherEngine {
             _requestReport.recordedHistorySelection = true
             _requestReport.includedHistory = candidates.filter(kept.contains)
             _requestReport.omittedHistory = candidates.filter { !kept.contains($0) }
+            _requestReport.executionSpec = executionSpec
+            _requestReport.teamTaskID = nil
             _requestReport.repositoryEvidence = nil
             _signedToolFace = nil
             _restoredPublishedToolFace = nil
             _pinnedUserDigest = pinnedUserDigest
             _completedProviderTurn = nil
             _requestReport.nativeCompactions = nil
+            _requestReport.contextCompression = nil
             _messages.append(EngineMessage(role: .user, text: input, images: images))
             _trace = []
             _thoughts = []
@@ -185,10 +208,10 @@ extension DispatcherEngine {
         }
         guard accepted else { throw CancellationError() }
         // DeepSeek requires historical reasoning when tools are advertised. For an
-        // independent text question with a visible-only answer, omit even navigation
-        // on this first request. Resumed runs and actual tool loops keep their face.
-        let answerOnly = independentTextQuestion && images.isEmpty && requiresReasoningForReplay
-            && history.contains { $0.role == .assistant && $0.toolCalls.isEmpty && $0.continuation?.reasoningContent == nil }
+        // independent text question, omit even navigation on this first request,
+        // including fresh chats and histories containing only failed/tool-only turns.
+        // Resumed runs and actual tool loops keep their face.
+        let answerOnly = executionSpec == nil && independentTextQuestion && images.isEmpty && requiresReasoningForReplay
         return try await loop(answerOnlyFirstStep: answerOnly)
     }
 
@@ -225,8 +248,27 @@ extension DispatcherEngine {
     func loop(answerOnlyFirstStep: Bool = false) async throws -> DispatcherOutcome {
         // 工具调用被截断的连续轮数（参数不完整时不执行，整轮回喂可操作原因）
         var truncatedToolRounds = 0
+        var finalStepSubmitNoticeInjected = false
+        // Also handles restored snapshots whose step budget is already exhausted.
+        if let outcome = try await finishArrangedTeamFailure() { return outcome }
         while stepsUsed < maxSteps {
             try await waitForLocalExecutionRight()
+            // A denied or failed explicit action is not an invitation to replay it or use a different actor.
+            // Truncated tool JSON was never executed, so allow bounded retries before failing closed.
+            if let spec = requestReport.executionSpec {
+                if isJournalUnavailable { throw LLMError.configurationError(reason: Self.journalUnavailableError) }
+                let name = spec.requiredTool, steps = trace
+                let attempted = steps.contains { $0.toolName == name && $0.evidence?.notExecutedBecauseTruncated != true }
+                if (attempted || truncatedToolRounds >= 3), !spec.isResolved(by: steps) { throw TurnArrangementError.missingReceipt }
+            }
+            if !finalStepSubmitNoticeInjected, stepsUsed == maxSteps - 1, maxSteps >= 2,
+               toolsByName["team_submit_result"] != nil {
+                finalStepSubmitNoticeInjected = true
+                messages.append(EngineMessage(
+                    role: .user,
+                    text: "[System notice] You have 1 tool step remaining. Stop further exploration now and call 'team_submit_result' with your complete findings and artifacts gathered so far (split large deliverables across multiple artifacts if needed). If the subtask cannot be completed, submit outcome 'blocked' or 'failed' with what is missing."
+                ))
+            }
             // 上下文预算：超预算时压缩旧工具结果文本（结构不变，协议配对完整）
             try await compressContextIfNeeded()
             stepsUsed += 1
@@ -258,6 +300,8 @@ extension DispatcherEngine {
                     )
                     throw LLMError.reasoningOnlyResponse
                 }
+                if let outcome = try await finishArrangedTeamFailure() { return outcome }
+                if let spec = requestReport.executionSpec, !spec.isFulfilled(by: trace) { throw TurnArrangementError.missingReceipt }
                 if try requestToolDiscoveryRecovery(reply: reply) { continue }
                 // 输出被提供方截断（finish_reason = length/max_tokens）时续写补齐，
                 // 避免"写到一半戛然而止"且无任何交代
@@ -310,12 +354,13 @@ extension DispatcherEngine {
                     messages.append(EngineMessage(role: .toolResult, text: rejection, toolCallId: call.id))
                     publishTrace(DispatcherTraceEntry(
                         toolName: call.name,
-                        argumentsPreview: Self.preview(call.argumentsJSON),
+                        argumentsPreview: Self.preview(call.traceArguments),
                         resultPreview: rejection,
-                        argumentsFull: Self.fullText(call.argumentsJSON),
+                        argumentsFull: Self.fullText(call.traceArguments),
                         resultFull: rejection,
                         duration: 0,
-                        succeeded: false
+                        succeeded: false,
+                        evidence: ToolExecutionEvidence(notExecutedBecauseTruncated: true)
                     ))
                 }
                 HubLogger.shared.info(
@@ -331,24 +376,82 @@ extension DispatcherEngine {
 
             let executionCalls = reply.toolCalls.map { toolCatalog?.resolve($0) ?? $0 }
             if let outcome = try await executeToolBatch(executionCalls) { return outcome }
+            // End on the recorded failure before another provider request or automatic repair.
+            if let outcome = try await finishArrangedTeamFailure() { return outcome }
 
             if let stalled = try await postRoundHousekeeping(executed: executionCalls) {
                 return stalled
             }
         }
-        // Step 预算耗尽：强制一次无工具总结收尾（交代已收集信息与未尽事项），而非罐头文本
+        // Step 预算耗尽：团队 Worker 保留 team_submit_result 结构化出口，其余场景强制一次无工具总结收尾
+        stateLock.withLock { _stepLimitReached = true }
+        if let outcome = try await finalStructuredSubmitTurn(
+            notice: "[System notice] The tool step budget (\(maxSteps)) is exhausted. "
+                + "Do not call any exploration tools. Call 'team_submit_result' now with your best complete "
+                + "deliverables and findings gathered so far (split large content across multiple artifacts if needed), "
+                + "and note anything that remains unfinished in open_questions.",
+            fallbackText: "(Reached maximum step budget of \(maxSteps) tool steps; see trace for details)",
+            logMessage: "Dispatcher step budget exhausted; requesting structured team submission"
+        ) {
+            return outcome
+        }
         messages.append(EngineMessage(
             role: .user,
             text: "[System notice] The tool step budget (\(maxSteps)) is exhausted. "
                 + "Do not call any more tools. Based on the information gathered so far, "
                 + "give the user your best complete answer now, and note anything that remains unfinished."
         ))
-        stateLock.withLock { _stepLimitReached = true }
         HubLogger.shared.info("Dispatcher step budget exhausted; forcing final summary")
         let finalReply = try await chatStreamWithRetry(tools: [])
         let text = finalReply.text.isEmpty
             ? "(Reached maximum step budget of \(maxSteps) tool steps; see trace for details)"
             : finalReply.text
+        let completion = try await assessTaskCompletion()
+        return finalTextOutcome(text, completion: completion)
+    }
+
+    /// Failed arranged runs have a normal incomplete exit, never a replay or success receipt.
+    func finishArrangedTeamFailure() async throws -> DispatcherOutcome? {
+        guard let spec = requestReport.executionSpec, let failure = spec.terminalFailure(in: trace) else { return nil }
+        try await waitForLocalExecutionRight()
+        try Task.checkCancellation()
+        // Manual recovery takes precedence over any otherwise reportable team result.
+        if isJournalUnavailable { throw LLMError.configurationError(reason: Self.journalUnavailableError) }
+        let completion = try await assessTaskCompletion()
+        return finalTextOutcome(failure.resultDisplay, completion: completion)
+    }
+
+    /// 团队 Worker 在步数耗尽或熔断时仅保留 `team_submit_result`，避免剥夺唯一结构化出口导致整段工作作废。
+    func finalStructuredSubmitTurn(
+        notice: String,
+        fallbackText: String,
+        logMessage: String
+    ) async throws -> DispatcherOutcome? {
+        guard let submitTool = toolsByName["team_submit_result"] else { return nil }
+        messages.append(EngineMessage(role: .user, text: notice))
+        HubLogger.shared.info(logMessage)
+        let finalReply = try await chatStreamWithRetry(tools: [submitTool.definition])
+        if finalReply.wantsToolCall, !finalReply.isTruncated {
+            let resolvedCalls = finalReply.toolCalls.map { toolCatalog?.resolve($0) ?? $0 }
+            if resolvedCalls.allSatisfy({ $0.name == submitTool.definition.name }) {
+                while true {
+                    try await waitForLocalExecutionRight()
+                    let started = stateLock.withLock { () -> Bool in
+                        guard _handoffClaimID == nil else { return false }
+                        _messages.append(EngineMessage(role: .assistant,
+                            text: finalReply.textUsedReasoningBackfill ? "" : finalReply.text,
+                            toolCalls: finalReply.toolCalls, continuation: finalReply.continuation))
+                        _inFlightToolCallIds = finalReply.toolCalls.map(\.id)
+                        return true
+                    }
+                    if started { break }
+                }
+                if publishCheckpoint(), let outcome = try await executeToolBatch(resolvedCalls) {
+                    return outcome
+                }
+            }
+        }
+        let text = finalReply.text.isEmpty ? fallbackText : finalReply.text
         let completion = try await assessTaskCompletion()
         return finalTextOutcome(text, completion: completion)
     }

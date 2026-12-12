@@ -12,6 +12,7 @@ final class ChatViewModel: MenuBarActivitySource {
     let sessionService: SessionService?
     let goalCoordinator: GoalCoordinator?
     var goalsBySession: [UUID: ExecutionGoal] = [:]
+    @ObservationIgnored var isPreparingToQuit = false
     var preparingGoalSessions: Set<UUID> = []
     var requestedGoalStops: [UUID: GoalStopReason] = [:]
     var pendingGoalReceipts: [UUID: (UUID, GoalRunReceipt)] = [:]
@@ -23,12 +24,18 @@ final class ChatViewModel: MenuBarActivitySource {
     let makeEngine: (@MainActor (ChatEngineRequest) async throws -> DispatcherEngine)?
     let generateTitle: (@MainActor ([EngineMessage], LLMConfig) async throws -> String)?
     var titleRequests: Set<UUID> = []
-    let selectProvider: @MainActor (UUID) -> Void
+    var chatModels: [ChatModelChoice] = []
+    @ObservationIgnored var chatModelsLoadID = UUID()
+    var pendingProviderIDs: [UUID: UUID] = [:]
+    var pendingReasoning: [UUID: (provider: LLMProviderConfig, effort: ReasoningEffort)] = [:]
     let attachmentStore: ConversationAttachmentStore
     var attachmentPreparations: [UUID: Task<Bool, Never>] = [:]
     // nil identifies the composer before its first session is created.
     var loadingAttachmentBatches: [UUID?: Int] = [:]
-    var importingURLs: [UUID: [URL]] = [:]
+    @ObservationIgnored var attachmentPruneTask: Task<Void, Never>?
+    var importingURLs: [UUID: [URL]] = [:] {
+        didSet { scheduleAttachmentPrune() }
+    }
     let importAttachment: @Sendable (URL, String) throws -> URL
     let saveGeneratedImages: @Sendable ([EngineImage], AppSpace) throws -> [ChatAttachment]
     var preparingFirstTaskSessionID: UUID?
@@ -36,6 +43,7 @@ final class ChatViewModel: MenuBarActivitySource {
     var firstTaskPreparationID = UUID()
 
     @ObservationIgnored var messageLocations: [UUID: (session: UUID, si: Int, mi: Int)] = [:]
+    let turnIndex = ChatTurnIndex()
     var sessions: [ChatSession] = []
     /// 本空间工作区列表快照（注册表读取，界面分组与下拉用）
     var workspaces: [ChatWorkspace] = []
@@ -61,20 +69,44 @@ final class ChatViewModel: MenuBarActivitySource {
     var preferredHostExecution = false
     var preferredDataPolicy: TaskDataPolicy = .configuredServices
     var preferredPermissionMode: PermissionMode = DispatcherSettings.defaultPermissionMode
+    private(set) var foregroundChatVisible = false
+    func setChatPresented(_ presented: Bool) {
+        guard presented != foregroundChatVisible else { return }
+        foregroundChatVisible = presented
+        if !presented {
+            revokeForegroundInteractions()
+        } else if isLoaded, let id = activeSessionId, session(id: id)?.isMessagesLoaded == false {
+            // 切回原空间时选中项未变，不会再次触发 activeSessionId 的 didSet。
+            Task { [weak self] in await self?.loadMessagesIfNeeded() }
+        }
+    }
+    func revokeForegroundInteractions() {
+        for run in runState.allRuns { run.endInteractions() }
+    }
     var activeSessionId: UUID? {
         didSet {
-            if oldValue != activeSessionId { folderDraftSessionGeneration &+= 1 }
-            if oldValue != activeSessionId { sourceMessageFocus = nil }
-            if oldValue != activeSessionId { isComposingGoal = false }
             if oldValue != activeSessionId {
+                if let oldValue { runState.current(for: oldValue)?.endInteractions() }
+                folderDraftSessionGeneration &+= 1
+                turnIndex.invalidate()
+                sourceMessageFocus = nil
+                arrangementEditor = nil
+                isComposingGoal = false
                 if let old = oldValue, sessions.contains(where: { $0.id == old }) {
                     draftAttachments[old] = pendingAttachments.isEmpty ? nil : pendingAttachments
+                    draftReferences[old] = pendingReferences.isEmpty ? nil : pendingReferences
                 }
                 if let current = activeSessionId {
                     if oldValue != nil || pendingAttachments.isEmpty {
                         pendingAttachments = draftAttachments.removeValue(forKey: current) ?? []
                     }
-                } else { pendingAttachments = [] }
+                    if oldValue != nil || pendingReferences.isEmpty {
+                        pendingReferences = draftReferences.removeValue(forKey: current) ?? []
+                    }
+                } else {
+                    pendingAttachments = []
+                    pendingReferences = []
+                }
             }
             // 输入草稿按会话保存/恢复（切走存当前，切回载目标）
             if let old = oldValue, sessions.contains(where: { $0.id == old }) {
@@ -91,7 +123,7 @@ final class ChatViewModel: MenuBarActivitySource {
                 // 无活跃会话时的显式选择），避免“点开一个扩展访问会话后新会话也全开”。
             }
             // 右侧轨迹面板同步为该会话最近一轮的工具轨迹；消息按需加载
-            lastMessageAccess[activeSessionId ?? UUID()] = Date()
+            if let activeSessionId { lastMessageAccess[activeSessionId] = Date() }
             trimLoadedSessions()
             loadActiveTrace()
             // 切会话保留各会话自己的出队预留：续发绑定的是会话身份，不因切换而丢
@@ -134,6 +166,8 @@ final class ChatViewModel: MenuBarActivitySource {
     var sourceLoadingSessionID: UUID?
     /// 各会话的输入草稿（持久化到 UserDefaults，重启恢复）
     var drafts: [UUID: String] = [:]
+    var arrangements: [UUID: SessionArrangementDraft] = [:]
+    var arrangementEditor: ArrangementPresentation?
     /// 输入草稿持久化键前缀；实际键按空间拼接，两空间不再共用一份完整字典
     private static let draftsKeyPrefix = "agroom.chat.drafts"
     /// 升级前的共享草稿键（迁移来源：按会话归属分流后清空已认领项；
@@ -155,7 +189,7 @@ final class ChatViewModel: MenuBarActivitySource {
     var permissionWriteTasks: [UUID: Task<Void, Never>] = [:]
     /// 消息补载请求世代：跨 await 只携带会话 ID 与世代号，返回后世代不匹配即放弃写回，
     /// 避免并发补载/删除后的旧结果覆盖新内容
-    var messageLoadGenerations: [UUID: Int] = [:]
+    @ObservationIgnored var messageLoadGenerations: [UUID: UUID] = [:]
     var savingCounts: [UUID: Int] = [:]
     /// A successful daemon handoff owns this session's next write. Queued App
     /// saves must not replace the daemon's newer answer or suspension state.
@@ -168,40 +202,62 @@ final class ChatViewModel: MenuBarActivitySource {
     var sessionWriteGenerations: [UUID: UInt64] = [:]
     @ObservationIgnored var pendingPinTargets: [UUID: Bool] = [:]
     var endingInterruptedSessionIds: Set<UUID> = []
-    var lastMessageAccess: [UUID: Date] = [:]
+    @ObservationIgnored var lastMessageAccess: [UUID: Date] = [:]
     var bodySearchMatches: Set<UUID> = []
     var bodySearchQuery = ""
 
     func protectsLocalState(_ id: UUID) -> Bool {
-        attachmentPreparations[id] != nil || runState.current(for: id) != nil || isSessionRunning(id) || pendingConfirmations[id] != nil ||
+        attachmentPreparations[id] != nil || runState.current(for: id) != nil || pendingConfirmations[id] != nil ||
             pendingQuestions[id] != nil || permissionWriteTasks[id] != nil ||
             persistFailuresBySession[id] != nil || savingCounts[id, default: 0] > 0
     }
 
     func suspendInactiveSpaceMemory() {
+        revokeForegroundInteractions()
+        turnIndex.invalidate()
+        messageLocations.removeAll()
+        messageLoadGenerations.removeAll()
+        loadingMessageSessionIds.removeAll()
         for index in sessions.indices {
             let id = sessions[index].id
             guard sessions[index].isMessagesLoaded, !protectsLocalState(id),
                   !sendQueue.hasPending(for: id) else { continue }
-            sessions[index].messages = []
-            sessions[index].isMessagesLoaded = false
-            sessions[index].messageOffset = 0
-            tracePanelBySession[id] = nil
+            unloadHistory(at: index)
         }
     }
 
+    func unloadHistory(at index: Int) {
+        let id = sessions[index].id
+        if messageLoadGenerations[id] != nil { invalidateMessageLoad(id) }
+        sessions[index].messages = []
+        sessions[index].isMessagesLoaded = false
+        sessions[index].messageOffset = 0
+        tracePanelBySession[id] = nil
+        messageLocations.removeAll()
+    }
+
     func trimLoadedSessions() {
-        var bytes = sessions.reduce(0) { $0 + Self.messageBytes($1.messages) }
-        var count = sessions.filter(\.isMessagesLoaded).count
-        let candidates = sessions.filter {
-            $0.isMessagesLoaded && $0.id != activeSessionId && !protectsLocalState($0.id) && !sendQueue.hasPending(for: $0.id)
+        let maxCount = 6, maxBytes = 16 * 1024 * 1024
+        var bytes = 0
+        var loaded: [(index: Int, bytes: Int)] = []
+        for (index, session) in sessions.enumerated() where session.isMessagesLoaded {
+            let size = Self.messageBytes(session.messages)
+            bytes += size
+            loaded.append((index, size))
         }
-            .sorted { lastMessageAccess[$0.id, default: .distantPast] < lastMessageAccess[$1.id, default: .distantPast] }
-        for candidate in candidates where count > 6 || bytes > 16 * 1024 * 1024 {
-            guard let index = sessions.firstIndex(where: { $0.id == candidate.id }) else { continue }
-            bytes -= Self.messageBytes(sessions[index].messages)
-            sessions[index].messages = []; sessions[index].isMessagesLoaded = false; sessions[index].messageOffset = 0
-            tracePanelBySession[candidate.id] = nil
+        var count = loaded.count
+        guard count > maxCount || bytes > maxBytes else { return }
+        // 同步卸载只清空正文，数组次序不变。复用首次扫描的下标和大小。
+        loaded.sort {
+            lastMessageAccess[sessions[$0.index].id, default: .distantPast]
+                < lastMessageAccess[sessions[$1.index].id, default: .distantPast]
+        }
+        for candidate in loaded {
+            guard count > maxCount || bytes > maxBytes else { break }
+            let id = sessions[candidate.index].id
+            guard id != activeSessionId, !protectsLocalState(id), !sendQueue.hasPending(for: id) else { continue }
+            unloadHistory(at: candidate.index)
+            bytes -= candidate.bytes
             count -= 1
         }
     }
@@ -269,9 +325,10 @@ final class ChatViewModel: MenuBarActivitySource {
     var pendingConfirmation: PendingConfirmation? {
         activeSessionId.flatMap { pendingConfirmations[$0] }
     }
-    /// 列表只标记已经挂起、可由用户批准的工具调用。
+    /// 列表标记已经挂起、可由用户批准的工具调用或团队文件写审批。
     func isAwaitingApproval(_ sessionId: UUID) -> Bool {
-        pendingConfirmations[sessionId]?.approvalID != nil
+        if pendingTeamApprovalSessionIDs.contains(sessionId) { return true }
+        return pendingConfirmations[sessionId]?.approvalID != nil
             && !isAutoReviewing(sessionId: sessionId)
             && runState.current(for: sessionId)?.isStreaming == false
     }
@@ -285,14 +342,17 @@ final class ChatViewModel: MenuBarActivitySource {
     var autoReviewingSessionIds: Set<UUID> = []
     /// 已选择未发送的附件（原始路径；发送时按约定落地）
     var pendingAttachments: [URL] = [] {
-        didSet { Task { [weak self] in self?.pruneArtifactAttachmentPins() } }
+        didSet { scheduleAttachmentPrune() }
     }
     @ObservationIgnored var managedPastes: Set<URL> = []
     var artifactAttachmentOrigins: [URL: TaskArtifact] = [:]
     var artifactAttachmentPins: [URL: TaskArtifactPreviewPin] = [:]
     var draftAttachments: [UUID: [URL]] = [:] {
-        didSet { Task { [weak self] in self?.pruneArtifactAttachmentPins() } }
+        didSet { scheduleAttachmentPrune() }
     }
+    /// 待发送的结构化资料引用芯片（按会话隔离保存，发送时与用户输入一并提交给模型）
+    var pendingReferences: [ChatMessageReference] = []
+    var draftReferences: [UUID: [ChatMessageReference]] = [:]
     var artifactContinuationID = UUID()
     var productDraftPreparationID = UUID()
     /// 各会话的右侧轨迹面板内容（运行中逐步追加）。
@@ -312,6 +372,8 @@ final class ChatViewModel: MenuBarActivitySource {
     }
     /// 浏览器页签内容状态：是否已有打开的标签（与轨迹内容相互独立，可同时存在）
     var showBrowserPanel = false
+    // The workspace's collaboration entry is available even before the first tool call.
+    var showCollaborationTab = true
     /// 右侧面板显示形态：关闭 / 浮层 / 固定分栏。后台事件只改内容态，
     /// 只有用户主动操作才改变显示形态与三栏宽度（见 `RightPanelMode`）
     var rightPanelMode: RightPanelMode = .closed
@@ -322,7 +384,8 @@ final class ChatViewModel: MenuBarActivitySource {
     var availableRightTabs: [RightPanelTab] {
         let hidden = activeSessionId.flatMap { tracePanelBySession[$0]?.hiddenTabs } ?? []
         var tabs: [RightPanelTab] = hasTraceContent ? [.trace] : []
-        if liveContextReport != nil { tabs += [.references, .tools] }
+        if showCollaborationTab { tabs.append(.collaboration) }
+        if liveContextReport != nil { tabs.append(.references) }
         tabs.removeAll { hidden.contains($0) }
         if showBrowserPanel { tabs.append(.browser) }
         return tabs
@@ -339,7 +402,7 @@ final class ChatViewModel: MenuBarActivitySource {
     // MARK: - 对话技能生成与沉淀提示
     /// 按会话保留的“是否生成技能”确认；切换会话时不串台。
     var skillGenerationOffers: [UUID: PendingSkillGenerationOffer] = [:] {
-        didSet { Task { [weak self] in self?.pruneArtifactAttachmentPins() } }
+        didSet { scheduleAttachmentPrune() }
     }
     var activeSkillGenerationOffer: PendingSkillGenerationOffer? {
         activeSessionId.flatMap { skillGenerationOffers[$0] }
@@ -385,6 +448,10 @@ final class ChatViewModel: MenuBarActivitySource {
     /// 按会话归属：A、B 同时运行各自的计数互不干扰
     var liveTokenUsageBySession: [UUID: (input: Int, output: Int)] = [:]
     var generationMetricsBySession: [UUID: ChatGenerationMeasurement] = [:]
+    /// 运行中的多智体任务 ID（按消息 ID 索引）：`team_run` 启动时即刻写入，驱动气泡实时进度与右侧协作面板刷新。
+    var liveTeamTaskIDByMessage: [UUID: UUID] = [:]
+    /// 当前存在待处理团队写审批的会话 ID 集合（由空间审批流同步，驱动会话侧栏标记与快筛）。
+    var pendingTeamApprovalSessionIDs: Set<UUID> = []
 
     convenience init(hub: Hub,
          space: AppSpace? = nil,
@@ -396,8 +463,7 @@ final class ChatViewModel: MenuBarActivitySource {
          generateTitle: (@MainActor ([EngineMessage], LLMConfig) async throws -> String)? = nil,
          attachmentStore: ConversationAttachmentStore? = nil,
          importAttachment: (@Sendable (URL, String) throws -> URL)? = nil,
-         saveGeneratedImages: (@Sendable ([EngineImage], AppSpace) throws -> [ChatAttachment])? = nil,
-         selectProvider: @escaping @MainActor (UUID) -> Void = { UserDefaults.standard.set($0.uuidString, forKey: "agroom.chat.providerId") }) {
+         saveGeneratedImages: (@Sendable ([EngineImage], AppSpace) throws -> [ChatAttachment])? = nil) {
         self.init(spaceScope: hub.scope(for: space ?? hub.spaceStore.current),
                   workspaceRegistry: workspaceRegistry,
                   observeHostServices: observeHostServices,
@@ -406,8 +472,7 @@ final class ChatViewModel: MenuBarActivitySource {
                   makeEngine: makeEngine,
                   generateTitle: generateTitle,
                   attachmentStore: attachmentStore, importAttachment: importAttachment,
-                  saveGeneratedImages: saveGeneratedImages,
-                  selectProvider: selectProvider)
+                  saveGeneratedImages: saveGeneratedImages)
     }
 
     init(spaceScope: SpaceScope, workspaceRegistry: WorkspaceRegistry = .shared, observeHostServices: Bool = true,
@@ -417,8 +482,7 @@ final class ChatViewModel: MenuBarActivitySource {
          generateTitle: (@MainActor ([EngineMessage], LLMConfig) async throws -> String)? = nil,
          attachmentStore: ConversationAttachmentStore? = nil,
          importAttachment: (@Sendable (URL, String) throws -> URL)? = nil,
-         saveGeneratedImages: (@Sendable ([EngineImage], AppSpace) throws -> [ChatAttachment])? = nil,
-         selectProvider: @escaping @MainActor (UUID) -> Void = { UserDefaults.standard.set($0.uuidString, forKey: "agroom.chat.providerId") }) {
+         saveGeneratedImages: (@Sendable ([EngineImage], AppSpace) throws -> [ChatAttachment])? = nil) {
         let resolvedSpace = spaceScope.space
         self.spaceScope = spaceScope
         self.space = resolvedSpace
@@ -428,7 +492,6 @@ final class ChatViewModel: MenuBarActivitySource {
         self.observesHostServices = observeHostServices
         self.makeEngine = makeEngine
         self.generateTitle = generateTitle
-        self.selectProvider = selectProvider
         self.attachmentStore = attachmentStore ?? ConversationAttachmentStore(space: resolvedSpace)
         self.importAttachment = importAttachment ?? { try AttachmentService.importFile(at: $0, space: $1) }
         self.saveGeneratedImages = saveGeneratedImages ?? { try AttachmentService.storeGeneratedImages($0, space: $1) }
@@ -494,7 +557,7 @@ final class ChatViewModel: MenuBarActivitySource {
 
     /// 待发送队列（每个会话独立，出队按会话绑定）
     var sendQueue = ChatSendQueue() {
-        didSet { Task { [weak self] in self?.pruneArtifactAttachmentPins() } }
+        didSet { scheduleAttachmentPrune() }
     }
 
     // MARK: - 技能 alias 查找（参与方徽章显示 alias，无 alias 回退技术名）
@@ -507,5 +570,6 @@ final class ChatViewModel: MenuBarActivitySource {
 
     /// 智体工具名 → 显示名缓存（TTL 失效：改昵称、新增或改名后无需重启即生效）
     var agentDisplayNameCache: (map: [String: String], loadedAt: Date)?
+    @ObservationIgnored var loadingAgentDisplayNames = false
     static let agentDisplayNameCacheTTL: TimeInterval = 60
 }

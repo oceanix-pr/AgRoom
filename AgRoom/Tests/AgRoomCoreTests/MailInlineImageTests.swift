@@ -9,7 +9,7 @@ import WebKit
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Mail CID images")
+@Suite("Mail CID images", .serialized, .appKitSuite)
 struct MailInlineImageTests {
     @MainActor final class SchemeTask: NSObject, @MainActor WKURLSchemeTask {
         let request: URLRequest

@@ -388,7 +388,7 @@ struct KnowledgeImportSheet: View {
                     if model.replacesEdits { confirmReplacement = true } else { model.commit(onFinished: onFinished) }
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!model.canCommit)
             }
-        }.padding(20).frame(minWidth: 800, idealWidth: 940, minHeight: 600, idealHeight: 700)
+        }.padding(20).resizableSheet(minWidth: 760, idealWidth: 940, minHeight: 540, idealHeight: 700)
         .onAppear { model.appear() }
         .task { await model.loadHistory() }
         .confirmationDialog(L.string("knowledge.import.conflict.title"), isPresented: $confirmReplacement, titleVisibility: .visible) {

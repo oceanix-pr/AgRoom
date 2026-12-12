@@ -150,6 +150,12 @@ public enum DatabaseBootstrap {
         migrator.registerMigration("v4_provider_usage_request_context") { db in
             try UsageService.addBreakdownColumns(db)
         }
+        migrator.registerMigration("v5_provider_request_payloads") { db in
+            try ProviderRequestStore.createSchema(db)
+        }
+        migrator.registerMigration("v6_provider_request_session_cleanup") { db in
+            try ProviderRequestStore.createDeletionSchema(db)
+        }
         migrator.registerMigration("v4_chat_data_policy") { db in
             try SessionService.addDataPolicyColumn(db)
         }
@@ -162,6 +168,7 @@ public enum DatabaseBootstrap {
         }
         migrator.registerMigration("v6_chat_disclosed_tools", migrate: SessionService.addToolDisclosure)
         migrator.registerMigration("v7_chat_message_projections", migrate: SessionService.addMessageProjections)
+        migrator.registerMigration("v8_chat_session_provider", migrate: SessionService.addProviderColumn)
     }
 
     private static func registerKnowledge(_ migrator: inout DatabaseMigrator) {

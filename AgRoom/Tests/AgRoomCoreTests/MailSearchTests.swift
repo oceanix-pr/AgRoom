@@ -7,7 +7,7 @@ import Testing
 @testable import AgRoomCore
 @testable import AgRoomUI
 
-@Suite("Mail search ranges and saved filters")
+@Suite("Mail search ranges and saved filters", .appKitHost)
 struct MailSearchTests {
     @MainActor @Observable final class SearchControls { var text = "Shared" }
     private struct SearchHost: View {

@@ -24,7 +24,7 @@ struct MailCoverageBar: View {
                     Text("\(coverage.cachedCount) / \(remoteCount)")
                         .font(.caption2).monospacedDigit().lineLimit(1)
                 }
-                Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                Image(systemName: "chevron.right").meetIcon(.micro, weight: .semibold)
             }
             .font(.caption).foregroundStyle(.secondary)
             .padding(10).contentShape(Rectangle())

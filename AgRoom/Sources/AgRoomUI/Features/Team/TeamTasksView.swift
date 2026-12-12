@@ -1,5 +1,42 @@
+import AppKit
 import SwiftUI
 import AgRoomCore
+
+/// Shared by both task surfaces. The subscription exists only while this run is on screen.
+struct TeamLiveProgressSection: View {
+    let run: TeamProgressCenter.Run
+    @State private var displayedRun: TeamProgressCenter.Run?
+    @State private var entries: [TeamProgressEntry] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if displayedRun == run, !entries.isEmpty {
+                Text(L.string("team.progress.title")).font(.headline)
+                ForEach(entries) { entry in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L.teamMessage(entry.subtaskTitle)).font(.subheadline.weight(.medium))
+                            Text(verbatim: entry.agentName).font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(entry.toolName == "starting" ? L.string("team.progress.starting") : entry.toolName)
+                                .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            Text(entry.updatedAt, style: .relative).font(.caption2).foregroundStyle(NavigationAppearance.supportingText)
+                        }
+                    }.padding(8).meetCard()
+                }
+            }
+        }
+        .task(id: run) {
+            await TeamProgressCenter.shared.observe(run) { @MainActor snapshot in
+                guard !Task.isCancelled else { return }
+                displayedRun = run
+                entries = snapshot
+            }
+        }
+    }
+}
 
 // MARK: - Team Tasks View
 
@@ -9,24 +46,43 @@ public struct TeamTasksView: View {
     let spaceScope: SpaceScope
     private let space: AppSpace
     private let source: ProductRoute?
+    private let embedded: Bool
+    private let externalSelectedTaskID: UUID?
+    private let initialShowDiscussions: Bool
+    private let initialDiscussionSeed: DiscussionComposerSeed?
+    private let onDismissParent: (() -> Void)?
     @Environment(\.globalSearchText) private var searchText
+    @AppStorage(DispatcherSettings.teamTasksEnabledKey) private var teamEnabled = false
 
+    enum CollaborationMode: String, CaseIterable {
+        case tasks, discussions
+    }
+    enum TaskQuickFilter: String, CaseIterable, Identifiable {
+        case all, pendingApproval, running, failed, completed
+        var id: String { rawValue }
+    }
+
+    @State private var collaborationMode: CollaborationMode = .tasks
+    @State private var localSearchText = ""
+    @State private var statusFilter: TaskQuickFilter = .all
     @State private var tasks: [TeamTaskRecord] = []
     @State private var selectedTaskID: UUID?
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var showError = false
+    @State private var artifactFeedback: String?
     @State private var taskPendingDeletion: TeamTaskRecord?
     @State private var pendingApprovals: [TeamApprovalRequest] = []
-    @State private var progressEntries: [TeamProgressEntry] = []
     @State private var writeRecords: [TeamWriteRecord] = []
     @State private var revertingRecordID: UUID?
     @State private var isRevertingAll = false
     @State private var revertPrompt: RevertPrompt?
     @State private var taskPendingRetry: TeamTaskRecord?
     @State private var retryingTaskID: UUID?
-    @State private var showWorkflowDraft = false
     @State private var refreshTickets: [UUID: UUID] = [:]
+    @State private var knowledgeDraft: KnowledgeItem?
+    @State private var showFullWritePreviewIDs: Set<UUID> = []
+    @State private var modelPrices: [ProductModelPrice] = []
 
     private enum RevertPrompt {
         case single(TeamWriteRecord)
@@ -38,44 +94,122 @@ public struct TeamTasksView: View {
     }
 
     public init(spaceScope: SpaceScope) {
-        self.init(spaceScope: spaceScope, source: nil)
+        self.init(spaceScope: spaceScope, source: nil, embedded: false)
     }
 
-    init(spaceScope: SpaceScope, source: ProductRoute?) {
+    init(
+        spaceScope: SpaceScope,
+        source: ProductRoute?,
+        embedded: Bool = false,
+        externalSelectedTaskID: UUID? = nil,
+        initialShowDiscussions: Bool = false,
+        initialDiscussionSeed: DiscussionComposerSeed? = nil,
+        onDismissParent: (() -> Void)? = nil
+    ) {
         self.spaceScope = spaceScope; self.space = spaceScope.space
         self.source = source?.space == spaceScope.selectedSpace ? source : nil
+        self.embedded = embedded
+        self.externalSelectedTaskID = externalSelectedTaskID
+        self.initialShowDiscussions = initialShowDiscussions || source?.discussionDraft != nil
+        self.initialDiscussionSeed = initialDiscussionSeed ?? source?.discussionDraft
+        self.onDismissParent = onDismissParent
+        _collaborationMode = State(initialValue: (initialShowDiscussions || source?.discussionDraft != nil) ? .discussions : .tasks)
     }
 
     public var body: some View {
         VStack(spacing: 0) {
-            if !pendingApprovals.isEmpty {
-                approvalInbox
-                Divider()
+            HStack(spacing: 10) {
+                Picker("", selection: $collaborationMode) {
+                    Text(L.string("team.section.tasks")).tag(CollaborationMode.tasks)
+                    Text(L.string("team.section.discussions")).tag(CollaborationMode.discussions)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 260)
+                Spacer()
+                if !pendingApprovals.isEmpty && collaborationMode == .discussions {
+                    Button {
+                        collaborationMode = .tasks
+                    } label: {
+                        Label(L.format("team.approval.chat.pending_count", pendingApprovals.count), systemImage: "checkmark.shield")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
-            HStack(spacing: 0) {
-                listColumn
-                    .frame(width: 310)
-                Divider()
-                detailColumn
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(nsColor: .windowBackgroundColor))
+            Divider()
+
+            if collaborationMode == .discussions {
+                TeamDiscussionView(
+                    spaceScope: spaceScope,
+                    space: space,
+                    requestedID: source?.taskID,
+                    seed: initialDiscussionSeed
+                )
+            } else {
+                if !teamEnabled {
+                    teamDisabledBanner
+                    Divider()
+                }
+                if !pendingApprovals.isEmpty {
+                    approvalInbox
+                    Divider()
+                }
+                HStack(spacing: 0) {
+                    listColumn
+                        .frame(width: 310)
+                    Divider()
+                    detailColumn
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
         }
         .task(id: source?.id) {
-            if let requested = source?.taskID { selectedTaskID = requested }
+            if let requested = source?.taskID ?? externalSelectedTaskID { selectedTaskID = requested }
             await load()
             guard !Task.isCancelled, let requested = source?.taskID else { return }
             if tasks.contains(where: { $0.id == requested }) { selectedTaskID = requested }
             else { selectedTaskID = nil; presentError(L.string("product.tasks.source_unavailable")) }
         }
+        .task(id: space) {
+            let loaded = (try? await spaceScope.makeProductPreferencesService()?.load([ProductModelPrice].self, key: "model-prices")) ?? []
+            guard !Task.isCancelled else { return }
+            modelPrices = loaded
+        }
+        .onChange(of: externalSelectedTaskID) { _, newValue in
+            guard let newValue else { return }
+            selectedTaskID = newValue
+            if !tasks.contains(where: { $0.id == newValue }) {
+                Task { await refreshTask(newValue) }
+            }
+        }
         .task { await pollApprovals() }
         .onReceive(NotificationCenter.default.publisher(for: TeamTaskStore.didChange)) { notification in
             if let id = notification.object as? UUID { Task { await refreshTask(id) } }
         }
-        .sheet(isPresented: $showWorkflowDraft) { TeamWorkflowDraftView(spaceScope: spaceScope, space: space) }
-        .task(id: selectedTaskID) {
-            await loadWriteRecords()
-            await loadProgress()
+        .sheet(item: $knowledgeDraft) { draft in
+            KnowledgeFormSheet(
+                item: draft,
+                sourceContext: .scoped(to: space),
+                imageService: spaceScope.makeKnowledgeService(),
+                space: space,
+                isNewDraft: true,
+                isCurrentSpace: { spaceScope.isCurrent && spaceScope.space == space }
+            ) { savedItem, assets in
+                guard spaceScope.isCurrent, spaceScope.space == space,
+                      let service = spaceScope.makeKnowledgeService() else {
+                    throw SpaceServiceError.encodingFailed
+                }
+                try await service.saveWithAssets(savedItem, assets: assets)
+                showArtifactFeedback(L.string("team.artifacts.saved_to_knowledge"))
+            }
         }
+        .task(id: selectedTaskID) { await loadWriteRecords() }
         .confirmationDialog(
             L.string("team.delete_confirm.title"),
             isPresented: Binding(
@@ -163,10 +297,29 @@ public struct TeamTasksView: View {
         tasks.first { $0.id == selectedTaskID }
     }
 
+    private var effectiveSearchQuery: String {
+        let local = localSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return local.isEmpty ? searchText.trimmingCharacters(in: .whitespacesAndNewlines) : local
+    }
+
     private var filteredTasks: [TeamTaskRecord] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return tasks }
-        return tasks.filter {
+        let pendingTaskIDs = Set(pendingApprovals.map(\.taskID))
+        let statusMatched = tasks.filter { task in
+            switch statusFilter {
+            case .all: return true
+            case .pendingApproval:
+                return task.status == .waitingForApproval || pendingTaskIDs.contains(task.id)
+            case .running:
+                return !task.status.isTerminal && task.status != .waitingForApproval
+            case .failed:
+                return task.status == .failed || task.status == .interrupted || task.status == .cancelled
+            case .completed:
+                return task.status == .completed
+            }
+        }
+        let query = effectiveSearchQuery
+        guard !query.isEmpty else { return statusMatched }
+        return statusMatched.filter {
             $0.goal.localizedCaseInsensitiveContains(query)
                 || statusText($0.status).localizedCaseInsensitiveContains(query)
         }
@@ -319,78 +472,16 @@ public struct TeamTasksView: View {
             ScrollView {
                 VStack(spacing: 8) {
                     ForEach(pendingApprovals) { request in
-                        approvalRow(request)
+                        TeamWriteApprovalCard(request: request) { approved in
+                            resolve(request, approved: approved)
+                        }
                     }
                 }
             }
-            .frame(maxHeight: 260)
+            .frame(maxHeight: 280)
         }
         .padding(12)
         .background(Color.orange.opacity(0.08))
-    }
-
-    private func approvalRow(_ request: TeamApprovalRequest) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text(request.path)
-                    .font(.system(size: 11, design: .monospaced))
-                    .lineLimit(1)
-                    .textSelection(.enabled)
-                Spacer(minLength: 0)
-                Text(request.expiresAt, style: .relative)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            Text(request.taskGoal)
-                .font(.caption)
-                .lineLimit(1)
-                .foregroundStyle(.secondary)
-            Text(request.subtaskTitle)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-
-            DisclosureGroup(L.string("team.approvals.details")) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L.string("team.approvals.current"))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    ScrollView {
-                        Text(request.oldContent ?? L.string("team.approvals.new_file"))
-                            .font(.system(size: 10, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: 100)
-                    Text(L.string("team.approvals.proposed"))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    ScrollView {
-                        Text(request.newContent)
-                            .font(.system(size: 10, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: 160)
-                }
-                .padding(.top, 4)
-            }
-            .font(.caption)
-
-            HStack(spacing: 8) {
-                Spacer(minLength: 0)
-                Button(L.string("team.approvals.deny"), role: .destructive) {
-                    resolve(request, approved: false)
-                }
-                .controlSize(.small)
-                Button(L.string("team.approvals.approve")) {
-                    resolve(request, approved: true)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
-        }
-        .padding(10)
-        .meetCard()
     }
 
     private func resolve(_ request: TeamApprovalRequest, approved: Bool) {
@@ -411,12 +502,34 @@ public struct TeamTasksView: View {
         )
     }
 
-    /// 页面可见期间轮询审批请求：Worker 在中心挂起，任务板负责把决定送回去。
+    private var teamDisabledBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "person.3")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L.string("team.disabled.title"))
+                    .font(.subheadline.weight(.semibold))
+                Text(L.string("team.disabled.desc"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            Button(L.string("team.disabled.enable")) {
+                teamEnabled = true
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color.orange.opacity(0.08))
+    }
+
+    /// 订阅当前空间审批计数流：状态变化即拉取最新待审批请求，替代固定轮询。
     private func pollApprovals() async {
-        while !Task.isCancelled {
+        for await _ in await TeamApprovalCenter.shared.counts(space: space.rawValue) {
+            guard !Task.isCancelled else { break }
             await loadApprovals()
-            await loadProgress()
-            try? await Task.sleep(for: .seconds(2))
         }
     }
 
@@ -424,11 +537,22 @@ public struct TeamTasksView: View {
 
     private var listColumn: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 8) {
+                if !embedded {
+                    Button {
+                        ProductRoute.open(space: space, page: "chat")
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .meetIcon(.inline, weight: .semibold)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L.string("team.back_to_chat"))
+                    .accessibilityLabel(L.string("team.back_to_chat"))
+                }
                 Text(L.string("nav.team"))
                     .font(MeetTypography.sectionTitle)
                 Spacer()
-                Button { showWorkflowDraft = true } label: {
+                Button { openArrangementInChat() } label: {
                     Image(systemName: "plus")
                 }
                 .buttonStyle(.plain)
@@ -448,14 +572,78 @@ public struct TeamTasksView: View {
 
             Divider()
 
-            if tasks.isEmpty {
-                ContentUnavailableView {
-                    Label(L.string("team.empty"), systemImage: "person.3")
-                } description: {
-                    Text(L.string("team.empty.desc"))
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .meetIcon(.inline)
+                        .foregroundStyle(.secondary)
+                    TextField(L.string("team.search.placeholder"), text: $localSearchText)
+                        .textFieldStyle(.plain)
+                        .font(.caption)
+                        .accessibilityIdentifier("team.tasks.search")
+                    if !localSearchText.isEmpty {
+                        Button { localSearchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .meetIcon(.inline)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L.string("filter.reset"))
+                    }
                 }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(TaskQuickFilter.allCases) { item in
+                            let selected = statusFilter == item
+                            Button {
+                                statusFilter = item
+                            } label: {
+                                Text(L.string("team.filter." + item.rawValue))
+                                    .font(.caption2.weight(selected ? .semibold : .regular))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        Capsule().fill(selected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.08))
+                                    )
+                                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            if tasks.isEmpty {
+                VStack(spacing: 6) {
+                    Text(L.string("team.empty"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Button(L.string("team.create")) { openArrangementInChat() }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if filteredTasks.isEmpty {
-                ContentUnavailableView.search(text: searchText)
+                VStack(spacing: 8) {
+                    ContentUnavailableView.search(text: effectiveSearchQuery)
+                    if statusFilter != .all || !localSearchText.isEmpty {
+                        Button(L.string("filter.reset")) {
+                            statusFilter = .all
+                            localSearchText = ""
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 2) {
@@ -529,17 +717,39 @@ public struct TeamTasksView: View {
             } description: {
                 Text(L.string("team.empty.desc"))
             } actions: {
-                Button(L.string("team.create")) { showWorkflowDraft = true }
+                Button(L.string("team.create")) { openArrangementInChat() }
                     .buttonStyle(.borderedProminent)
             }
         }
+    }
+
+    private func openArrangementInChat() {
+        onDismissParent?()
+        ProductRoute.post(.init(
+            space: space,
+            page: "chat",
+            suggestedWorkflow: .parallel,
+            openArrangementEditor: true
+        ))
     }
 
     private func taskDetail(_ task: TeamTaskRecord) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 header(task)
-                workflowCard(task.plan)
+                if task.status == .verifying {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(L.string("team.verifying.live"))
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.purple)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.purple.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
+                workflowCard(task)
                 if !task.plan.acceptance.isEmpty {
                     acceptanceCard(task.plan.acceptance)
                 }
@@ -550,8 +760,8 @@ public struct TeamTasksView: View {
                 if task.report?.reuseInvalidated == true {
                     Text(L.string("team.resume.invalidated")).font(.callout).foregroundStyle(.secondary)
                 }
-                if !task.status.isTerminal, !progressEntries.isEmpty {
-                    progressSection
+                if !task.status.isTerminal {
+                    TeamLiveProgressSection(run: .init(space: space, taskID: task.id))
                 }
                 subtasksSection(task)
                 writeChangesSection(task)
@@ -570,6 +780,15 @@ public struct TeamTasksView: View {
                     .font(.title3.weight(.semibold))
                     .textSelection(.enabled)
                 Spacer(minLength: 0)
+                if let sourceSessionID = task.plan.sourceSessionID {
+                    Button {
+                        onDismissParent?()
+                        ProductRoute.open(space: space, page: "chat", sessionID: sourceSessionID)
+                    } label: {
+                        Label(L.string("team.open_source_chat"), systemImage: "bubble.left.and.bubble.right")
+                    }
+                    .controlSize(.small)
+                }
                 Button(L.string("team.discussion.from_task")) { discuss(task) }.controlSize(.small)
                 retryButton(task)
                 StatusBadge(text: statusText(task.status), color: statusColor(task.status))
@@ -594,6 +813,10 @@ public struct TeamTasksView: View {
                         ),
                         systemImage: "chart.bar"
                     )
+                    if let costText = conservativeCostText(for: task) {
+                        Text(costText)
+                            .monospacedDigit()
+                    }
                     Label(
                         String(format: "%.1fs", report.usage.duration),
                         systemImage: "clock"
@@ -612,25 +835,119 @@ public struct TeamTasksView: View {
         .meetCard()
     }
 
-    private func workflowCard(_ plan: TeamPlan) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func conservativeCostText(for task: TeamTaskRecord) -> String? {
+        guard let subtasks = task.report?.subtasks, !subtasks.isEmpty, !modelPrices.isEmpty else { return nil }
+        var currency: String?
+        var totalUpperBound = 0.0
+        var matchedAny = false
+        for subtask in subtasks where subtask.usage.tokens > 0 {
+            guard let model = subtask.assignment?.model,
+                  let price = modelPrices.first(where: { $0.model == model && $0.isValid && !CloudProvider.isImageGenerationModel($0.model) }) else {
+                return nil
+            }
+            if let existing = currency, existing != price.currency { return nil }
+            currency = price.currency
+            let rate = max(price.inputPerMillion, price.outputPerMillion)
+            totalUpperBound += Double(subtask.usage.tokens) * rate / 1_000_000
+            matchedAny = true
+        }
+        guard matchedAny, let currency else { return nil }
+        return "≤ \(currency) \(String(format: "%.4f", totalUpperBound))"
+    }
+
+    private func workflowCard(_ task: TeamTaskRecord) -> some View {
+        let plan = task.plan
+        let layers = Self.topologicalLayers(for: plan.subtasks)
+        let reportsByID = Dictionary(uniqueKeysWithValues: (task.report?.subtasks ?? []).map { ($0.id, $0) })
+        let indexByID = Dictionary(uniqueKeysWithValues: plan.subtasks.enumerated().map { ($0.element.id, $0.offset + 1) })
+        return VStack(alignment: .leading, spacing: 10) {
             Label(plan.effectiveWorkflow.displayName, systemImage: plan.effectiveWorkflow.symbol).font(.headline)
             Text(plan.effectiveWorkflow.explanation).font(.caption).foregroundStyle(.secondary)
             if let reason = plan.collaborationReason { Text(reason).font(.callout).textSelection(.enabled) }
-            ForEach(Array(plan.subtasks.enumerated()), id: \.element.id) { index, subtask in
-                let dependencies = plan.subtasks.filter { subtask.dependsOn.contains($0.id) }.map(subtaskName)
-                HStack(alignment: .top, spacing: 8) {
-                    Text("\(index + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(subtaskName(subtask)).font(.subheadline)
-                        Text(dependencies.isEmpty ? L.string("team.workflow.independent")
-                            : L.format("team.workflow.depends", dependencies.joined(separator: " · ")))
-                            .font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(layers.enumerated()), id: \.offset) { layerIndex, layer in
+                    if layerIndex > 0 {
+                        Image(systemName: "arrow.down")
+                            .meetIcon(.micro, weight: .semibold)
+                            .foregroundStyle(.tertiary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
+                    HStack(alignment: .top, spacing: 8) {
+                        ForEach(layer) { subtask in
+                            let report = reportsByID[subtask.id]
+                            let number = indexByID[subtask.id] ?? 0
+                            let statusTint: Color = report.map { outcomeColor($0.outcome) } ?? .secondary
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(statusTint)
+                                        .frame(width: 7, height: 7)
+                                    Text("\(number). \(subtaskName(subtask))")
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                HStack(spacing: 4) {
+                                    Text(subtask.role.displayName)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    if let name = report?.assignment?.name {
+                                        Text("· @\(name)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                if let report {
+                                    HStack(spacing: 6) {
+                                        Text(outcomeText(report.outcome))
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(statusTint)
+                                        if report.usage.tokens > 0 {
+                                            Text("\(report.usage.tokens) tok")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(NavigationAppearance.supportingText)
+                                        }
+                                    }
+                                } else {
+                                    Text(L.string("team.status.pending"))
+                                        .font(.caption2)
+                                        .foregroundStyle(NavigationAppearance.supportingText)
+                                }
+                            }
+                            .padding(9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(statusTint.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(statusTint.opacity(0.28), lineWidth: 1)
+                            )
+                        }
                     }
                 }
             }
         }
         .padding(16).frame(maxWidth: .infinity, alignment: .leading).meetCard()
+    }
+
+    /// 按依赖深度将 DAG 子任务分为拓扑层级：同层并行展示，下游居于下方以箭头衔接。
+    private static func topologicalLayers(for subtasks: [TeamSubtask]) -> [[TeamSubtask]] {
+        let byID = Dictionary(uniqueKeysWithValues: subtasks.map { ($0.id, $0) })
+        var depthCache: [UUID: Int] = [:]
+        func depth(of id: UUID, visiting: Set<UUID>) -> Int {
+            if let cached = depthCache[id] { return cached }
+            guard let node = byID[id], !visiting.contains(id) else { return 0 }
+            let nextVisiting = visiting.union([id])
+            let d = node.dependsOn.map { depth(of: $0, visiting: nextVisiting) + 1 }.max() ?? 0
+            depthCache[id] = d
+            return d
+        }
+        let maxDepth = subtasks.map { depth(of: $0.id, visiting: []) }.max() ?? 0
+        var layers = Array(repeating: [TeamSubtask](), count: maxDepth + 1)
+        for subtask in subtasks {
+            let d = depth(of: subtask.id, visiting: [])
+            layers[d].append(subtask)
+        }
+        return layers.filter { !$0.isEmpty }
     }
 
     @ViewBuilder
@@ -727,9 +1044,9 @@ public struct TeamTasksView: View {
                     color: report.map { outcomeColor($0.outcome) } ?? .secondary
                 )
                 Spacer(minLength: 0)
-                Text(subtask.role.rawValue)
+                Text(subtask.role.displayName)
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(NavigationAppearance.supportingText)
             }
             DisclosureGroup(L.string("team.subtask.instructions")) {
                 VStack(alignment: .leading, spacing: 5) {
@@ -760,7 +1077,7 @@ public struct TeamTasksView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(L.string("team.evidence"))
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(NavigationAppearance.supportingText)
                         ForEach(Array(report.evidence.prefix(4).enumerated()), id: \.offset) { _, item in
                             Text("• \(item)")
                                 .font(.caption2)
@@ -772,43 +1089,12 @@ public struct TeamTasksView: View {
             } else {
                 Text(L.string("team.subtask.pending_hint"))
                     .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(NavigationAppearance.supportingText)
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .meetCard()
-    }
-
-    private var progressSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(L.string("team.progress.title"))
-                .font(.headline)
-            ForEach(progressEntries) { entry in
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L.teamMessage(entry.subtaskTitle))
-                            .font(.subheadline.weight(.medium))
-                        Text(entry.agentName)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(entry.toolName == "starting"
-                            ? L.string("team.progress.starting")
-                            : entry.toolName)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                        Text(entry.updatedAt, style: .relative)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .padding(10)
-                .meetCard()
-            }
-        }
     }
 
     @ViewBuilder
@@ -844,12 +1130,30 @@ public struct TeamTasksView: View {
     }
 
     private func writeRow(_ record: TeamWriteRecord) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let diffText = record.oldContent.flatMap { FileChangePreviewBuilder.textDiff(old: $0, new: record.newContent) }
+        let lineDelta = diffText.map(Self.diffLineCounts)
+        let showFull = showFullWritePreviewIDs.contains(record.id)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text(record.path)
                     .font(.system(size: 11, design: .monospaced))
                     .lineLimit(1)
                     .textSelection(.enabled)
+                if let delta = lineDelta {
+                    HStack(spacing: 4) {
+                        if delta.added > 0 {
+                            Text("+\(delta.added)").foregroundStyle(.green)
+                        }
+                        if delta.removed > 0 {
+                            Text("-\(delta.removed)").foregroundStyle(.red)
+                        }
+                    }
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                } else if record.oldContent == nil {
+                    Text(L.string("team.approvals.new_file"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.green)
+                }
                 Spacer(minLength: 0)
                 StatusBadge(
                     text: L.string(record.isReverted ? "team.writes.reverted" : "team.writes.available"),
@@ -858,29 +1162,55 @@ public struct TeamTasksView: View {
             }
             Text(record.createdAt.formatted(date: .abbreviated, time: .shortened))
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(NavigationAppearance.supportingText)
             DisclosureGroup(L.string("team.writes.preview")) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(L.string("team.writes.previous"))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    ScrollView {
-                        Text(record.oldContent ?? L.string("team.writes.new_file"))
-                            .font(.system(size: 10, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    if let diffText, !diffText.isEmpty {
+                        HStack {
+                            Spacer()
+                            Toggle(L.string("coding.review.full"), isOn: Binding(
+                                get: { showFull },
+                                set: { enabled in
+                                    if enabled { showFullWritePreviewIDs.insert(record.id) }
+                                    else { showFullWritePreviewIDs.remove(record.id) }
+                                }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .controlSize(.small)
+                        }
                     }
-                    .frame(maxHeight: 100)
-                    Text(L.string("team.writes.current"))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    ScrollView {
-                        Text(record.newContent)
-                            .font(.system(size: 10, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    if let diffText, !diffText.isEmpty, !showFull {
+                        ScrollView {
+                            DiffTextView(diff: diffText)
+                        }
+                        .frame(maxHeight: 220)
+                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                    } else {
+                        Text(L.string("team.writes.previous"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ScrollView {
+                            Text(record.oldContent ?? L.string("team.writes.new_file"))
+                                .font(.system(size: 10, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(6)
+                        }
+                        .frame(maxHeight: 110)
+                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                        Text(L.string("team.writes.current"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ScrollView {
+                            Text(record.newContent)
+                                .font(.system(size: 10, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(6)
+                        }
+                        .frame(maxHeight: 140)
+                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
                     }
-                    .frame(maxHeight: 140)
                 }
                 .padding(.top, 4)
             }
@@ -903,12 +1233,14 @@ public struct TeamTasksView: View {
         .meetCard()
     }
 
-    private func loadProgress() async {
-        guard let taskID = selectedTaskID else {
-            progressEntries = []
-            return
+    private static func diffLineCounts(_ diff: String) -> (added: Int, removed: Int) {
+        var added = 0
+        var removed = 0
+        for line in diff.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.hasPrefix("+") && !line.hasPrefix("+++") { added += 1 }
+            else if line.hasPrefix("-") && !line.hasPrefix("---") { removed += 1 }
         }
-        progressEntries = await TeamProgressCenter.shared.progress(taskID: taskID)
+        return (added, removed)
     }
 
     private func loadWriteRecords() async {
@@ -965,38 +1297,160 @@ public struct TeamTasksView: View {
     private func artifactsSection(_ task: TeamTaskRecord) -> some View {
         let artifacts = task.report?.artifacts ?? []
         VStack(alignment: .leading, spacing: 8) {
-            Text(L.string("team.artifacts"))
-                .font(.headline)
+            HStack(spacing: 8) {
+                Text(L.string("team.artifacts"))
+                    .font(.headline)
+                if let artifactFeedback {
+                    Text(artifactFeedback)
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+            }
             if artifacts.isEmpty {
                 Text(L.string("team.artifacts.empty"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(artifacts) { artifact in
-                    DisclosureGroup {
-                        Text(artifact.excerpt(maxCharacters: 8_000))
-                            .font(.system(size: 11, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.top, 6)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text("[\(artifact.kind)]")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                            Text(L.teamMessage(artifact.title))
-                                .font(.subheadline.weight(.medium))
-                            Spacer(minLength: 0)
-                            Text(artifact.producer)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        DisclosureGroup {
+                            Text(artifact.excerpt(maxCharacters: 8_000))
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 6)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text("[\(artifact.kind)]")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                Text(L.teamMessage(artifact.title))
+                                    .font(.subheadline.weight(.medium))
+                                Spacer(minLength: 0)
+                                Text(artifact.producer)
+                                    .font(.caption2)
+                                    .foregroundStyle(NavigationAppearance.supportingText)
+                            }
                         }
+                        HStack(spacing: 8) {
+                            Button {
+                                continueTeamArtifactInChat(artifact, task: task)
+                            } label: {
+                                Label(L.string("team.artifacts.continue_in_chat"), systemImage: "bubble.left.and.bubble.right")
+                            }
+                            Button {
+                                saveTeamArtifactToNote(artifact)
+                            } label: {
+                                Label(L.string("product.artifact.save_to_note"), systemImage: "note.text")
+                            }
+                            Button {
+                                saveTeamArtifactToKnowledge(artifact)
+                            } label: {
+                                Label(L.string("product.artifact.save_to_knowledge"), systemImage: "books.vertical")
+                            }
+                            Button {
+                                exportTeamArtifact(artifact)
+                            } label: {
+                                Label(L.string("product.artifact.export"), systemImage: "square.and.arrow.up")
+                            }
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(artifact.content, forType: .string)
+                                showArtifactFeedback(L.string("audio.action.copied"))
+                            } label: {
+                                Label(L.string("common.copy"), systemImage: "doc.on.doc")
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                     .padding(12)
                     .meetCard()
                 }
             }
         }
+    }
+
+    private func showArtifactFeedback(_ text: String) {
+        artifactFeedback = text
+        Task {
+            try? await Task.sleep(for: .seconds(2.2))
+            if artifactFeedback == text { artifactFeedback = nil }
+        }
+    }
+
+    private func exportTeamArtifact(_ artifact: TeamArtifact) {
+        let panel = NSSavePanel()
+        let cleanTitle = artifact.title
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        panel.nameFieldStringValue = (cleanTitle.isEmpty ? "artifact" : cleanTitle) + ".md"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try artifact.content.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            presentError(L.actionableError(error, fallbackKey: "error.actionable.team"))
+        }
+    }
+
+    private func continueTeamArtifactInChat(_ artifact: TeamArtifact, task: TeamTaskRecord) {
+        let title = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawContent = artifact.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let truncated = rawContent.count > 4_000
+        let excerpt = truncated ? String(rawContent.prefix(4_000)) : rawContent
+        let reference = ChatMessageReference(
+            kind: "team",
+            title: title.isEmpty ? L.string("team.artifacts") : title,
+            content: excerpt,
+            truncated: truncated,
+            sourceID: task.id.uuidString
+        )
+        onDismissParent?()
+        ProductRoute.open(
+            space: space,
+            page: "chat",
+            sessionID: task.plan.sourceSessionID,
+            references: [reference],
+            appendToActiveSession: true
+        )
+    }
+
+    private func saveTeamArtifactToNote(_ artifact: TeamArtifact) {
+        let originSpace = space
+        guard spaceScope.isCurrent, spaceScope.space == originSpace,
+              let noteStore = spaceScope.makeNoteStore() else {
+            presentError(L.string("error.database"))
+            return
+        }
+        let title = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = title.isEmpty ? artifact.content : "# \(title)\n\n\(artifact.content)"
+        Task {
+            do {
+                _ = try await noteStore.createQuickNote(text: body, image: nil, imageName: "", imageTitle: "")
+                guard !Task.isCancelled, spaceScope.isCurrent, spaceScope.space == originSpace else { return }
+                showArtifactFeedback(L.string("team.artifacts.saved_to_note"))
+            } catch {
+                guard !Task.isCancelled, spaceScope.isCurrent, spaceScope.space == originSpace else { return }
+                presentError(L.actionableError(error, fallbackKey: "error.database"))
+            }
+        }
+    }
+
+    private func saveTeamArtifactToKnowledge(_ artifact: TeamArtifact) {
+        let originSpace = space
+        guard spaceScope.isCurrent, spaceScope.space == originSpace else {
+            presentError(L.string("product.artifact.save_to_knowledge.failed"))
+            return
+        }
+        let title = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        knowledgeDraft = KnowledgeItem(
+            title: title.isEmpty ? L.string("team.artifacts") : title,
+            content: artifact.content,
+            kind: .document,
+            tags: ["Team", artifact.kind]
+        )
     }
 
     @ViewBuilder
@@ -1097,20 +1551,29 @@ public struct TeamTasksView: View {
     private func discuss(_ task: TeamTaskRecord) {
         Task {
             do {
-                guard spaceScope.isCurrent && spaceScope.space == space, let store = spaceScope.makeTeamDiscussionStore(),
-                      let source = try await self.store?.task(id: task.id), let service = spaceScope.makeAgentService() else {
+                guard spaceScope.isCurrent && spaceScope.space == space,
+                      let source = try await self.store?.task(id: task.id) else {
                     throw TeamDiscussionError.unavailable
                 }
-                var discussion = TeamDiscussion(title: String(source.goal.prefix(200)), sourceTaskID: source.id)
-                let agents = try await service.getAll()
-                discussion.memberIDs = Array(agents.filter(\.isEnabled).prefix(2).map(\.id))
-                let material = source.goal + "\n\n" + source.plan.acceptance.joined(separator: "\n")
-                    + "\n\n" + (source.report?.digest() ?? "")
-                guard material.count <= 16_000 else { throw TeamDiscussionError.limitReached }
-                discussion.messages = [.init(kind: .reference, speaker: L.string("team.discussion.reference"), text: material)]
-                let saved = try await store.save(discussion)
+                var summaryParts: [String] = []
+                if let verification = source.report?.verification {
+                    summaryParts.append(L.teamMessage(verification.summary))
+                }
+                if let subtasks = source.report?.subtasks, !subtasks.isEmpty {
+                    let bullets = subtasks.prefix(4).map { "- \($0.title): \($0.summary.prefix(160))" }
+                    summaryParts.append(bullets.joined(separator: "\n"))
+                }
+                if let questions = source.report?.openQuestions, !questions.isEmpty {
+                    summaryParts.append(questions.prefix(3).map { "• \($0)" }.joined(separator: "\n"))
+                }
+                let compactContext = String(summaryParts.joined(separator: "\n").prefix(1_200))
+                let draft = L.format("team.discussion.compact_prompt", source.goal, compactContext)
+                let workspaceID = source.plan.retryScope?.resourceContext.workspaceID
+                    ?? WorkspaceRegistry.shared.workspaces(for: space).first(where: \.isDefault)?.id
                 guard !Task.isCancelled, spaceScope.isCurrent && spaceScope.space == space else { return }
-                ProductRoute.post(.init(space: space, page: "team", contentID: saved.id.uuidString))
+                onDismissParent?()
+                ProductRoute.post(.init(space: space, page: "chat", draft: draft,
+                                        workspaceID: workspaceID, suggestedWorkflow: .discussion))
             } catch { presentError(L.actionableError(error, fallbackKey: "team.discussion.error")) }
         }
     }

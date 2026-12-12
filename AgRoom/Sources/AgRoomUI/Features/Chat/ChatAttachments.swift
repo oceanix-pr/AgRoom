@@ -24,41 +24,70 @@ extension ChatViewModel {
 
     // MARK: - Attachments
 
-    /// 待发附件落地为消息附件模型（导入失败时保留原文件名并以提示占位）
-    func importAttachments(_ urls: [URL]) async -> [ChatAttachment] {
+    struct AttachmentImportFailure: Sendable {
+        let name: String
+        let reason: AttachmentService.ImportError
+    }
+
+    struct AttachmentImportResult: Sendable {
+        var attachments: [ChatAttachment] = []
+        var failures: [AttachmentImportFailure] = []
+    }
+
+    /// Keep failure reasons out of persisted message metadata and model input.
+    func importAttachments(_ urls: [URL]) async -> AttachmentImportResult {
         let importAttachment = self.importAttachment, space = self.space, origins = artifactAttachmentOrigins
         let task = Task.detached(priority: .userInitiated) {
-            urls.compactMap { url -> ChatAttachment? in
-                guard !Task.isCancelled else { return nil }
+            var result = AttachmentImportResult()
+            for url in urls {
+                guard !Task.isCancelled else { break }
                 let imported: URL
                 do { imported = try importAttachment(url, space.rawValue) }
                 catch {
-                    guard !Task.isCancelled else { return nil }
-                    HubLogger.shared.warning("Chat attachment import failed: \(HubLogger.safeErrorSummary(error))")
-                    return ChatAttachment(
-                        name: url.lastPathComponent,
-                        path: url.path,
-                        isImage: ChatMediaKind.detect(url.absoluteString) == .image,
-                        importWarning: true
-                    )
+                    guard !Task.isCancelled else { break }
+                    let reason = AttachmentService.importFailureReason(error)
+                    HubLogger.shared.warning("Chat attachment import failed: reason=\(reason.rawValue), \(HubLogger.safeErrorSummary(error))")
+                    result.failures.append(.init(name: url.lastPathComponent, reason: reason))
+                    continue
                 }
-                return ChatAttachment(
+                result.attachments.append(ChatAttachment(
                     name: url.lastPathComponent,
                     path: imported.path,
                     isImage: ChatMediaKind.detect(imported.absoluteString) == .image,
                     sourceArtifactVersionID: origins[url]?.versionID,
                     sourceArtifactSpace: origins[url]?.sourceSpace
-                )
+                ))
             }
+            return result
         }
         return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
 
-    /// 重建发送给引擎的消息文本：用户文本 + 附件路径引用（重试时从附件元数据恢复）。
+    static func attachmentImportError(_ failures: [AttachmentImportFailure]) -> String {
+        let limit = 5
+        var lines = failures.prefix(limit).map { failure in
+            let name = String(failure.name.components(separatedBy: .controlCharacters).joined(separator: " ").prefix(200))
+            return L.format("chat.attach.failure.detail", name, L.errorDescription(failure.reason))
+        }
+        if failures.count > limit { lines.append(L.format("chat.attach.failure.more", failures.count - limit)) }
+        return L.format("chat.attach.failure", lines.joined(separator: "\n"))
+    }
+
+    /// 重建发送给引擎的消息文本：用户文本 + 结构化引用芯片 + 附件路径引用（重试时从元数据恢复）。
     /// 历史只标记归档状态。选中的旧文件随当前请求列出，避免历史裁剪后丢失可读路径。
     /// questionOverride：重试历史版本时以该版本的问句原文替代最新问句
     static func engineText(for message: ChatMessage, questionOverride: String? = nil, historical: Bool = false) -> String {
-        let content = questionOverride ?? message.content
+        var content = questionOverride ?? message.content
+        if let references = message.references, !references.isEmpty {
+            let blocks = references.map { reference in
+                let kindLabel = L.string("search.space.kind." + reference.kind)
+                let resolvedKind = kindLabel == "search.space.kind." + reference.kind ? reference.kind : kindLabel
+                let heading = L.format("search.space.reference.heading", resolvedKind, reference.title)
+                let excerptNote = reference.truncated ? L.string("search.space.excerpt") : nil
+                return reference.formattedPromptBlock(headingPrefix: heading, excerptNote: excerptNote)
+            }.joined(separator: "\n\n")
+            content = content.isEmpty ? blocks : content + "\n\n" + blocks
+        }
         guard let attachments = message.attachments, !attachments.isEmpty else {
             return content
         }
@@ -94,18 +123,40 @@ extension ChatViewModel {
 
     /// 追加待发附件（去重）
     func addAttachments(_ urls: [URL]) {
-        for url in urls where !pendingAttachments.contains(url) {
-            pendingAttachments.append(url)
-        }
+        guard !urls.isEmpty else { return }
+        var seen = Set(pendingAttachments)
+        let additions = urls.filter { seen.insert($0).inserted }
+        if !additions.isEmpty { pendingAttachments.append(contentsOf: additions) }
     }
 
     func appendSearchReference(_ preview: SpaceSearchPreview, expectedSessionID: UUID?) throws {
         guard spaceScope.isCurrent && spaceScope.space == space, preview.hit.space == space,
               activeSessionId == expectedSessionID, activeSkillGenerationOffer == nil,
               preview.canQuote else { throw SpaceSearchError.invalidScope }
-        let text = SearchReferenceDraft.text(preview)
-        inputText += (inputText.isEmpty ? "" : "\n\n") + text
-        saveDraftForActive()
+        let reference = ChatMessageReference(
+            kind: preview.hit.kind.rawValue,
+            title: preview.hit.title.isEmpty ? L.string("search.space.untitled") : preview.hit.title,
+            content: preview.content,
+            truncated: preview.truncated,
+            sourceID: preview.hit.sourceID
+        )
+        addReferences([reference])
+        if let sessionID = activeSessionId {
+            drafts[sessionID] = inputText.isEmpty ? nil : inputText
+            persistDrafts()
+        }
+    }
+
+    func addReferences(_ references: [ChatMessageReference]) {
+        for reference in references {
+            if !pendingReferences.contains(where: { $0.kind == reference.kind && $0.title == reference.title && $0.content == reference.content }) {
+                pendingReferences.append(reference)
+            }
+        }
+    }
+
+    func removeReference(_ id: UUID) {
+        pendingReferences.removeAll { $0.id == id }
     }
 
     func attachArtifactSnapshot(_ artifact: TaskArtifact, url: URL, store: TaskArtifactStore? = nil) {
@@ -118,14 +169,30 @@ extension ChatViewModel {
         } catch { errorMessage = L.errorDescription(error) }
     }
 
+    /// Transfers between the composer, drafts, the queue and an import can change
+    /// several owners synchronously. Inspect their final state once on the next actor turn.
+    func scheduleAttachmentPrune() {
+        guard attachmentPruneTask == nil,
+              !managedPastes.isEmpty || !artifactAttachmentPins.isEmpty || !artifactAttachmentOrigins.isEmpty else { return }
+        attachmentPruneTask = Task { [weak self] in
+            guard let self else { return }
+            attachmentPruneTask = nil
+            pruneArtifactAttachmentPins()
+        }
+    }
+
     func pruneArtifactAttachmentPins() {
-        let used = Set(importingURLs.values.flatMap { $0 } + pendingAttachments + draftAttachments.values.flatMap { $0 } + sendQueue.attachmentURLs + skillGenerationOffers.values.flatMap(\.attachments))
+        var used = Set(pendingAttachments)
+        for urls in importingURLs.values { used.formUnion(urls) }
+        for urls in draftAttachments.values { used.formUnion(urls) }
+        for offer in skillGenerationOffers.values { used.formUnion(offer.attachments) }
+        used.formUnion(sendQueue.attachmentURLs)
         for url in managedPastes.subtracting(used) {
             SpaceTemporaryImages().discardPaste(url, space: space)
             managedPastes.remove(url)
         }
-        artifactAttachmentPins = artifactAttachmentPins.filter { used.contains($0.key) }
-        artifactAttachmentOrigins = artifactAttachmentOrigins.filter { used.contains($0.key) }
+        for url in artifactAttachmentPins.keys where !used.contains(url) { artifactAttachmentPins[url] = nil }
+        for url in artifactAttachmentOrigins.keys where !used.contains(url) { artifactAttachmentOrigins[url] = nil }
     }
 
     func removeAttachment(_ url: URL) {

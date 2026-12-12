@@ -7,6 +7,8 @@ public struct TeamAssignment: Codable, Equatable, Sendable {
     public let providerID: UUID?
     public let model: String
     public let reason: Reason
+    /// Set only from the worker's real skill_load receipt, never from the proposed plan.
+    public var loadedSkill: String? = nil
 }
 
 public enum TeamAssignmentError: String, Error, LocalizedError, Sendable {

@@ -1,0 +1,3 @@
+#include "Signing.xcconfig"
+#include "Version.xcconfig"
+#include? "Version.local.xcconfig"

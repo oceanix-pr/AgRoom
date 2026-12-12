@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Observation
 import AgRoomUI
 import AgRoomCore
 
@@ -8,7 +9,12 @@ import AgRoomCore
 /// 应用代理：菜单栏状态项常驻 + 窗口重开处理
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    let updates = AppUpdateService()
     private var statusItem: NSStatusItem?
+    private var pinnedAppsMenuItem: NSMenuItem?
+    private var hotkeyHintMenuItem: NSMenuItem?
+    private var pinnedAppsObserver: NSObjectProtocol?
+    private var hotkeyPreferencesObserver: NSObjectProtocol?
     private var menuBarRobot: MenuBarRobotController?
     private weak var menuBarHub: Hub?
     var createMainWindow: (@MainActor () -> Void)?
@@ -22,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindow: NSWindow? { NSApp.agRoomMainWindow }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        for space in AppSpace.allCases { SpaceTemporaryImages().discardOrphanFrames(space: space) }
         // 外观偏好（设置页持久化；nil = 跟随系统）
         let saved = UserDefaults.standard.string(forKey: "agroom.appearance") ?? ""
         AppAppearance.apply(AppAppearance(rawValue: saved) ?? .system)
@@ -33,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DaemonSupervisor.shared.start()
         // 定时任务：App 内调度，关闭窗口后仍驻留菜单栏执行
         ScheduledTaskCenter.shared.start()
+        updates.start()
         // 允许通过背景区域拖动窗口（默认标题栏下保留，拖拽体验不变）
         for window in NSApp.windows {
             window.isMovableByWindowBackground = true
@@ -46,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 正在投递时让用户明确选择「稍后退出」或「立即退出」（投递是已发生的外部副作用）。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isResolvingTermination { return .terminateLater }
+        if updates.installationRequested && !updates.canInstall() { return .terminateCancel }
         if MailComposeLifecycle.hasInFlightSends {
             isResolvingTermination = true
             presentSendInFlightAlert()
@@ -61,10 +70,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 有邮件正在投递时的退出确认。
     private func presentSendInFlightAlert() {
         let alert = NSAlert()
+        alert.alertStyle = .warning
         alert.messageText = L.string("mail.exit.sending.title")
         alert.informativeText = L.string("mail.exit.sending.message")
         alert.addButton(withTitle: L.string("mail.exit.sending.wait"))
-        alert.addButton(withTitle: L.string("mail.exit.sending.quit"))
+        let quitButton = alert.addButton(withTitle: L.string("mail.exit.sending.quit"))
+        quitButton.hasDestructiveAction = true
         let handle: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             Task { @MainActor in
                 guard let self else { return }
@@ -85,11 +96,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func finishTermination() async {
+        let installingUpdate = updates.installationRequested
         let canQuit = await AppQuitSequence.shouldQuit(
-            markdown: {
-                if await MarkdownDraftLifecycle.saveAll() { return true }
-                return self.confirmDiscard(title: "md.draft.save_failed", message: "md.draft.exit_failed")
-            },
+            markdown: { true },
             mail: {
                 guard await MailComposeLifecycle.saveAllDrafts() else {
                     self.presentTerminationBlockedAlert(messageKey: "mail.exit.draft_failed", titleKey: "mail.compose.saveDraftFailed")
@@ -99,6 +108,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             nativeApps: {
                 if await NativeAppLifecycle.saveAll() { return true }
+                if installingUpdate {
+                    self.presentTerminationBlockedAlert(messageKey: "updates.busy.detail", titleKey: "updates.busy.title")
+                    return false
+                }
                 return self.confirmDiscard(title: "apps.close.failed", message: "apps.exit.failed")
             },
             prepareNotes: {
@@ -108,56 +121,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 return true
             },
-            handoff: { await self.performTerminationHandoff() },
+            handoff: {
+                // Never launch the old relay daemon while replacing the app bundle.
+                if installingUpdate {
+                    await self.sweepTemporaryImages()
+                    return self.updates.canInstall()
+                }
+                return await self.performTerminationHandoff()
+            },
             resumeNotes: { NotesLifecycle.resumeAfterCancelledExit() },
             resumeApps: { NativeAppLifecycle.resumeVisible() }
         )
         if !canQuit { isResolvingTermination = false }
-        if canQuit { await sweepTemporaryImages() }
+        if canQuit && !installingUpdate { await sweepTemporaryImages() }
         NSApp.reply(toApplicationShouldTerminate: canQuit)
     }
 
     private func confirmDiscard(title: String, message: String) -> Bool {
         let alert = NSAlert()
+        alert.alertStyle = .warning
         alert.messageText = L.string(title)
         alert.informativeText = L.string(message)
         alert.addButton(withTitle: L.string("common.cancel"))
-        alert.addButton(withTitle: L.string("apps.close.discard"))
+        let discardButton = alert.addButton(withTitle: L.string("apps.close.discard"))
+        discardButton.hasDestructiveAction = true
         return alert.runModal() == .alertSecondButtonReturn
     }
 
-    /// Persist only complete boundaries, then wait for a new-version Daemon
-    /// to acknowledge that it can take the global lock after an older one.
-    /// A local run whose result or suspension has not been saved keeps App
-    /// termination pending until the user returns and it finishes safely.
     private func performTerminationHandoff() async -> Bool {
-        let runs = ChatRunRegistry.shared
-        guard !runs.hasUnhandoffableRunningRuns else {
-            presentTerminationBlockedAlert(messageKey: "app.exit.active.message")
-            return false
-        }
-        let handedOff = runs.handoffAllAndCancel()
-        // A prior failed READY attempt may already have left a valid
-        // Daemon-owned record. A later quit still needs a live successor even
-        // when no local run remains to hand off in this attempt.
-        if handedOff > 0 || DaemonHandoffStore.standard.hasActionableRecords || NoteBackgroundHandoff.hasRequests {
-            guard await DaemonController.spawnRelayDaemon() else {
-                presentTerminationBlockedAlert(messageKey: "app.exit.relay_failed.message")
-                return false
+        let result = await ChatRunRegistry.shared.prepareForQuit(
+            confirmStop: { details in
+                self.confirmQuit(message: "app.exit.active.message", action: "app.exit.stop", details: details)
+            },
+            confirmUnfinished: {
+                self.confirmQuit(message: "app.exit.unfinished.message", action: "app.exit.anyway")
+            },
+            ensureRelay: { handedOff in
+                // A previous READY failure can leave records even with no new handoffs.
+                guard handedOff > 0 || DaemonHandoffStore.standard.hasActionableRecords || NoteBackgroundHandoff.hasRequests
+                else { return true }
+                return await DaemonController.spawnRelayDaemon()
             }
+        )
+        switch result {
+        case .ready: return true
+        case .cancelled: return false
+        case .relayFailed: presentTerminationBlockedAlert(messageKey: "app.exit.relay_failed.message")
+        case .uncertainHandoff: presentTerminationBlockedAlert(messageKey: "app.exit.uncertain.message")
         }
-        // The READY wait is an async boundary. Recheck local ownership before
-        // allowing the App to disappear, including a run started meanwhile.
-        guard !runs.hasUncertainHandoffClaims,
-              !runs.hasUnhandoffableRunningRuns,
-              runs.handoffableRunCount == 0 else {
-            presentTerminationBlockedAlert(messageKey: "app.exit.active.message")
-            return false
-        }
-        return true
+        return false
     }
 
-    private func presentTerminationBlockedAlert(messageKey: String, titleKey: String = "app.exit.active.title") {
+    private func confirmQuit(message: String, action: String, details: [String] = []) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L.string("app.exit.tasks.title")
+        alert.informativeText = ([L.string(message)] + details.prefix(6)).joined(separator: "\n")
+        alert.addButton(withTitle: L.string("common.cancel")).keyEquivalent = "\r"
+        alert.addButton(withTitle: L.string(action)).hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    private func presentTerminationBlockedAlert(
+        messageKey: String,
+        titleKey: String = "app.exit.active.title"
+    ) {
         let alert = NSAlert()
         alert.messageText = L.string(titleKey)
         alert.informativeText = L.string(messageKey)
@@ -190,6 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for space in AppSpace.allCases { SpaceTemporaryImages().discardOrphanFrames(space: space) }
         ScopedHTTPTransportPool.shared.invalidateAll()
         ManagedSubprocessLifetime.shutdownAllWorkers()
         SourceKitLSPTransport.invalidateAll()
@@ -247,13 +276,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         showItem.target = self
         menu.addItem(showItem)
+        menu.addItem(.separator())
 
-        for command in [AppMenuCommand.newChat, .search, .taskCenter, .artifactLibrary, .noteRecording, .noteScreenshot, .notePaste] {
+        // 菜单栏直切工作空间 / 生活空间，保留双空间心智并支持就地切换
+        for space in AppSpace.allCases {
+            let spaceItem = NSMenuItem(
+                title: L.string(space.nameKey),
+                action: #selector(switchSpaceFromMenuBar(_:)),
+                keyEquivalent: ""
+            )
+            spaceItem.target = self
+            spaceItem.representedObject = space
+            spaceItem.state = (menuBarHub?.spaceStore.current == space) ? .on : .off
+            menu.addItem(spaceItem)
+        }
+        menu.addItem(.separator())
+
+        for command in [AppMenuCommand.quickCapture, .newChat, .search, .taskCenter, .artifactLibrary, .noteRecording, .noteScreenshot, .notePaste] {
             let entry = NSMenuItem(title: L.string(command.labelKey), action: #selector(performMenuCommand(_:)), keyEquivalent: "")
             entry.target = self; entry.representedObject = command.rawValue
             menu.addItem(entry)
         }
         menu.addItem(.separator())
+
+        let pinnedItem = NSMenuItem(title: L.string("apps.menubar.section"), action: nil, keyEquivalent: "")
+        pinnedItem.submenu = NSMenu()
+        pinnedItem.isHidden = true
+        menu.addItem(pinnedItem)
+        pinnedAppsMenuItem = pinnedItem
 
         let appsItem = NSMenuItem(title: L.string("nav.apps"), action: #selector(openApps), keyEquivalent: "")
         appsItem.target = self
@@ -276,10 +326,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         helpItem.target = self
         menu.addItem(helpItem)
 
-        // 全局快捷键提示（只读展示项）
-        let hintItem = NSMenuItem(title: "⌥⌘Space", action: nil, keyEquivalent: "")
+        // 全局快捷键提示（动态跟随用户配置的全局热键）
+        let hintItem = NSMenuItem(title: GlobalHotkeyPreferences.formattedToggleShortcut(), action: nil, keyEquivalent: "")
         hintItem.isEnabled = false
         menu.addItem(hintItem)
+        hotkeyHintMenuItem = hintItem
+        if hotkeyPreferencesObserver == nil {
+            hotkeyPreferencesObserver = NotificationCenter.default.addObserver(
+                forName: GlobalHotkeyPreferences.didChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.hotkeyHintMenuItem?.title = GlobalHotkeyPreferences.formattedToggleShortcut()
+                }
+            }
+        }
 
         menu.addItem(.separator())
 
@@ -297,16 +359,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menuBarRobot = robot
             menu.delegate = robot
             if let hub = menuBarHub { robot.bind(hub: hub) }
+            installMenuBarDropTarget(on: button)
         }
+    }
+
+    /// 菜单栏图标拖放接收：拖入 Finder 文件、截图或文本时直接唤起悬浮快问/速记栏。
+    private func installMenuBarDropTarget(on button: NSStatusBarButton) {
+        let overlay = MenuBarDropOverlayView(frame: button.bounds) { [weak self] urls, text in
+            guard let self, let hub = self.menuBarHub else { return }
+            QuickCapturePanelController.shared.show(
+                hub: hub,
+                initialText: text ?? "",
+                initialFileURLs: urls,
+                initialMode: urls.isEmpty ? .ask : .note,
+                onOpenMainWindow: { [weak self] in self?.showMainWindow() }
+            )
+        }
+        overlay.autoresizingMask = [.width, .height]
+        button.addSubview(overlay)
     }
 
     func bindMenuBar(to hub: Hub) {
         menuBarHub = hub
         menuBarRobot?.bind(hub: hub)
+        if pinnedAppsObserver == nil {
+            pinnedAppsObserver = NotificationCenter.default.addObserver(
+                forName: MenuBarPinnedApps.didChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.refreshPinnedAppsMenu() }
+            }
+        }
+        refreshSpaceMenuState()
+    }
+
+    func refreshSpaceMenuState() {
+        guard let menu = statusItem?.menu, let current = menuBarHub?.spaceStore.current else { return }
+        for item in menu.items {
+            if let space = item.representedObject as? AppSpace {
+                item.title = L.string(space.nameKey)
+                item.state = (space == current) ? .on : .off
+            }
+        }
+        refreshPinnedAppsMenu()
+    }
+
+    private func refreshPinnedAppsMenu() {
+        guard let pinnedAppsMenuItem, let hub = menuBarHub else { return }
+        pinnedAppsMenuItem.title = L.string("apps.menubar.section")
+        let space = hub.spaceStore.current
+        Task {
+            let items = await MenuBarPinnedApps.pinnedItems(hub: hub, space: space)
+            guard self.menuBarHub?.spaceStore.current == space else { return }
+            let submenu = NSMenu()
+            for entry in items {
+                let menuItem = NSMenuItem(title: entry.title, action: #selector(openPinnedMiniApp(_:)), keyEquivalent: "")
+                menuItem.target = self
+                menuItem.representedObject = entry.id
+                submenu.addItem(menuItem)
+            }
+            pinnedAppsMenuItem.submenu = submenu
+            pinnedAppsMenuItem.isHidden = items.isEmpty
+        }
+    }
+
+    @objc private func openPinnedMiniApp(_ sender: NSMenuItem) {
+        guard let appID = sender.representedObject as? String, let hub = menuBarHub else { return }
+        MenuBarPinnedApps.openPinned(appID: appID, hub: hub, space: hub.spaceStore.current)
+    }
+
+    @objc private func switchSpaceFromMenuBar(_ sender: NSMenuItem) {
+        guard let space = sender.representedObject as? AppSpace, let hub = menuBarHub else { return }
+        hub.spaceStore.switchTo(space)
+        refreshSpaceMenuState()
+        showMainWindow()
     }
 
     func refreshMenuTitles() {
         guard let menu = statusItem?.menu else { return }
+        refreshSpaceMenuState()
         for item in menu.items {
             if let raw = item.representedObject as? String, let command = AppMenuCommand(rawValue: raw) {
                 item.title = L.string(command.labelKey)
@@ -338,6 +470,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func perform(_ command: AppMenuCommand) {
         guard let hub = menuBarHub else { return }
+        if command == .quickCapture {
+            QuickCapturePanelController.shared.toggle(hub: hub) { [weak self] in
+                self?.showMainWindow()
+            }
+            return
+        }
         showMainWindow()
         AppNavigation.shared.perform(command, space: hub.spaceStore.current)
     }
@@ -363,7 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 /// 主窗口查找：仅接受显式身份，关闭后由 Window scene 重建。
 ///
-/// 撰写窗口有自己的标识，因此不会在「显示阿吉屋」「设置」等入口里被误当作主窗口。
+/// 撰写窗口有自己的标识，因此不会在「显示阿吉屋」等入口里被误当作主窗口。
 extension NSApplication {
     var agRoomMainWindow: NSWindow? {
         windows.first { $0.identifier == AgRoomWindowIdentifier.main }
@@ -380,6 +518,7 @@ struct AgRoom: App {
         Window(L.string("app.name"), id: "agroom.main") {
             RootView(hub: hub)
                 .environment(languageManager)
+                .environment(\.appUpdateActions, appDelegate.updates.actions)
                 .environment(\.locale, Locale(identifier: languageManager.activeLanguageCode))
                 .environment(\.layoutDirection, languageManager.layoutDirection)
                 .id(languageManager.version)
@@ -393,8 +532,13 @@ struct AgRoom: App {
         .commands {
             ReadingTextCommands()
             AppMenuCommands(openPage: openMainWindow, perform: appDelegate.perform, currentSpace: { hub.spaceStore.current })
-            CommandMenu(L.string("nav.apps")) {
-                Button(L.string("apps.show")) { openMainWindow(page: .apps) }
+            CommandGroup(after: .appInfo) {
+                if let updates = appDelegate.updates.actions {
+                    Button(L.string("updates.check"), action: updates.check)
+                        .disabled(!updates.canCheck)
+                } else if let url = AppUpdateActions.releasesURL {
+                    Link(L.string("updates.releases"), destination: url)
+                }
             }
             CommandGroup(replacing: .appSettings) {
                 Button(L.string("nav.settings")) {
@@ -411,10 +555,6 @@ struct AgRoom: App {
     }
 
     /// 唤起主窗口并跳转到指定功能页
-    ///
-    /// 设置与帮助都集成在主窗口导航中：这里先定位主窗口，再通过
-    /// `AppNavigation` 驱动页内切换；主窗口尚未挂载时跳转会被挂起，
-    /// 窗口挂载后自动补发。
     private func openMainWindow(page: HubNavItem) {
         appDelegate.openMainWindow(page: page)
     }
@@ -520,5 +660,68 @@ private struct MainWindowConfiguration: NSViewRepresentable {
             }
             return true
         }
+    }
+}
+
+/// 菜单栏状态项拖放透明覆盖层：不拦截正常点击，仅在拖入文件或文本时高亮并触发快问/速记栏。
+@MainActor
+private final class MenuBarDropOverlayView: NSView {
+    private let onDrop: @MainActor ([URL], String?) -> Void
+    private var isDragHighlighted = false {
+        didSet { needsDisplay = true }
+    }
+
+    init(frame: NSRect, onDrop: @escaping @MainActor ([URL], String?) -> Void) {
+        self.onDrop = onDrop
+        super.init(frame: frame)
+        registerForDraggedTypes([.fileURL, .string])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func mouseDown(with event: NSEvent) {
+        superview?.mouseDown(with: event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        superview?.rightMouseDown(with: event)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard isDragHighlighted else { return }
+        NSColor.controlAccentColor.withAlphaComponent(0.28).setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 2), xRadius: 4, yRadius: 4).fill()
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard canAccept(sender.draggingPasteboard) else { return [] }
+        isDragHighlighted = true
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        isDragHighlighted = false
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        canAccept(sender.draggingPasteboard)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        isDragHighlighted = false
+        let pasteboard = sender.draggingPasteboard
+        let urls = (pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        let text = urls.isEmpty ? pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        guard !urls.isEmpty || (text?.isEmpty == false) else { return false }
+        onDrop(urls, text)
+        return true
+    }
+
+    private func canAccept(_ pasteboard: NSPasteboard) -> Bool {
+        if let types = pasteboard.types {
+            return types.contains(.fileURL) || types.contains(.string)
+        }
+        return false
     }
 }

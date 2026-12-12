@@ -193,6 +193,6 @@ struct ArtifactDiffSheet: View {
                 .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             ArtifactDiffView(comparison: comparison, height: nil)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }.padding(20).frame(minWidth: 760, idealWidth: 1000, minHeight: 560, idealHeight: 700)
+        }.padding(20).resizableSheet(minWidth: 680, idealWidth: 1000, minHeight: 480, idealHeight: 700)
     }
 }

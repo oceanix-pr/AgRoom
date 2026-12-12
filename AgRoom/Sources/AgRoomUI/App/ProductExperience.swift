@@ -3,6 +3,13 @@ import QuickLookUI
 import SwiftUI
 import AgRoomCore
 
+/// A navigation draft only; opening it never sends a discussion turn or enables tools.
+struct DiscussionComposerSeed: Sendable, Identifiable {
+    let id = UUID()
+    let text: String
+    let members: [UUID]
+}
+
 @MainActor
 struct ProductRoute: Identifiable, Sendable {
     static let notification = Notification.Name("agroom.product.navigate")
@@ -21,12 +28,26 @@ struct ProductRoute: Identifiable, Sendable {
     var mailReference: MailSourceReference? = nil
     var artifactVersionID: UUID? = nil
     var showTasks = false
+    var initialTaskGroup: ProductTaskGroup? = nil
     var scheduledDraft: ScheduledTaskDraft? = nil
     var settingsTab: SettingsTab? = nil
+    var discussionDraft: DiscussionComposerSeed? = nil
+    var suggestedWorkflow: TeamWorkflow? = nil
+    var openArrangementEditor: Bool = false
+    var preselectedAgentID: UUID? = nil
+    var preselectedAgentName: String? = nil
+    var preselectedSkillSlug: String? = nil
+    var attachmentURLs: [URL] = []
+    var references: [ChatMessageReference] = []
+    var appendToActiveSession: Bool = false
+    var quickCapture: QuickCaptureTransfer?
     static func open(space: AppSpace, page: String, sessionID: UUID? = nil, draft: String? = nil, workspaceID: UUID? = nil,
-                     messageID: UUID? = nil, taskID: UUID? = nil, runID: UUID? = nil, draftMode: ChatMode? = nil) {
+                     messageID: UUID? = nil, taskID: UUID? = nil, runID: UUID? = nil, draftMode: ChatMode? = nil,
+                     references: [ChatMessageReference] = [],
+                     appendToActiveSession: Bool = false) {
         post(ProductRoute(space: space, page: page, sessionID: sessionID, draft: draft, workspaceID: workspaceID,
-            messageID: messageID, taskID: taskID, runID: runID, draftMode: draftMode))
+            messageID: messageID, taskID: taskID, runID: runID, draftMode: draftMode,
+            references: references, appendToActiveSession: appendToActiveSession))
     }
     static func post(_ route: ProductRoute) { NotificationCenter.default.post(name: notification, object: route) }
 
@@ -69,9 +90,69 @@ struct RequestContextView: View {
     let report: RequestContextReport
     let messages: [ChatMessage]
     let onQuote: (String) -> Void
+    var onQuoteReference: ((ChatMessageReference) -> Void)? = nil
+    var onSummarize: (() -> Void)? = nil
+    var onOpenMemory: (() -> Void)? = nil
+    var onDisableMemory: ((String) async -> Bool)? = nil
+    @State private var disabledMemories: Set<String> = []
+    @State private var disablingMemories: Set<String> = []
+
+    private var contextFill: (used: Int, budget: Int, ratio: Double)? {
+        guard let budget = report.contextTokenBudget, budget > 0 else { return nil }
+        let used = report.contextCompression?.tokensAfter ?? report.estimatedTokens
+        guard used > 0 else { return nil }
+        return (used, budget, min(1.0, Double(used) / Double(budget)))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(L.string("product.context.title")).font(.headline)
+            if let fill = contextFill {
+                let percent = Int((fill.ratio * 100).rounded())
+                let tint: Color = fill.ratio >= 0.90 ? .red : (fill.ratio >= 0.75 ? .orange : .green)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Label(L.string("chat.context.fill.title"), systemImage: "gauge.with.dots.needle.67percent")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(tint)
+                        Spacer()
+                        Text("\(percent)%")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(tint)
+                    }
+                    ProgressView(value: fill.ratio)
+                        .tint(tint)
+                    HStack(spacing: 8) {
+                        Text(L.format("chat.context.fill.detail", fill.used, fill.budget))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        if let onSummarize, (fill.ratio >= 0.75 || !report.omittedHistory.isEmpty) {
+                            Button(L.string("product.context.summary"), action: onSummarize)
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                        }
+                    }
+                }
+                .padding(10)
+                .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(tint.opacity(0.24), lineWidth: 1)
+                )
+            } else if let onSummarize, !report.omittedHistory.isEmpty {
+                HStack(spacing: 8) {
+                    Label(L.format("chat.context.omitted_badge", report.omittedHistory.count), systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer(minLength: 4)
+                    Button(L.string("product.context.summary"), action: onSummarize)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
             VStack(alignment: .leading, spacing: 6) {
                 Text(L.format("product.context.counts", report.includedHistory.count, report.omittedHistory.count, report.truncatedHistory.count))
                 Text(L.format("product.context.request", report.estimatedTokens, report.imageCount, report.toolNames.count, report.requestCount))
@@ -85,11 +166,68 @@ struct RequestContextView: View {
                 ForEach(report.attachments, id: \.self) { name in Text(L.format("product.context.attachment", name)) }
                 ForEach(report.attachmentWarnings ?? [], id: \.self) { name in Label(L.format("product.context.attachment.warning", name), systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
                 ForEach(report.omittedImages, id: \.self) { name in Label(L.format("product.context.image.omitted", name), systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
-                ForEach(Array((report.memoryContents ?? []).enumerated()), id: \.offset) { _, content in
-                    Text(L.format("product.context.memory", content)).textSelection(.enabled)
+                if let memories = report.memoryContents, !memories.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Label(L.string("nav.memory"), systemImage: "brain.head.profile")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if let onOpenMemory {
+                                Button(L.string("product.memory.review")) { onOpenMemory() }
+                                    .buttonStyle(.link)
+                            }
+                        }
+                        ForEach(Array(memories.enumerated()), id: \.offset) { _, content in
+                            let isDisabled = disabledMemories.contains(content)
+                            HStack(alignment: .top, spacing: 6) {
+                                Text(L.format("product.context.memory", content))
+                                    .textSelection(.enabled)
+                                    .strikethrough(isDisabled)
+                                    .foregroundStyle(isDisabled ? .secondary : .primary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                if let onDisableMemory {
+                                    if isDisabled {
+                                        Text(L.string("memory.status.disabled"))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    } else {
+                                        Button(L.string("memory.disable")) {
+                                            guard disablingMemories.insert(content).inserted else { return }
+                                            Task {
+                                                defer { disablingMemories.remove(content) }
+                                                if await onDisableMemory(content) {
+                                                    disabledMemories.insert(content)
+                                                }
+                                            }
+                                        }
+                                        .buttonStyle(.link)
+                                        .font(.caption2)
+                                        .disabled(disablingMemories.contains(content))
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                        }
+                    }
+                    .padding(.vertical, 2)
                 }
                 if let compressed = report.compressedToolResults, compressed > 0 {
                     Text(L.format("product.context.tool.truncated", compressed)).foregroundStyle(.orange)
+                }
+                if let nativeCompactions = report.nativeCompactions, nativeCompactions > 0 {
+                    Label(
+                        L.string("model.parameters.native_compaction") + (nativeCompactions > 1 ? " ×\(nativeCompactions)" : ""),
+                        systemImage: "arrow.down.right.and.arrow.up.left"
+                    )
+                    .foregroundStyle(.secondary)
+                }
+                if let summary = report.contextCompression, summary.tokensBefore > summary.tokensAfter {
+                    Text("≈ \(summary.tokensBefore) → \(summary.tokensAfter) tokens (−\(summary.savedTokens))")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                 }
                 if let context = report.resourceContext {
                     RunResourceContextView(context: context)
@@ -99,7 +237,27 @@ struct RequestContextView: View {
                     HStack(alignment: .top) {
                         Text(String(message.content.prefix(100))).lineLimit(2)
                         Spacer()
-                        Button(L.string("product.context.quote")) { onQuote(ChatViewModel.engineText(for: message)) }
+                        Button(L.string("product.context.quote")) {
+                            let full = ChatViewModel.engineText(for: message)
+                            if let onQuoteReference {
+                                let truncated = full.count > 8_000
+                                let excerpt = truncated ? String(full.prefix(8_000)) : full
+                                let titleSeed = message.content
+                                    .components(separatedBy: .newlines)
+                                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                    .first(where: { !$0.isEmpty }) ?? L.string("product.context.quote.prefix")
+                                let title = titleSeed.count > 42 ? String(titleSeed.prefix(42)) + "…" : titleSeed
+                                onQuoteReference(ChatMessageReference(
+                                    kind: "conversation",
+                                    title: title,
+                                    content: excerpt,
+                                    truncated: truncated,
+                                    sourceID: message.id.uuidString
+                                ))
+                            } else {
+                                onQuote(full)
+                            }
+                        }
                     }
                 }
             }
@@ -173,7 +331,7 @@ struct RequestToolsView: View {
                                     Text(String(format: "%.2fs", entry.duration)).font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Image(systemName: "chevron.right").font(.caption)
+                                Image(systemName: "chevron.right").meetIcon(.inline)
                             }.contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     }
@@ -228,7 +386,7 @@ struct KnowledgeSourceView: View {
                     }.onAppear { proxy.scrollTo("passage", anchor: .top) }
                 }
             }
-        }.padding(20).frame(width: 720, height: 600)
+        }.padding(20).resizableSheet(minWidth: 580, idealWidth: 760, minHeight: 440, idealHeight: 620)
     }
 }
 
@@ -306,7 +464,7 @@ struct MemoryEditorSheet: View {
                     }
                 }.disabled(saving || content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-        }.padding(20).frame(width: 620)
+        }.padding(20).resizableSheet(minWidth: 520, idealWidth: 640, minHeight: 420, idealHeight: 540)
         .onAppear {
             content = memory.content; category = memory.category
             workspaceID = memory.workspaceID; alwaysInclude = memory.alwaysInclude
@@ -331,7 +489,7 @@ struct FilePreviewSheet: View {
                 Button(L.string("common.close")) { onClose(); dismiss() }.keyboardShortcut(.cancelAction)
             }.fixedSize(horizontal: false, vertical: true).layoutPriority(1)
             FileQuickLook(url: url).frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
-        }.padding(16).frame(width: 760, height: 600)
+        }.padding(16).resizableSheet(minWidth: 520, idealWidth: 840, minHeight: 400, idealHeight: 640)
     }
 }
 

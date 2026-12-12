@@ -37,17 +37,42 @@ enum PromptContextSelection {
         return result
     }
 
-    static func agents(_ items: [Agent], query: String) -> [Agent] {
+    static func agents(_ items: [Agent], query: String, preferred: Set<String> = []) -> [Agent] {
         let words = KnowledgeRanker.tokenize(String(query.prefix(8_000)))
         return items.filter(\.isEnabled).sorted {
             let lhs = score($0.name + " " + $0.nickname + " " + $0.description, words: words)
+                + (preferred.contains($0.toolName) ? 10_000 : 0)
             let rhs = score($1.name + " " + $1.nickname + " " + $1.description, words: words)
+                + (preferred.contains($1.toolName) ? 10_000 : 0)
             return lhs != rhs ? lhs > rhs : $0.toolName < $1.toolName
         }.prefix(6).map { agent in
             var bounded = agent
             bounded.description = String(agent.description.prefix(240))
             return bounded
         }
+    }
+
+    /// Metadata hints only, from the already-authorized current-space roster. Never executes.
+    static func explicitlyNames(_ agent: Agent, query: String) -> Bool {
+        let request = String(query.prefix(8_000)).lowercased()
+        return [agent.toolName, agent.name, agent.nickname].contains {
+            let name = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return name.count >= 2 && request.contains(name)
+        }
+    }
+
+    static func recommendedAgentTools(_ items: [Agent], query: String, domains: Set<LocalIntentDomain>) -> [String] {
+        let words = KnowledgeRanker.tokenize(String(query.prefix(8_000)))
+        let domainWords = KnowledgeRanker.tokenize(domains.subtracting([.conversation, .unknown, .agents])
+            .map(\.description).sorted().joined(separator: " "))
+        let ranked = items.filter(\.isEnabled).compactMap { agent -> (String, Int)? in
+            let named = explicitlyNames(agent, query: query)
+            let metadata = agent.name + " " + agent.nickname + " " + agent.description
+            let relevance = 4 * score(metadata, words: words) + score(metadata, words: domainWords)
+            guard named || relevance > 0 else { return nil }
+            return (agent.toolName, relevance + (named ? 10_000 : 0))
+        }.sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0 < $1.0 }
+        return ranked.prefix(2).map(\.0)
     }
 
     private static func score(_ text: String, words: Set<String>) -> Int {

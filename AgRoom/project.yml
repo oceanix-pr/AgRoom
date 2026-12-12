@@ -9,8 +9,8 @@ options:
   groupSortPosition: top
 
 configFiles:
-  Debug: Config/Signing.xcconfig
-  Release: Config/Signing.xcconfig
+  Debug: Config/Debug.xcconfig
+  Release: Config/Release.xcconfig
 
 settings:
   base:
@@ -19,11 +19,12 @@ settings:
     # Swift 6 严格并发（DEVELOPMENT_GUIDE §1）
     SWIFT_STRICT_CONCURRENCY: complete
     ENABLE_USER_SCRIPT_SANDBOXING: YES
-    MARKETING_VERSION: "1.1.1"
-    CURRENT_PROJECT_VERSION: "5"
     AGROOM_DISTRIBUTION: development
 
 packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: "2.10.0"
   MeetingDetailKit:
     path: Packages/MeetingDetailKit
   WhisperKit:
@@ -104,6 +105,7 @@ targets:
             destination: resources
             subpath: EmbeddingRuntimeNotices
     dependencies:
+      - package: Sparkle
       - target: AgRoomUI
         embed: true
       - target: AgRoomCore
@@ -170,6 +172,10 @@ targets:
     sources:
       - Sources/AgRoomUI
     dependencies:
+      - sdk: AppKit.framework
+      - sdk: ScreenCaptureKit.framework
+      - sdk: ApplicationServices.framework
+      - sdk: WebKit.framework
       - target: AgRoomCore
       - package: MeetingDetailKit
       - package: swift-markdown
@@ -236,6 +242,36 @@ targets:
         # 守护进程仅作为 App 内嵌二进制存在，不应被安装进归档的 Products/usr/local；
         # 工具目标 SKIP_INSTALL 默认 NO，会破坏 xcodebuild 写归档 ApplicationProperties（Organizer 版本显示）
         SKIP_INSTALL: YES
+
+  # Independent QA identities for real WindowServer/TCC and Instruments runs.
+  # These targets are not dependencies of the application or its distribution scheme.
+  DesktopAcceptance:
+    type: application
+    platform: macOS
+    sources: [Tests/DesktopAcceptance]
+    dependencies:
+      - target: AgRoomUI
+      - target: AgRoomCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.oceanix.DesktopAcceptance
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+        ENABLE_DEBUG_DYLIB: NO
+        CODE_SIGN_IDENTITY: "Apple Development"
+        CODE_SIGN_STYLE: Automatic
+  DesktopFixture:
+    type: application
+    platform: macOS
+    sources: [Tests/DesktopFixture]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.oceanix.DesktopFixture
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+        ENABLE_DEBUG_DYLIB: NO
+        CODE_SIGN_IDENTITY: "Apple Development"
+        CODE_SIGN_STYLE: Automatic
 
   AgRoomCoreTests:
     type: bundle.unit-test
@@ -317,6 +353,11 @@ targetTemplates:
 schemes:
   AgRoom:
     build:
+      preActions:
+        - name: Auto-increment build number
+          script: |
+            "${PROJECT_DIR}/scripts/auto-bump-build.sh"
+          settingsTarget: AgRoom
       targets:
         AgRoom: all
         AgRoomUI: [index, test]

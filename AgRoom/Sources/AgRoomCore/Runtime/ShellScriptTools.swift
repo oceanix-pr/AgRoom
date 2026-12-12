@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Security
 import Darwin
 import AgRoomScriptIPC
 
@@ -13,7 +14,7 @@ import AgRoomScriptIPC
 /// - 持久规则：匹配沙箱单命令的完整执行身份、参数、目录和空间，跨轮跨重启生效。
 /// - 本轮授权键绑定同一身份与策略版本，任一维度变化都须重新确认，只活一轮。
 /// - 两层授权都不覆盖高风险命令、无法确定解析的调用和显式宿主执行。
-/// - 无头上下文（守护进程）一律逐次确认，不使用任何规则与本轮授权。
+/// - 后台不复用本轮与持久授权，只有已核验的静态只读命令可按后台策略放行。
 struct ShellRunTool: DispatcherTool {
     /// 输出截断上限（避免巨型输出撑爆上下文）
     static let maxOutputLength = 8 * 1024
@@ -22,7 +23,7 @@ struct ShellRunTool: DispatcherTool {
     /// 超时上限（秒）
     static let maxTimeout: TimeInterval = 600
     /// 授权策略版本：升版即整体失效历史授权（旧版只按脚本文本授权）
-    static let policyVersion = 6
+    static let policyVersion = 7
 
     enum SandboxBackend: Sendable {
         case bundled
@@ -77,11 +78,11 @@ struct ShellRunTool: DispatcherTool {
     var definition: ToolDefinition {
         ToolDefinition(
             name: "shell_run",
-            description: "Execute a command. Prefer program plus arguments (a JSON string array); arguments are literal bytes with no shell expansion, so dollar signs, regex and backslashes need no shell escaping. The alternative script field accepts only the legacy single-command syntax. Never supply both forms. Default execution_mode is sandbox, an independent offline App Sandbox with no child processes. "
-                + "The working directory defaults to the conversation workspace. Statically read-only commands receive read-only inputs; other commands require approval and may write only the approved working directory, run temporary files, and their space-specific sandbox container. Workspace, skill and subtask write limits still apply. "
+            description: "Execute a command when the user needs that program run or no dedicated tool provides the required operation. Prefer program plus arguments (a JSON string array); arguments are literal bytes with no shell expansion, so dollar signs, regex and backslashes need no shell escaping. The alternative script field accepts only the legacy single-command syntax. Never supply both forms. Default execution_mode is sandbox, an independent offline App Sandbox with no child processes. "
+                + "The working directory defaults to the conversation workspace. Statically read-only commands receive read-only inputs; single-target mkdir uses managed directory creation in scoped chats. Restricted Python has read-only workspace access. Other commands require approval and may write only the approved working directory, run temporary files, and their space-specific sandbox container. Workspace, skill and subtask write limits still apply. "
                 + "Use managed file tools for file changes, python_execute for Python, and dedicated network tools for network access. Do not retry sandbox denials by changing to host mode. "
                 + (fileAreaService?.scopedRoots != nil
-                    ? "This conversation only supports sandbox execution inside its explicitly referenced folders. Host scripts cannot enforce that boundary and are unavailable. Use project_build for explicitly approved project checks. "
+                    ? "This conversation only supports sandbox execution inside its explicitly referenced folders. Host scripts cannot enforce that boundary and are unavailable. Use the dedicated project check tool only if available and authorized; do not run blocked builds via Shell. "
                     : "execution_mode=host runs arbitrary zsh scripts with host privileges, requires danger-full-access mode and a fresh hard confirmation on every call, and never uses remembered approvals. Use it only when the user intends an operation requiring host privileges. Sandboxing failure never falls back to host execution. ")
                 + "Optional stdin_file freezes a regular input file; stdout_file/stderr_file save complete binary streams without routing them through the model. Files must be inside working_directory, with existing parent folders and no symlinks. output_mode defaults to create (fails if the file exists); overwrite and append always require a fresh hard confirmation. I/O calls never reuse approvals. Files are staged and published only after successful exit; each final output is limited to 64 MiB. Redirected execution also caps regular-file writes at 64 MiB. Standard I/O file fields are sandbox-only. Returns a bounded preview and saved file paths. "
                 + "For writable commands, new or changed regular files in working_directory are retained as observed artifacts, including partial files after a known failure. Observation cannot distinguish other concurrent edits. Discovery is limited to 8192 entries and 24 levels; use artifact_paths to restrict discovery to expected output files/folders in a large workspace. These paths do not grant execution or file access. Linked, special and private files are excluded; files over 64 MiB retain a reference only. "
@@ -92,6 +93,7 @@ struct ShellRunTool: DispatcherTool {
               "arguments":{"type":"array","items":{"type":"string"},"description":"Literal argv, excluding the program. Use [] for no arguments; no expansion or shell escaping."},
               "script":{"type":"string","description":"Alternative legacy single-command text; host mode accepts arbitrary zsh script. Mutually exclusive with program/arguments."},
               "execution_mode":{"type":"string","enum":["sandbox","host"],"description":"Default sandbox. Host requires full access and fresh hard confirmation; never switch to bypass denial."},
+              "read_only_workspace":{"type":"boolean","description":"Scoped foreground Python only. Use true for isolated python3 -c CODE (default without artifact_paths) or a single workspace .py file. Uses -I -B -S, read-only working directory, no redirected streams, no project imports or site packages. File source is frozen and, with auto-review enabled, reviewed in full. Use python_execute for packages or artifacts. Set false only for intended writable runs requiring manual approval."},
               "working_directory":{"type":"string","description":"Absolute directory; defaults to the conversation workspace. Standard I/O files must be inside this directory."},
               "stdin_file":{"type":"string","description":"Regular file frozen as stdin, relative to working_directory or an absolute path inside it. Up to 64 MiB."},
               "stdout_file":{"type":"string","description":"Save complete stdout to this file after success; parent folder must exist. Up to 64 MiB."},
@@ -140,10 +142,20 @@ struct ShellRunTool: DispatcherTool {
                 throw invalid("the executable could not be resolved using the fixed command search locations")
             }
             let name = (program as NSString).lastPathComponent
+            if fileAreaService?.scopedRoots != nil, name == "ls",
+               Self.readOnlyCommand(args) != nil, scopedReadOnlyCommand(args) == nil {
+                throw invalid("ls cannot list paths outside the referenced folders. Use files_list inside the workspace or ask the user to reference the required folder")
+            }
             if name == "grep" || (name == "sed" && tokens.dropFirst().first == "-n") {
                 guard scopedReadOnlyCommand(args) != nil else {
                     throw invalid("this search or line-read cannot be verified in the working folder; use repo_search or files_read_range, or pass a supported literal program and arguments")
                 }
+            }
+        }
+        if let value = args["read_only_workspace"] {
+            guard CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID(),
+                  value as? Bool == false || limitedPlan(args)?.profile == .python else {
+                throw invalid("read_only_workspace requires isolated python3 -c CODE or a single in-scope UTF-8 .py file (up to 32 KiB), without redirects or artifact_paths")
             }
         }
         for key in ["stdin_file", "stdout_file", "stderr_file"] where args[key] != nil {
@@ -198,13 +210,156 @@ struct ShellRunTool: DispatcherTool {
         return Array(Set(selected)).sorted { $0.path < $1.path }
     }
 
+    /// These plans never grant a writable working directory. A missing plan cannot
+    /// inherit the identity of one that was previously reviewed.
+    struct LimitedPlan {
+        enum Profile: String { case mkdir = "shell_mkdir", create = "shell_create", python = "shell_python" }
+        let profile: Profile
+        let directory: TaskDirectoryIdentity
+        let executable: String
+        let reads: [String]
+        let writes: [String]
+        var code: String? = nil
+        var file: String? = nil
+        var interpreterDigest: String? = nil
+
+        // A conservative veto, never a proof of safety. Even after model approval
+        // the signed runner receives no write grant for the working directory.
+        var requiresManualReview: Bool {
+            guard let code else { return false }
+            return ShellRunTool.isHighRisk(code) || code.range(
+                of: #"\b(os\.(remove|replace|system)|unlink|rmtree|rmdir|rename|truncate|chmod|chown|popen|exec|eval)\s*\(|\bsubprocess\b"#,
+                options: .regularExpression) != nil
+        }
+
+        func identity(_ json: String, space: AppSpace) -> String {
+            let evidence = ["space": space.rawValue, "profile": profile.rawValue, "executable": executable,
+                "cwd": directory.canonicalPath, "device": String(directory.device), "inode": String(directory.inode),
+                "interpreter_digest": interpreterDigest ?? "", "code": code ?? "", "reads": reads.joined(separator: "\0"), "writes": writes.joined(separator: "\0")]
+            return "shell-limited#" + AutoReviewDigest.make(toolName: "shell_run", argumentsJSON: json,
+                taskScope: nil, policyVersion: AutoReviewService.ruleVersion, evidence: evidence)
+        }
+    }
+
+    // /usr/bin/python3 launches xcrun, which cannot run inside App Sandbox.
+    // Only consider fixed Apple installations, never PATH or a project venv.
+    private static let pythonLocations = ["/Library/Developer/CommandLineTools", "/Applications/Xcode.app/Contents/Developer"]
+    private static func pythonInterpreter(_ program: String) -> URL? {
+        for root in pythonLocations {
+            let path = root + "/usr/bin/python3"
+            guard program == "python3" || program == "/usr/bin/python3" || program == path else { continue }
+            let interpreter = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            if interpreter.path.hasPrefix(root + "/Library/Frameworks/Python3.framework/Versions/"),
+               FileManager.default.isExecutableFile(atPath: interpreter.path) { return interpreter }
+        }
+        return nil
+    }
+
+    static func verifiedPython(_ plan: LimitedPlan) -> Bool {
+        let url = URL(fileURLWithPath: plan.executable)
+        var requirement: SecRequirement?
+        var code: SecStaticCode?
+        guard let digest = plan.interpreterDigest,
+              SecRequirementCreateWithString(#"anchor apple and identifier "com.apple.python3""# as CFString,
+                                             [], &requirement) == errSecSuccess, let requirement,
+              SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+              SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures),
+                                         requirement) == errSecSuccess else { return false }
+        return ScriptFileIdentity.digest(at: url) == digest
+    }
+
+    func limitedPlan(_ args: [String: Any]) -> LimitedPlan? {
+        guard approvalPolicy == .persistentPerSpace, executionMode(args) == "sandbox",
+              let service = fileAreaService, service.scopedRoots != nil,
+              args["stdin_file"] == nil, args["artifact_paths"] == nil,
+              let tokens = Self.commandTokens(args), let program = tokens.first else { return nil }
+        let output = args["stdout_file"] != nil || args["stderr_file"] != nil
+        let python = (program as NSString).lastPathComponent == "python3"
+        let mkdir = ["mkdir", "/bin/mkdir"].contains(program)
+        guard output || python || mkdir,
+              let path = resolvedWorkingDirectory(for: args),
+              let cwd = try? service.resolveManaged(path), cwd.path == path,
+              let directory = try? TaskDirectoryIdentity.capture(cwd),
+              ScriptSandbox.permitsProjectRoot(cwd),
+              python || !Self.isHighRisk(tokens.joined(separator: " ")) else { return nil }
+        func target(_ raw: String) -> URL? {
+            guard !raw.isEmpty, !raw.contains("\0"), !raw.split(separator: "/").contains("..") else { return nil }
+            let url = (raw.hasPrefix("/") ? URL(fileURLWithPath: raw) : cwd.appendingPathComponent(raw)).standardizedFileURL
+            guard url.path.hasPrefix(path + "/"), (try? service.resolveManaged(url.path))?.path == url.path,
+                  !ScriptSandbox.privateRoots(space: space).contains(where: { FileAreaService.isInside(url, root: $0) }) else { return nil }
+            return url
+        }
+        if output {
+            guard args["output_mode"] == nil || args["output_mode"] as? String == "create",
+                  let command = scopedReadOnlyCommand(args),
+                  command.executable.hasPrefix("/bin/") || command.executable.hasPrefix("/usr/bin/") else { return nil }
+            let names = ["stdout_file", "stderr_file"].compactMap { args[$0] as? String }
+            let writes = names.compactMap { target($0)?.path }
+            guard !writes.isEmpty, writes.count == names.count, Set(writes).count == writes.count else { return nil }
+            return LimitedPlan(profile: .create, directory: directory, executable: command.executable,
+                reads: [path] + additionalReadRoots(command, in: cwd).map(\.path), writes: writes)
+        }
+        guard !ShellFileRedirection.isRequested(args) else { return nil }
+        if mkdir {
+            guard tokens.count == 2 || (tokens.count == 3 && tokens[1] == "-p"),
+                  let name = tokens.last, !name.hasPrefix("-"), let url = target(name) else { return nil }
+            return LimitedPlan(profile: .mkdir, directory: directory, executable: "/bin/mkdir",
+                reads: [path], writes: [url.path])
+        }
+        guard python, args["program"] != nil, args["read_only_workspace"] as? Bool != false,
+              let interpreter = Self.pythonInterpreter(program),
+              let digest = ScriptFileIdentity.digest(at: interpreter) else { return nil }
+        let code: String
+        var file: String?
+        if tokens.count == 3, tokens[1] == "-c" {
+            code = tokens[2]
+        } else {
+            guard args["read_only_workspace"] as? Bool == true, tokens.count == 2,
+                  !tokens[1].hasPrefix("-"), let url = target(tokens[1]), url.pathExtension == "py",
+                  let bytes = try? ScriptFileIdentity.read(url, root: cwd, limit: 32 * 1024),
+                  let text = String(data: bytes, encoding: .utf8), !text.contains("\0") else { return nil }
+            code = text
+            file = url.path
+        }
+        guard code.utf8.count <= 32 * 1024, !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return LimitedPlan(profile: .python, directory: directory, executable: interpreter.path,
+            reads: [path], writes: [], code: code, file: file, interpreterDigest: digest)
+    }
+
+    func autoReviewEvidence(argumentsJSON: String) -> [String: String] {
+        guard let plan = limitedPlan(ToolArguments.parse(argumentsJSON)) else { return [:] }
+        var evidence = ["execution_profile": plan.profile.rawValue, "space": space.rawValue,
+            "execution_identity": plan.identity(argumentsJSON, space: space),
+            "working_directory": plan.directory.canonicalPath, "executable": plan.executable,
+            "network": "false", "child_processes": "false", "workspace_writable": "false"]
+        if let code = plan.code, !plan.requiresManualReview {
+            let runner: ScriptAppSandbox?
+            switch sandboxBackend {
+            case .bundled: runner = try? .bundled(space: space)
+            case .injected(let signed): runner = signed
+            case .compatibility: runner = nil
+            }
+            evidence["interpreter_digest"] = plan.interpreterDigest
+            evidence["executor_verified"] = Self.verifiedPython(plan) && runner?.identifier == "com.agroom.runner.\(space.rawValue)" ? "true" : "false"
+            evidence["code"] = code
+            evidence["flags"] = "-I -B -S"
+            evidence["evidence_truncated"] = "false"
+        }
+        return evidence
+    }
+
     func readTargets(argumentsJSON: String) -> [String] {
         let args = ToolArguments.parse(argumentsJSON)
+        if let plan = limitedPlan(args) { return plan.reads }
         guard let command = scopedReadOnlyCommand(args), let cwd = resolvedWorkingDirectory(for: args) else { return [] }
         return [cwd] + additionalReadRoots(command, in: URL(fileURLWithPath: cwd)).map(\.path)
     }
 
     func approvalRoute(argumentsJSON: String) -> ApprovalRoute {
+        if let plan = limitedPlan(ToolArguments.parse(argumentsJSON)) {
+            if plan.requiresManualReview { return .manualOnly }
+            return plan.profile == .python ? .modelReviewable : .deterministic
+        }
         guard !ShellFileRedirection.isRequested(ToolArguments.parse(argumentsJSON)),
               approvalPolicy != .confirmEveryTime,
               isReadOnlyCommand(argumentsJSON: argumentsJSON) else {
@@ -219,6 +374,7 @@ struct ShellRunTool: DispatcherTool {
     func permissionClass(argumentsJSON: String) -> PermissionClass {
         let args = ToolArguments.parse(argumentsJSON)
         guard executionMode(args) == "sandbox", sandboxInvocation(for: args) != nil else { return .codeExecution }
+        if limitedPlan(args)?.profile == .python { return .confinedCodeExecution }
         // 内核限制到工作目录；按文件写范围检查，不能绕过技能/子任务的交集。
         return isReadOnlyCommand(argumentsJSON: argumentsJSON) ? .readOnly : .workspaceMutation
     }
@@ -227,6 +383,7 @@ struct ShellRunTool: DispatcherTool {
         guard permissionClass(argumentsJSON: argumentsJSON) == .workspaceMutation else { return [] }
         let args = ToolArguments.parse(argumentsJSON)
         guard let path = resolvedWorkingDirectory(for: args) else { return [] }
+        if let plan = limitedPlan(args) { return plan.writes }
         var targets = scopedReadOnlyCommand(args) == nil ? [path] : []
         for key in ["stdout_file", "stderr_file"] {
             guard let value = args[key] as? String, !value.isEmpty else { continue }
@@ -281,6 +438,7 @@ struct ShellRunTool: DispatcherTool {
 
     func executionAuthorizationKey(argumentsJSON: String) -> String? {
         let args = ToolArguments.parse(argumentsJSON)
+        if let plan = limitedPlan(args) { return plan.identity(argumentsJSON, space: space) }
         guard executionMode(args) == "sandbox", !ShellFileRedirection.isRequested(args),
               let context = approvalContext(for: argumentsJSON), let tokens = Self.commandTokens(args),
               let directory = resolvedWorkingDirectory(for: args),
