@@ -53,7 +53,7 @@ struct ComputerSettings: View {
 
     var body: some View {
         Section {
-            Toggle(L.string("computer.enable"), isOn: Binding(get: { enabled }, set: save))
+            Toggle(L.string("computer.enable"), isOn: Binding(get: { enabled }, set: { value in save(value) }))
                 .disabled(pending || scope.selectedSpace != scope.space)
             Picker(L.string("computer.cursor"), selection: Binding(get: { cursor }, set: { style in
                 guard scope.selectedSpace == scope.space else { return }
